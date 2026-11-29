@@ -19,6 +19,7 @@ impl Host {
     pub(super) fn on_wheel(&mut self, delta: winit::event::MouseScrollDelta, phase: winit::event::TouchPhase) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
+        pointer_back(app, &l.window);
         let scale = l.window.scale_factor() as f32;
         host_events::wheel(app.rt_mut(), delta, gesture_phase(phase), scale, self.mods);
         l.request_redraw();
@@ -28,6 +29,7 @@ impl Host {
     pub(super) fn on_pinch(&mut self, delta: f64, phase: winit::event::TouchPhase) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
+        pointer_back(app, &l.window);
         if host_events::magnify(app.rt_mut(), delta, gesture_phase(phase)) {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
@@ -37,6 +39,7 @@ impl Host {
     pub(super) fn on_rotation(&mut self, delta: f32, phase: winit::event::TouchPhase) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
+        pointer_back(app, &l.window);
         if host_events::rotate(app.rt_mut(), delta, gesture_phase(phase)) {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
@@ -46,6 +49,7 @@ impl Host {
     pub(super) fn on_double_tap(&mut self) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
+        pointer_back(app, &l.window);
         if host_events::smart_magnify(app.rt_mut()) {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
@@ -328,6 +332,16 @@ fn begin_host_drag_out(
 /// the runtime no pointer, and winit reports no move for a cursor that hasn't moved since, so a
 /// click at the same spot after the menu closes would otherwise be lost. The pointer moves
 /// there first, so hover is under it as the press lands.
+/// A cursor that left the window and came back to the very same spot gets no move from winit, so
+/// the runtime has no pointer and a wheel or gesture there would be dropped. The pointer is put
+/// back under the cursor first.
+fn pointer_back(app: &mut dyn WindowApp, window: &Window) {
+    if app.rt().pointer().is_some() { return; }
+    if let Some((x, y)) = crate::input::drop_pointer::DropPointer::new().sample(window, app.rt().zoom()) {
+        app.pointer_move(x, y);
+    }
+}
+
 fn button_at(app: &mut dyn WindowApp, window: &Window) -> Option<(f32, f32)> {
     #[cfg(target_os = "windows")]
     if let Some((x, y)) = crate::platform::win32::press_point::current(window) {
