@@ -836,23 +836,27 @@ impl Host {
                 }
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
+                pointer_back(app, &l.window);
                 host_events::wheel(app.rt_mut(), delta, gesture_phase(phase), scale, self.mods);
                 l.request_redraw();
                 let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
             }
             WindowEvent::PinchGesture { delta, phase, .. } => {
+                pointer_back(app, &l.window);
                 if host_events::magnify(app.rt_mut(), delta, gesture_phase(phase)) {
                     l.request_redraw();
                     let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
                 }
             }
             WindowEvent::RotationGesture { delta, phase, .. } => {
+                pointer_back(app, &l.window);
                 if host_events::rotate(app.rt_mut(), delta, gesture_phase(phase)) {
                     l.request_redraw();
                     let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
                 }
             }
             WindowEvent::DoubleTapGesture { .. } => {
+                pointer_back(app, &l.window);
                 if host_events::smart_magnify(app.rt_mut()) {
                     l.request_redraw();
                     let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
@@ -1047,6 +1051,16 @@ pub(super) fn cursor_moved_core(
 pub(in crate::window) fn startup_updates<S: 'static>(shared: &Shared<S>, shortcuts: &crate::shortcuts::Guard, run: impl FnMut(crate::app::Update<S>)) {
     let _receiving = shortcuts.receiving();
     shared.take_updates().into_iter().for_each(run);
+}
+
+/// A cursor that left the window and came back to the very same spot gets no move from winit, so
+/// the runtime has no pointer and a wheel or gesture there would be dropped. The pointer is put
+/// back under the cursor first.
+fn pointer_back(app: &mut dyn WindowApp, window: &Window) {
+    if app.rt().pointer().is_some() { return; }
+    if let Some((x, y)) = crate::input::drop_pointer::DropPointer::new().sample(window, app.rt().zoom()) {
+        app.pointer_move(x, y);
+    }
 }
 
 /// Where a mouse button acts. On Windows, the point its message carries
