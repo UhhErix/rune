@@ -1,0 +1,1 @@
+- **`PasswordInput` (with a reveal toggle) and `OtpInput` (one-time codes, `OtpKind`, `OtpState`) join Rune, and `TextEdit::toggle_revealed` flips a secure field's reveal.** `password_input` builds the field with its show/hide control; `OtpInput` splits a code into cells that accept typing, paste and deletion across cells.
