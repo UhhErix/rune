@@ -153,4 +153,31 @@ impl El {
         }
         self
     }
+
+    /// Saturates the blurred backdrop of [`El::backdrop_blur`] before the element's fill tints
+    /// it, as CSS `backdrop-filter: blur(..) saturate(amount)`: `0.0` is Rec. 709 greyscale,
+    /// `1.0` (the default) unchanged and values above `1.0` boost colour, so art behind a dark
+    /// frosted panel keeps its hue. Negative values clamp to `0.0`, non-finite ones to `1.0`.
+    /// Without a backdrop blur it does nothing; while
+    /// [`Cx::system_reduced_transparency`](crate::Cx::system_reduced_transparency) is true it
+    /// goes with the blur.
+    ///
+    /// ```
+    /// use rune::{Color, el};
+    ///
+    /// let menu = el()
+    ///     .size(240.0, 160.0)
+    ///     .radius(16.0)
+    ///     .backdrop_blur(25.0)
+    ///     .backdrop_saturate(1.7)
+    ///     .fill(Color::BLACK.alpha(0.7));
+    /// # let _ = menu;
+    /// ```
+    pub fn backdrop_saturate(mut self, amount: f32) -> Self {
+        let s = if amount.is_finite() { amount.max(0.0) } else { 1.0 };
+        if s != 1.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().backdrop_saturation = s;
+        }
+        self
+    }
 }

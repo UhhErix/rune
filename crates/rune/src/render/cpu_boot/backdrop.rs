@@ -235,11 +235,17 @@ fn down13(s: impl Fn([f32; 2]) -> [f32; 4]) -> [f32; 4] {
 }
 
 /// The composite at pixel centre `p`: the blur inside the rounded rect, cut by the clip, at the
-/// record's opacity.
+/// record's opacity, saturated by `1 + params[2]` (`El::backdrop_saturate`) as
+/// `backdrop_composite.wgsl` does.
 pub(super) fn composite(b: &Blurred, i: &Instance, clip: &Clip, p: [f32; 2]) -> [f32; 4] {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
     let d = sd_rounded([p[0] - i.rect[0] - half[0], p[1] - i.rect[1] - half[1]], half, i.radii);
     let cov = (0.5 - d).clamp(0.0, 1.0) * clip.alpha(p) * i.fill[3];
-    let col = b.up.sample([(p[0] - b.place[0]) / b.place[2], (p[1] - b.place[1]) / b.place[3]]);
+    let mut col = b.up.sample([(p[0] - b.place[0]) / b.place[2], (p[1] - b.place[1]) / b.place[3]]);
+    let sat = 1.0 + i.params[2];
+    if sat != 1.0 {
+        let (luma, a) = (col[0] * 0.2126 + col[1] * 0.7152 + col[2] * 0.0722, col[3]);
+        for c in &mut col[..3] { *c = (luma + (*c - luma) * sat.max(0.0)).clamp(0.0, a); }
+    }
     col.map(|v| v * cov)
 }
