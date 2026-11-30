@@ -566,6 +566,9 @@ fn second_drag_never_exposes_previous_drag_redirection_pixels_before_two_dwm_fra
     app.rt.state = OverlayScene { dialog_open: false, blur_popover_open: true };
     app.rt.core_mut().commit.dirty = true;
     app.rt.frame(0.0);
+    // Land the dialog's exit and the popover's entrance, so drag 2 draws the popover scene
+    // rather than the dialog part-way out, which can match drag 1's pixels exactly.
+    app.rt.settle_all();
 
     // Drag #2 begins at cFrame = 500: DWM's visible redirection surface would still expose
     // `stale_prev_drag_pixels` at cFrame 500 and 501, and only guarantees Drag #2's pixels at 502.
