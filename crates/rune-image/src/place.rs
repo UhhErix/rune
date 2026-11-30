@@ -110,6 +110,8 @@ impl SurfacePlace {
     }
 }
 
+impl Eq for SurfacePlace {}
+
 impl Default for SurfacePlace {
     fn default() -> Self { Self::CENTRED }
 }
