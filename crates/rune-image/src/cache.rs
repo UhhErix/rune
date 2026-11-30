@@ -186,6 +186,27 @@ impl ImageCache {
         self.request(*hash.finalize().as_bytes(), input)
     }
 
+    /// Like [`ImageCache::file`], but a raster file downsamples as [`ImageCache::load_scaled`]
+    /// does: to fit `size_pt` points square at `scale` device pixels per point, keeping its aspect
+    /// ratio, never upscaled, first frame only, read and decoded on the worker. An SVG file
+    /// rasterizes at that size. Use it for large artwork drawn small (cover art, screenshots), so
+    /// the cache and atlas hold only the pixels drawn. Handles are shared by path and pixel size.
+    /// On web the path is fetched as [`ImageCache::file`] fetches it, without downsampling.
+    pub fn file_scaled(&self, path: impl AsRef<std::path::Path>, size_pt: f32, scale: f32) -> Image {
+        let path = path.as_ref().to_path_buf();
+        let max_px = scaled_pixels(size_pt, scale);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-file-scaled\0");
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(&[0]);
+        hash.update(&max_px.to_le_bytes());
+        #[cfg(target_arch = "wasm32")]
+        let input = Input::Url(path.to_string_lossy().into_owned(), icon_pixels(size_pt, scale));
+        #[cfg(not(target_arch = "wasm32"))]
+        let input = Input::FileScaled(path, max_px);
+        self.request(*hash.finalize().as_bytes(), input)
+    }
+
     /// Straight-alpha sRGB RGBA8. Validation, premultiplication and mips happen off-thread.
     pub fn rgba(&self, width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) -> Image {
         let bytes = bytes.into();
@@ -326,6 +347,8 @@ impl ImageCache {
             Input::Url(url, _) => Some(url.as_str().into()),
             #[cfg(not(target_arch = "wasm32"))]
             Input::File(path, _) => Some(path.to_string_lossy().into()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Input::FileScaled(path, _) => Some(path.to_string_lossy().into()),
             _ => None,
         };
         let image = Image::new(Arc::new(State { id, pixels: Pixels::from_url(url, srcset), decoded: OnceLock::new() }));

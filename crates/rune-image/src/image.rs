@@ -178,6 +178,9 @@ pub(crate) enum Input {
     Svg(Arc<[u8]>, u32),
     #[cfg(not(target_arch = "wasm32"))]
     File(std::path::PathBuf, u32),
+    /// `ImageCache::file_scaled`: a file read on the worker, rasters downsampled to fit `max_px`.
+    #[cfg(not(target_arch = "wasm32"))]
+    FileScaled(std::path::PathBuf, u32),
     /// `ImageCache::url`, and `ImageCache::file` on web.
     Url(String, u32),
     /// A decoder that panics, standing in for a codec bug.
@@ -230,6 +233,19 @@ impl Input {
                     Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)).map_err(DecodeFailure::from))
                 } else {
                     decode_with_limits_alive(Arc::from(bytes), ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from))
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Input::FileScaled(path, max_px) => {
+                let bytes = match read_regular_file_checked(&path) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                if !alive() { return None; }
+                if has_svg_extension(&path) || is_svg(&bytes) {
+                    Input::Svg(Arc::from(bytes), max_px).decode(alive)
+                } else {
+                    decode_scaled_with_limits_alive(Arc::from(bytes), max_px, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from))
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
