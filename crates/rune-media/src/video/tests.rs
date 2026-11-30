@@ -123,6 +123,8 @@ fn bare_audio() -> Arc<Shared> {
         wakes: Mutex::new(Vec::new()),
         waker: WakerSlot::default(),
         notified: AtomicU64::new(0),
+        poster: Mutex::new(None),
+        callbacks: Mutex::new(callbacks::Callbacks::default()),
         native: Mutex::new(backend::Native::default()),
         backend: &BACKEND,
     })
@@ -144,6 +146,8 @@ fn bare_video() -> Arc<Shared> {
         wakes: Mutex::new(Vec::new()),
         waker: WakerSlot::default(),
         notified: AtomicU64::new(0),
+        poster: Mutex::new(None),
+        callbacks: Mutex::new(callbacks::Callbacks::default()),
         native: Mutex::new(backend::Native::default()),
         backend: &BACKEND,
     })

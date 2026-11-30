@@ -63,6 +63,7 @@ pub fn text(content: impl Into<String>) -> El {
 }
 mod text_spec;
 mod tx;
+mod video;
 pub(crate) mod virtual_list;
 pub(crate) mod virtual_rows;
 mod visual;
@@ -121,6 +122,7 @@ pub use text_spec::TextStroke;
 pub(crate) use tx::{Commit, FocusAsk, FullScreenRequest, HoverSnapshot, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key};
 pub use tx::{Shell, Tx};
 pub(crate) use visual::{PaintContain, VisualFlags};
+pub use video::video;
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, RadialGradient};
 pub use visuals::{Outline, RadialRadius, Shadow};
