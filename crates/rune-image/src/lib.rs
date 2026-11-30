@@ -34,6 +34,7 @@ mod mips;
 pub mod pixels;
 #[doc(hidden)]
 pub mod place;
+pub mod qr;
 mod readback;
 mod shelf;
 mod slots;
@@ -56,6 +57,9 @@ pub use place::Align;
 pub use place::ImageFilter;
 pub use place::PixelsWrap;
 pub use place::SurfaceFit;
+pub use qr::EcLevel;
+pub use qr::QrCode;
+pub use qr::QrError;
 #[doc(hidden)]
 pub use readback::CopyPixels;
 #[doc(hidden)]
@@ -1112,6 +1116,33 @@ pub fn png_rgba8(bytes: &[u8]) -> image::ImageResult<image::RgbaImage> {
     let mut rgba = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
     icc::convert_rgba_to_srgb(icc.as_deref(), &mut rgba);
     Ok(rgba)
+}
+
+/// Encodes straight-alpha sRGB RGBA8 pixels into PNG bytes.
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, ImageError> {
+    use image::ImageEncoder;
+    if width == 0 || height == 0 {
+        return Err(ImageError("cannot encode empty image".into()));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| ImageError("image dimensions overflow".into()))?;
+    if rgba.len() != expected {
+        return Err(ImageError(format!(
+            "RGBA length {} does not match {}x{} ({expected} bytes)",
+            rgba.len(),
+            width,
+            height
+        )));
+    }
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    encoder
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| ImageError(format!("PNG encode failed: {e}")))?;
+    Ok(out)
 }
 
 fn icns_png_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<&[u8], ImageError> {

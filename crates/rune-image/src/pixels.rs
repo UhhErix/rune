@@ -412,6 +412,18 @@ impl Pixels {
         (self.id, frame.generation)
     }
 
+    /// Decodes PNG bytes synchronously into a ready [`Pixels`] buffer (for runtime-generated
+    /// PNGs such as QR codes, previews or clipboard images).
+    #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+    pub fn from_png(bytes: &[u8]) -> Result<Pixels, crate::ImageError> {
+        let img = crate::png_rgba8(bytes)
+            .map_err(|e| crate::ImageError(format!("PNG decode failed: {e}")))?;
+        let (w, h) = img.dimensions();
+        let pixels = Pixels::new();
+        pixels.set(w, h, img.into_raw());
+        Ok(pixels)
+    }
+
     /// The image's RGBA bytes as [`Pixels::set`] gave them (empty for a decoded image's mips).
     #[doc(hidden)]
     pub fn rgba(&self) -> Vec<u8> {
@@ -444,6 +456,21 @@ impl Pixels {
         match &self.inner.frame.lock().unwrap().data {
             FrameData::Rgba(rgba) => Some(Arc::as_ptr(rgba)),
             FrameData::Empty | FrameData::Mips(_) => None,
+        }
+    }
+
+    /// Straight-alpha sRGB RGBA8 pixels and their size, for [`Pixels::set`] buffers and
+    /// [`ImageCache`](crate::ImageCache)-decoded images alike (a decoded image's top mip,
+    /// un-premultiplied, an SVG's at its intrinsic size). Empty while nothing is set or decoded.
+    pub fn to_rgba8(&self) -> (u32, u32, Vec<u8>) {
+        let (width, height, data) = {
+            let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            (frame.width, frame.height, frame.data.clone())
+        };
+        match data {
+            FrameData::Rgba(rgba) => (width, height, (*rgba).clone()),
+            FrameData::Mips(decoded) => crate::readback::decoded_to_rgba(&decoded).unwrap_or((width, height, Vec::new())),
+            FrameData::Empty => (width, height, Vec::new()),
         }
     }
 }
