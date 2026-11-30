@@ -368,6 +368,14 @@ impl RuntimeCore {
         if !open_cache {
             strip_round_mask(clip, &mut own_round);
         }
+        // A modal's scrim (`El::modal_scrim`) dims the whole window behind it, ahead of the
+        // modal's own blur and any layer it opens, fading with it.
+        if let Some(scrim) = n.handlers.modal.as_ref().and_then(|m| m.scrim)
+            && !skip_paint && visible && effective_opacity > 0.001
+        {
+            paint_slots::push_modal_scrim(&mut self.instances, scrim, vp, sc * s, effective_opacity.clamp(0.0, 1.0),
+                (self.paint.srgb_blend, self.host.system_reduced_transparency));
+        }
         // A backdrop blur samples what is drawn before it, so it goes ahead of any layer this
         // element opens (a fade still blurs the window) and of its shadows, which skip it.
         // Under Reduce Transparency, skip the blur record so the element draws only its fill.
