@@ -28,6 +28,7 @@
 //!
 //! Other platforms report [`PlayerState::Failed`] and draw a neutral placeholder for video.
 
+mod callbacks;
 #[cfg(all(target_os = "macos", feature = "ogg-audio"))]
 mod foreign;
 #[cfg(target_os = "macos")]
@@ -380,6 +381,8 @@ impl Player {
             wakes: Mutex::new(Vec::new()),
             waker: WakerSlot::default(),
             notified: AtomicU64::new(0),
+            poster: Mutex::new(None),
+            callbacks: Mutex::new(callbacks::Callbacks::default()),
             native: Mutex::new(backend::Native::default()),
             backend: &BACKEND,
         });
@@ -725,6 +728,10 @@ pub struct Shared {
     waker: WakerSlot,
     /// The generation windows last heard about.
     notified: AtomicU64,
+    /// The app's poster image (`Player::set_poster`), shown while loading and on failure.
+    poster: Mutex<Option<rune_image::Pixels>>,
+    /// `Player::on_ready` / `on_error`.
+    callbacks: Mutex<callbacks::Callbacks>,
     native: Mutex<backend::Native>,
     backend: &'static Backend,
 }
@@ -758,6 +765,7 @@ impl Shared {
     fn settle(&self, windows: bool) {
         let generation = self.ctl.lock().unwrap().generation;
         self.waker.tell(generation);
+        self.deliver_callbacks();
         if self.notified.swap(generation, Ordering::AcqRel) != generation && windows {
             self.wake_windows();
         }
@@ -814,7 +822,7 @@ impl Shared {
         let pulled = {
             let mut c = self.ctl.lock().unwrap();
             for effect in step(&mut c, Event::Drawn) {
-                if effect == Effect::Placeholder {
+                if effect == Effect::Placeholder && !self.push_poster_if_any(surface) {
                     push_placeholder(surface);
                 }
             }

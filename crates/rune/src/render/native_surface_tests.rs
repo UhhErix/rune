@@ -462,3 +462,24 @@ fn native_surface_turns_with_el_rotate_on(gpu: Gpu) {
     assert_eq!(px(&live_turned, 12, 6), [255, 0, 0, 255], "live_rotation 90 deg CW top must be red");
     assert_eq!(px(&live_turned, 12, 18), [0, 0, 255, 255], "live_rotation 90 deg CW bottom must be blue");
 }
+
+#[test]
+fn video_element_takes_a_url_fit_poster_and_callbacks() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let r = ready.clone();
+    let poster = crate::Pixels::new();
+    poster.set(2, 2, [255, 0, 0, 255].repeat(4));
+    let node = crate::video("https://example.com/trailer.mp4")
+        .video_fit(SurfaceFit::Fill)
+        .video_poster(poster)
+        .on_ready(move || r.store(true, Ordering::SeqCst))
+        .on_error(|_| {});
+    let (surface, fit) = node.vis.surface.as_ref().expect("a video element attaches a surface");
+    assert_eq!(*fit, SurfaceFit::Fill);
+    assert!(surface.video().is_some(), "and a player");
+    assert!(surface.latest().is_some(), "the poster shows while the clip loads");
+    assert!(!ready.load(Ordering::SeqCst));
+}
