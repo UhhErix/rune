@@ -1,6 +1,7 @@
 //! The Windows caption buttons as elements, drawn as Electron's `titleBarOverlay` draws them
 //! (Chromium's Windows 11 icon painter): a 10 px symbol with a stroke of one device pixel,
-//! hover and press washes of the symbol colour, and a red close button.
+//! hover and press washes of the symbol colour, and a red close button, or with the geometry,
+//! fills and glyphs a [`CaptionStyle`] sets.
 //!
 //! A Linux frame's buttons (`Caption::layout`) are GNOME's instead: the same symbols on
 //! round washes of the symbol colour, which the pointer presses as it does any element. Its
@@ -11,7 +12,7 @@ use std::rc::Rc;
 use crate::el::{el, row};
 use crate::{Color, El, LineCap, ResizeEdge, Shape};
 
-use super::{Caption, CaptionButton, CaptionState, Titlebar, linux};
+use super::{Caption, CaptionButton, CaptionGlyph, CaptionState, CaptionStyle, linux};
 
 /// The close button's hover fill, Windows' own red.
 const CLOSE_RED: Color = Color { r: 0.807_5, g: 0.005_8, b: 0.016_9, a: 1.0 };
@@ -38,10 +39,33 @@ const ROUND_ALPHA: f32 = 0.1;
 const ROUND_HOVER_ALPHA: f32 = 0.15;
 const ROUND_PRESSED_ALPHA: f32 = 0.3;
 
-/// A button's width and height in points at `scale`, each a whole number of pixels.
-pub(super) fn size(height: f32, scale: f32) -> (f32, f32) {
+/// A Windows caption button's pixel-snapped geometry in window points: its size, the gap
+/// between buttons and its insets from the trailing and top edges (`CaptionStyle`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Layout {
+    pub w: f32,
+    pub h: f32,
+    pub gap: f32,
+    pub trailing: f32,
+    pub top: f32,
+}
+
+/// Each button's size, gap and insets in window points at `scale`, snapped to whole device
+/// pixels. The default style is Windows': 46 points wide, the band's height, flush with the edge.
+pub(super) fn layout(height: f32, style: CaptionStyle, scale: f32) -> Layout {
     let snap = |pt: f32| (pt * scale).round().max(1.0) / scale;
-    (snap(Titlebar::CAPTION_BUTTON_WIDTH), snap(height))
+    let snap_zero = |pt: f32| if pt > 0.0 { (pt * scale).round() / scale } else { 0.0 };
+    let w = snap(style.button_width.max(1.0));
+    let band_h = snap(height.max(1.0));
+    let h = style.button_height.map_or(band_h, |bh| snap(bh.max(1.0)));
+    let gap = snap_zero(style.gap);
+    let trailing = snap_zero(style.trailing_inset);
+    let top = match style.top_inset {
+        Some(t) => snap_zero(t),
+        None if style.button_height.is_some() => snap_zero(((band_h - h) / 2.0).max(0.0)),
+        None => 0.0,
+    };
+    Layout { w, h, gap, trailing, top }
 }
 
 /// Points a row of `n` round buttons takes from the window's edge at `scale`: each part a whole
@@ -125,31 +149,52 @@ fn buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -> El {
     if caption.layout.is_some() { return round_buttons(caption, symbol, scale, zoom); }
     // Sized in window points at the window's scale, then drawn in the view's points.
     let window = scale / zoom;
-    let (w, h) = size(caption.height, window);
-    let (w, h) = (w / zoom, h / zoom);
+    let lay = layout(caption.height, caption.style, window);
+    let (w, h) = (lay.w / zoom, lay.h / zoom);
+    let (gap, trailing, top) = (lay.gap / zoom, lay.trailing / zoom, lay.top / zoom);
     // Mirrored, the row sits at the top-left with Close first (`Caption::rects`).
-    let (left, right) = if caption.mirrored { (Some(0.0), None) } else { (None, Some(0.0)) };
-    let buttons: Vec<El> = caption.buttons().iter().map(|&button| caption_button(caption, button, symbol, (w, h), (scale, window))).collect();
+    let (left, right) = if caption.mirrored { (Some(trailing), None) } else { (None, Some(trailing)) };
+    let buttons: Vec<El> = caption.buttons().iter().map(|&button| caption_button(caption, button, symbol, (w, h), (scale, window), zoom)).collect();
     let buttons = if caption.mirrored { buttons.into_iter().rev().collect() } else { buttons };
-    row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(left, Some(0.0), right, None).children(buttons)
+    let mut strip = row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(left, Some(top), right, None);
+    if gap > 0.0 {
+        strip = strip.gap(gap);
+    }
+    strip.children(buttons)
 }
 
-fn caption_button(caption: &Caption, button: CaptionButton, symbol: Color, (w, h): (f32, f32), scales: (f32, f32)) -> El {
+fn caption_button(caption: &Caption, button: CaptionButton, symbol: Color, (w, h): (f32, f32), scales: (f32, f32), zoom: f32) -> El {
+    let style = caption.style;
     let enabled = caption.enabled(button);
     let (hovered, pressed) = match caption.state {
         CaptionState::Pressed { button: b, over: true } if b == button => (true, true),
         CaptionState::Hovered(b) if b == button => (true, false),
         _ => (false, false),
     };
-    let (fill, ink) = match button {
-        _ if !enabled => (Color::TRANSPARENT, symbol.alpha(symbol.a * DISABLED_ALPHA)),
-        CaptionButton::Close if pressed => (CLOSE_RED.alpha(CLOSE_PRESSED_ALPHA), Color::WHITE),
-        CaptionButton::Close if hovered => (CLOSE_RED, Color::WHITE),
-        _ if pressed => (symbol.alpha(symbol.a * PRESSED_ALPHA), symbol),
-        _ if hovered => (symbol.alpha(symbol.a * HOVER_ALPHA), symbol),
-        _ => (Color::TRANSPARENT, symbol),
+    let (fill, ink) = if style.hide_glyphs {
+        (Color::TRANSPARENT, Color::TRANSPARENT)
+    } else {
+        resolve_colors(style, button, symbol, enabled, hovered, pressed)
     };
-    let e = button_el(caption, button).size(w, h).fill(fill).child(symbol_el(button, caption.maximized, ink, (w, h), scales));
+    let mut e = button_el(caption, button).size(w, h).fill(fill);
+    if style.radius > 0.0 {
+        e = e.radius(style.radius / zoom);
+    }
+    if !style.hide_glyphs {
+        e = match style.glyph {
+            // The app's own glyph, centred, in the state's symbol colour.
+            Some(draw) => {
+                let glyph = match button {
+                    CaptionButton::Minimize => CaptionGlyph::Minimize,
+                    CaptionButton::Maximize if caption.maximized => CaptionGlyph::Restore,
+                    CaptionButton::Maximize => CaptionGlyph::Maximize,
+                    CaptionButton::Close => CaptionGlyph::Close,
+                };
+                e.center().child(draw(glyph, ink).a11y_hidden())
+            }
+            None => e.child(symbol_el(button, caption.maximized, ink, (w, h), scales)),
+        };
+    }
     // The mouse presses them through the window procedure; assistive technology invokes these.
     // A dimmed button has nothing to invoke.
     if enabled { acting(e, button) } else { e }
@@ -211,6 +256,34 @@ fn caption_label(label: crate::Label<'_>) -> String {
     crate::labels::named(label)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| crate::labels::english(label))
+}
+
+/// A Windows caption button's fill and symbol colour in its state: the style's where it sets
+/// them, else Windows 11's washes of `symbol` and its red close button.
+fn resolve_colors(style: CaptionStyle, button: CaptionButton, symbol: Color, enabled: bool, hovered: bool, pressed: bool) -> (Color, Color) {
+    if !enabled {
+        return (Color::TRANSPARENT, symbol.alpha(symbol.a * DISABLED_ALPHA));
+    }
+    match button {
+        CaptionButton::Close if pressed => {
+            let fill = style.close_press_fill.unwrap_or_else(|| {
+                let base = style.close_hover_fill.unwrap_or(CLOSE_RED);
+                base.alpha(base.a * CLOSE_PRESSED_ALPHA)
+            });
+            (fill, style.close_press_symbol.or(style.close_hover_symbol).unwrap_or(Color::WHITE))
+        }
+        CaptionButton::Close if hovered => {
+            (style.close_hover_fill.unwrap_or(CLOSE_RED), style.close_hover_symbol.unwrap_or(Color::WHITE))
+        }
+        _ if pressed => {
+            let fill = style.press_fill.unwrap_or_else(|| symbol.alpha(symbol.a * PRESSED_ALPHA));
+            (fill, style.press_symbol.or(style.hover_symbol).unwrap_or(symbol))
+        }
+        _ if hovered => {
+            (style.hover_fill.unwrap_or_else(|| symbol.alpha(symbol.a * HOVER_ALPHA)), style.hover_symbol.unwrap_or(symbol))
+        }
+        _ => (Color::TRANSPARENT, symbol),
+    }
 }
 
 /// The symbol, laid out in device pixels so its strokes land on whole pixels: `scale` is device

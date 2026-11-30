@@ -108,7 +108,7 @@ impl Host {
         // Before it shows, so the title bar never appears.
         #[cfg(target_os = "windows")]
         let frame = self.titlebar.map(|t| self.app.rt().titlebar_set().over(t))
-            .and_then(|t| crate::platform::win32::CustomFrame::install(&window, t.height(), t.has_controls()));
+            .and_then(|t| crate::platform::win32::CustomFrame::install(&window, t));
         // Standard OS-decorated windows get a Win32 menu bar; custom-titlebar (`App::titlebar`)
         // and borderless windows keep it unattached so Rune's custom chrome is not clobbered.
         #[cfg(target_os = "windows")]
