@@ -55,6 +55,24 @@ impl focus_machine::KeyboardState {
     pub(in crate::runtime) fn allowed(&self, nodes: &[Node], i: usize) -> bool {
         !nodes.get(i).is_some_and(|n| n.inert) && self.modal_member(i)
     }
+
+    /// Node `i` is live through the open modal (`El::modal_live`): pointer-only, outside its scope.
+    #[inline]
+    pub(in crate::runtime) fn live_through(&self, i: usize) -> bool {
+        self.modal_scope.as_ref().is_some_and(|m| m.live.get(i).copied().unwrap_or(false))
+    }
+
+    /// The pointer may reach node `i`: as [`Self::allowed`], or live through the open modal.
+    #[inline]
+    pub(in crate::runtime) fn pointer_allowed(&self, nodes: &[Node], i: usize) -> bool {
+        !nodes.get(i).is_some_and(|n| n.inert) && (self.modal_member(i) || self.live_through(i))
+    }
+
+    /// The open modals that dismiss on an outside press, innermost first.
+    #[inline]
+    pub(in crate::runtime) fn outside_modals(&self) -> &[usize] {
+        self.modal_scope.as_ref().map_or(&[], |m| m.outside.as_slice())
+    }
 }
 
 impl RuntimeCore {
@@ -159,6 +177,13 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn allowed(&self, i: usize) -> bool {
         self.kbd.allowed(&self.tree.nodes, i)
+    }
+
+    /// The pointer may reach node `i`: as [`Self::allowed`], or it's live through the open modal
+    /// (`El::modal_live`), which only hover, cursor and press read.
+    #[inline]
+    pub(crate) fn pointer_allowed(&self, i: usize) -> bool {
+        self.kbd.pointer_allowed(&self.tree.nodes, i)
     }
 
     /// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.

@@ -47,6 +47,10 @@ pub(in crate::runtime) struct ModalScope {
     pub(in crate::runtime) layers: Vec<ActiveModal>,
     pub(in crate::runtime) members: Vec<bool>,
     pub(in crate::runtime) has_window_modal: bool,
+    /// Nodes live through every open modal (`El::modal_live`); empty when none is.
+    pub(in crate::runtime) live: Vec<bool>,
+    /// The open modals that dismiss on an outside press, innermost first.
+    pub(in crate::runtime) outside: Vec<usize>,
 }
 
 /// Whether node `i` in `nodes` is not inert and has positive opacity along its ancestor chain.
@@ -298,6 +302,12 @@ impl ModalScope {
             all.push((i, host));
         }
         if all.is_empty() { return None; }
+        // Every open modal, outermost (lowest index) first, for `El::modal_live` and dismissal.
+        let stack: Vec<usize> = all.iter().map(|&(i, _)| i).collect();
+        let outside = stack.iter().rev().copied()
+            .filter(|&m| nodes[m].handlers.get().and_then(|h| h.modal.as_ref()).is_some_and(|spec| spec.outside))
+            .collect();
+        let live = super::modal_live::through(nodes, &stack);
         let window_modal = all.iter().rev().find(|(_, h)| h.is_none()).map(|&(i, _)| i);
         let mut layers = Vec::new();
         let (mut members, has_window_modal) = if let Some(w) = window_modal {
@@ -330,7 +340,7 @@ impl ModalScope {
             }
             layers.push(ActiveModal { index: m, host: Some(h), own, host_nodes: Some(host_nodes) });
         }
-        Some(Self { layers, members, has_window_modal })
+        Some(Self { layers, members, has_window_modal, live, outside })
     }
 }
 

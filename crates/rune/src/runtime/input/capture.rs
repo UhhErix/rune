@@ -89,6 +89,9 @@ pub(crate) struct Held {
     pub(crate) drag_handler: Option<crate::el::DragFn>,
     /// Ancestor `El::claims_drag_axis` decision state for this press.
     pub(crate) claim: super::pointer::claim::DragClaim,
+    /// The open modals a press on a node live through the modal (`El::modal_live`) dismisses,
+    /// innermost first, when its release delivers it: a press that delivers on down dismissed then.
+    pub(crate) dismiss: Vec<String>,
 }
 
 impl std::fmt::Debug for Held {
@@ -108,6 +111,7 @@ impl std::fmt::Debug for Held {
             .field("touch", &self.touch)
             .field("drag_handler", &self.drag_handler.is_some())
             .field("claim", &self.claim)
+            .field("dismiss", &self.dismiss)
             .finish()
     }
 }
@@ -115,7 +119,8 @@ impl std::fmt::Debug for Held {
 impl Held {
     /// A press that just went down at `at`, inside its element and still.
     pub(crate) fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
-        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default() }
+        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, claim: Default::default(), dismiss: Vec::new() }
+        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, dismiss: Vec::new() }
     }
 
     pub(crate) fn inside(&self) -> bool { self.hit.inside() && !self.left }

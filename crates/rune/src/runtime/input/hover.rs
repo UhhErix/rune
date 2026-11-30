@@ -246,7 +246,7 @@ impl RuntimeCore {
         if let Some(top) = top {
             for &(id, _) in self.hit.hits() {
                 if let Some((i, n)) = self.tree.node_index.get(&id).map(|&i| (i, &self.tree.nodes[i]))
-                    && self.allowed(i)
+                    && self.pointer_allowed(i)
                     && n.handlers.get().is_some_and(|h| h.on_hover_change.is_some())
                     && self.node_holds(i, top)
                     && !has(&w.inside, &n.path)
@@ -261,7 +261,7 @@ impl RuntimeCore {
         if let Some(captured) = self.pointer.press.path() {
             for path in &self.pointer.hover_within {
                 if !has(&w.inside, path) && holds(path, captured)
-                    && let Some(i) = self.tree.find_path(path, |i| self.allowed(i) && !self.tree.nodes[i].handlers.hover_tracks_bounds)
+                    && let Some(i) = self.tree.find_path(path, |i| self.pointer_allowed(i) && !self.tree.nodes[i].handlers.hover_tracks_bounds)
                 {
                     w.inside.push(i);
                 }
@@ -429,7 +429,7 @@ impl RuntimeCore {
             self.pointer.pos.and_then(|(x, y)| {
                 let path = self.pointer.hovered.as_deref()?;
                 let i = self.live_index(path)?;
-                if !self.allowed(i) || self.node_disabled(i) { return None; }
+                if !self.pointer_allowed(i) || self.node_disabled(i) { return None; }
                 let cold = self.tree.nodes[i].text.as_deref()?.cold.get()?;
                 let handler = cold.on_link_hover.clone()?;
                 if cold.links.is_empty() { return None; }
@@ -555,7 +555,7 @@ impl RuntimeCore {
 
     /// The element at `path`, while it's in the tree, not leaving it, and not inert.
     pub(crate) fn hover_live(&self, path: &str) -> Option<usize> {
-        self.tree.find_path(path, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i)).filter(|&i| self.allowed(i))
+        self.tree.find_path(path, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i)).filter(|&i| self.pointer_allowed(i))
     }
 
     fn pointer_hovers(&self, i: usize, top: Option<usize>) -> bool {
@@ -572,8 +572,8 @@ impl RuntimeCore {
     fn hovered_alone_in(&self, top: Option<usize>, candidates: &[u32]) -> Option<usize> {
         if !self.tree.has_hover_alone { return None; }
         self.pointer.pos?;
-        candidates.iter().map(|&idx| idx as usize)
-            .filter(|&i| self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && self.pointer_hovers(i, top))
+        (0..self.tree.nodes.len())
+            .filter(|&i| self.tree.nodes[i].vis.hover_alone && !self.subtree_exiting(i) && self.pointer_allowed(i) && self.pointer_hovers(i, top))
             .max_by_key(|&i| self.tree.nodes[i].path.len())
     }
 
@@ -594,9 +594,9 @@ impl RuntimeCore {
         if !self.tree.has_hover_share { return Vec::new(); }
         candidates.iter().map(|&idx| idx as usize)
             .filter_map(|i| {
-                let vc = self.tree.nodes[i].vis.cold.get()?;
-                let key = vc.hover_share.as_ref()?;
-                (!self.subtree_exiting(i) && self.allowed(i) && (self.pointer_hovers(i, top) || (!vc.hover_pointer_only && self.keyboard_within(i)))).then(|| key.clone())
+                let vis = &self.tree.nodes[i].vis;
+                let key = vis.hover_share.as_ref()?;
+                (!self.subtree_exiting(i) && self.pointer_allowed(i) && (self.pointer_hovers(i, top) || (!vis.hover_pointer_only && self.keyboard_within(i)))).then(|| key.clone())
             })
             .collect()
     }
@@ -618,7 +618,9 @@ impl RuntimeCore {
             || (n.vis_flags.hover_group() && !vc.is_some_and(|c| c.hover_pointer_only) && self.keyboard_within(i));
         let capture_inside = if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
         let held = captured == Some(n.path.as_str()) && capture_inside;
-        let allowed = self.allowed(i);
+        let allowed = self.pointer_allowed(i);
+        // A held press stays hovered while it's inside, though a press scale shrank the drawn
+        // rect away from the pointer. A group stays hovered while a descendant holds the press.
         let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
         let on = allowed && (inside || held) && !shadowed && captured.is_none_or(|p| holds(&n.path, p));
         let anim = match n.hover_motion() {
@@ -641,7 +643,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let (enter, exit) = n.vis.cold.get().and_then(|c| c.group_motion.as_deref()).copied()?;
         if self.subtree_exiting(i) { return None; }
-        let allowed = self.allowed(i);
+        let allowed = self.pointer_allowed(i);
         let lit = self.group_above(i).and_then(|g| self.hover_flip(g, top, captured, alone, shared)).is_some_and(|f| f.on);
         let on = allowed && (lit || group_focused(self.kbd.focus.keyboard(), self.kbd.focus.path(), n));
         let changed = self.scene.store().target(n.id, P_GROUP_LIT).unwrap_or(0.0) != on as u8 as f32;
@@ -658,7 +660,7 @@ impl RuntimeCore {
             false
         };
         let tinted = !self.pointer.left() && self.pointer.tint_path() == Some(n.path.as_str()) && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y));
-        self.allowed(i) && ((captured == Some(n.path.as_str()) && capture_inside) || tinted)
+        self.pointer_allowed(i) && ((captured == Some(n.path.as_str()) && capture_inside) || tinted)
     }
 
     /// Whether `update_interaction` would retarget any hover, press or press-scale track from

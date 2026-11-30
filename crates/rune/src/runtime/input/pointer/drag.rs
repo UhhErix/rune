@@ -116,7 +116,7 @@ impl RuntimeCore {
             .map(|h| (h.path.clone(), h.button))
         else { return };
         if let Some(i) = self.node_index(&path)
-            && self.allowed(i)
+            && self.pointer_allowed(i)
             && self.drags_with(i, button)
         {
             let fresh = self.tree.nodes[i].handlers.on_drag.clone();
