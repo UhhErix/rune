@@ -598,6 +598,8 @@ pub(super) struct Measurement<'a> {
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
     pub(super) clock: f64,
+    pub(super) active_drag: Option<crate::dnd::ActiveDrag>,
+    pub(super) dnd_preview: Option<El>,
 }
 
 /// Owned result of completed measurement. Scene mutation consumes this once; retries never

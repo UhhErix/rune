@@ -5,6 +5,9 @@ use crate::el::{
     A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
     LayoutFn, LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn,
     SelectionCopy, VisibleRowsFn, WindowFocusFn,
+    A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DndSourceSpec, DndTargetSpec, DragEndFn, DragFn, DragOutFn, DropSpec, LanguagesFn, LayoutFn,
+    LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn, SelectionCopy,
+    VisibleRowsFn, WindowFocusFn,
 };
 
 /// One custom accessibility action registered via [`crate::El::a11y_action`].
@@ -73,6 +76,8 @@ pub(crate) struct Handlers {
     pub press_on_down: bool,
     pub on_drag_start: Option<PressFn>,
     pub on_drag_end: Option<DragEndFn>,
+    pub dnd_source: Option<Box<DndSourceSpec>>,
+    pub dnd_target: Option<Box<DndTargetSpec>>,
     pub drop: Option<Box<DropSpec>>,
     pub app_drag: Option<Box<crate::app_drag::AppDragSourceSpec>>,
     pub app_drop: Option<Box<crate::app_drag::AppDropSpec>>,
@@ -155,6 +160,7 @@ impl Handlers {
             || self.drag_out.is_some()
             || self.app_drag.is_some()
             || self.pointer_lock.is_some()
+            || self.dnd_source.is_some()
     }
 
     #[inline]
@@ -170,6 +176,7 @@ impl Handlers {
             || self.on_drag.is_some()
             || self.drag_out.is_some()
             || self.app_drag.is_some()
+            || self.dnd_source.is_some()
             || self.modal.is_some()
             || self.gestures.as_ref().is_some_and(|g| g.takes_gestures())
     }
@@ -211,6 +218,8 @@ impl Empty for Handlers {
         press_on_down: false,
         on_drag_start: None,
         on_drag_end: None,
+        dnd_source: None,
+        dnd_target: None,
         drop: None,
         app_drag: None,
         app_drop: None,

@@ -156,7 +156,7 @@ impl RuntimeCore {
         if !touch {
             self.press_selection(target, x, y);
             // Inside a draggable row, dragging drags the row; clicks still select words and lines.
-            if target.is_some_and(|t| self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some() || self.tree.nodes[t].handlers.app_drag.is_some()) {
+            if target.is_some_and(|t| self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some() || self.tree.nodes[t].handlers.app_drag.is_some() || self.tree.nodes[t].handlers.dnd_source.is_some()) {
                 self.select_step(selectable::phase::Event::Release);
             }
         }
@@ -231,7 +231,15 @@ impl RuntimeCore {
         let drag_out = self.drags_out(n).then(|| n.handlers.drag_threshold.unwrap_or(crate::drag_out::DRAG_THRESHOLD));
         let app_drag_threshold = (drag_out.is_none() && n.handlers.app_drag.is_some())
             .then(|| n.handlers.drag_threshold.unwrap_or(crate::drag_out::DRAG_THRESHOLD));
-        let drag_handler = (drag_out.is_none() && app_drag_threshold.is_none()).then(|| n.handlers.on_drag.clone()).flatten();
+        let dnd_threshold = (drag_out.is_none() && app_drag_threshold.is_none() && n.handlers.dnd_source.as_ref().is_some_and(|s| s.payload.is_some()))
+            .then(|| n.handlers.drag_threshold.unwrap_or(crate::dnd::DND_THRESHOLD));
+        let drag_handler = (drag_out.is_none() && app_drag_threshold.is_none() && dnd_threshold.is_none()).then(|| n.handlers.on_drag.clone()).flatten();
+        if let Some(threshold) = dnd_threshold {
+            let [lx, ly] = self.to_local(ti, x, y);
+            self.arm_dnd(path.clone(), (x, y), (lx, ly), threshold);
+        } else {
+            self.disarm_dnd();
+        }
         if drag_handler.is_some() {
             self.frame.queue.push(Action::Drag(path.clone(), d, crate::PointerButton::Primary));
         }
@@ -263,6 +271,11 @@ impl RuntimeCore {
         #[cfg(target_os = "linux")]
         self.primary_released();
         self.host.titlebar.release_primary();
+        // A release ending an in-app drag drops its payload, and presses nothing.
+        if self.dnd_pointer_up(x, y) {
+            self.pointer.pos = Some((x, y));
+            return;
+        }
         if self.finish_app_drag_on_up(x, y) {
             self.pointer.pos = Some((x, y));
             if self.in_viewport(x, y) {

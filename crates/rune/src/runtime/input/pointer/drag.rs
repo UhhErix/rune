@@ -25,6 +25,7 @@ impl RuntimeCore {
     /// and the release that follows does nothing. A press selecting text lets go where the
     /// selection stands, without a click. False when no drag is held.
     pub(in crate::runtime) fn cancel_drag(&mut self) -> bool {
+        if self.cancel_dnd() { return true; }
         self.cancel_drag_with(false)
     }
 

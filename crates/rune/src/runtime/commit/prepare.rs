@@ -141,6 +141,8 @@ impl RuntimeCore {
             kept_lists: Vec::new(),
             panic: &mut panic,
             clock: self.clock,
+            active_drag: None,
+            dnd_preview: None,
         };
         drop(m.finish(&mut self.text, &Tx::default()));
         self.text.keep_prepared(&before, PREPARE_BYTES)

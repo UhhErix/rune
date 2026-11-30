@@ -63,6 +63,8 @@ pub(in crate::runtime) enum Action {
     Files(drop_dispatch::FileEvent),
     /// An in-app typed payload drag started, hovered, dropped, or ended (`app_drag`).
     AppDrag(app_drag::AppDragAction),
+    /// An in-app pointer drag started, moved, dropped, or cancelled (`dnd_dispatch`).
+    Dnd(dnd_dispatch::DndEvent),
     /// `stage`: a playground step pressed it, for the stage (`Play::press`).
     Key { ev: KeyEvent, repeat: bool, stage: bool },
     KeyUp(KeyEvent),
@@ -440,6 +442,7 @@ impl RuntimeCore {
             }
             Action::Files(event) => self.run_files(app, event, one),
             Action::AppDrag(event) => self.run_app_drag(app, event, one),
+            Action::Dnd(event) => self.run_dnd(app, event, one),
             Action::Key { ev, repeat, stage } => {
                 if self.kbd.held_gate(None, Some(&ev.key), repeat) {
                     self.kbd.note_key_consumed(false);

@@ -39,6 +39,10 @@ impl RuntimeCore {
                 self.app_drag_pointer_move(x, y);
             }
         }
+        // An in-app drag (`El::draggable`) armed or under way takes the move.
+        if self.dnd_pointer_move(app, x, y) {
+            return;
+        }
         let Some(held) = self.pointer.press.held() else {
             if self.edit.selectable.phase.drag_active() {
                 self.selection_drag(x, y);
@@ -119,6 +123,7 @@ impl RuntimeCore {
             || self.pointer.press_inside() != capture_inside
             || self.pointer.drag_out_request.is_some()
             || self.host.titlebar.action.is_some()
+            || self.pointer.dnd.is_dragging()
             || self.hovered_link() != prev_link
             || self.pointer.press_held().is_some_and(|h| h.link.is_some() && !h.moved && h.inside()) != prev_link_pressed
             || self.selection_drag_snapshot() != prev_sel
@@ -226,6 +231,7 @@ impl RuntimeCore {
     pub fn cursor(&self) -> crate::el::Cursor {
         let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y)) else { return crate::el::Cursor::Default };
         if let Some(pan) = self.autoscroll_cursor() { return pan; }
+        if self.pointer.dnd.is_dragging() { return crate::el::Cursor::Grabbing; }
         // An element on its way out has no cursor: `Cursor::Hidden` ends when it's removed.
         // Selectable text and hoverable hit targets keep their own cursor inside a pressable or
         // draggable ancestor.

@@ -168,6 +168,7 @@ impl capture::PointerState {
         }
         self.file_drag.hovered = None;
         self.file_drag.within_hovered.clear();
+        self.dnd.forget_targets();
     }
 
     pub(super) fn drop_hover_key<'a>(&self, node: impl Fn(&str) -> Option<&'a Node>, accepted: bool) -> Option<String> {
