@@ -1,0 +1,1 @@
+- **`ImageCanvas` annotates an image in place: freehand, arrow and rectangle tools (`CanvasTool`, `CanvasAnnotation`), an eight-handle crop rectangle (`CropRect`, `CropHandle`), undo and redo, and PNG export of the cropped, annotated result**, with its state in `ImageCanvasState`.
