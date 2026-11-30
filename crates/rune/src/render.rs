@@ -65,6 +65,8 @@ pub use loss_latch::GpuLossPolicy;
 #[cfg(test)]
 mod abi_tests;
 #[cfg(test)]
+mod backdrop_saturate_tests;
+#[cfg(test)]
 mod backdrop_tests;
 #[cfg(test)]
 mod gradient_text_tests;

@@ -251,7 +251,15 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
     if v.cold.clip.is_some() || v.cold.clip_radius.is_some() {
         if !d.iter().any(|(p, _)| p.starts_with("overflow")) { d.push(("overflow", "hidden".into())); }
     }
-    if v.cold.backdrop_blur > 0.0 && !reduced_transparency { d.push(("backdrop-filter", format!("blur({})", px(v.cold.backdrop_blur)))); }
+    if v.cold.backdrop_blur > 0.0 && !reduced_transparency {
+        let sat = v.cold.backdrop_saturation;
+        let filter = if (sat - 1.0).abs() > 1e-4 {
+            format!("blur({}) saturate({})", px(v.cold.backdrop_blur), num(sat))
+        } else {
+            format!("blur({})", px(v.cold.backdrop_blur))
+        };
+        d.push(("backdrop-filter", filter));
+    }
     let mut filters = Vec::new();
     if v.blur > 0.0 { filters.push(format!("blur({})", px(v.blur))); }
     if (v.cold.saturation - 1.0).abs() > 1e-4 { filters.push(format!("saturate({})", num(v.cold.saturation))); }
