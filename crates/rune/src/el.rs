@@ -19,6 +19,7 @@ mod backdrop;
 mod child_exit;
 pub(crate) mod data;
 mod direction;
+pub(crate) mod dnd;
 pub(crate) mod drop;
 pub(crate) mod effect;
 mod element_info;
@@ -61,6 +62,7 @@ pub(crate) use crate::clipboard::tx::{ClipboardRead, CopyImageCallback, CopyImag
 pub use crate::cursor::{Cursor, CursorImage};
 pub use direction::Direction;
 pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_side, mirror_text, mirror_visual, step as step_direction};
+pub(crate) use dnd::{DndSourceSpec, DndTargetSpec};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo};
 pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::FocusSpec;
