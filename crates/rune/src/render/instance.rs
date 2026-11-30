@@ -215,7 +215,17 @@ pub const KIND_SEGMENT: f32 = Kind::Segment.as_f32();
 pub const KIND_TRIANGLE: f32 = Kind::Triangle.as_f32();
 /// An RGBA image (`El::pixels`): `uv.xy` its origin in the image atlas, `uv.zw` its size in
 /// texels, drawn scaled into `rect` with the element's corner `radii`; `fill.a` is the opacity.
+/// `params.z` holds the image flags, with `El::saturate` above them ([`image_saturation_bits`]).
 pub const KIND_IMAGE: f32 = Kind::Image.as_f32();
+
+/// The `params.z` bits an image's saturation takes (`El::saturate`): none for `1.0`, else
+/// `1 + round(saturation * IMAGE_SATURATION_SCALE)` shifted above the flag bits. The sum stays an
+/// integer an `f32` holds exactly (saturation is at most 64).
+pub(crate) fn image_saturation_bits(saturation: f32) -> u32 {
+    if !saturation.is_finite() || saturation == 1.0 { return 0; }
+    let code = (saturation.clamp(0.0, 64.0) * shader_consts::IMAGE_SATURATION_SCALE as f32).round() as u32 + 1;
+    code << shader_consts::IMAGE_SATURATION_SHIFT
+}
 /// Balanced scope records in the painter stream. They occupy instance indices but are never
 /// rasterized as ordinary quads. Keep scopes intact when partitioning compositor lists.
 pub const KIND_LAYER: f32 = Kind::Layer.as_f32();

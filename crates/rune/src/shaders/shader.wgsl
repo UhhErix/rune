@@ -527,7 +527,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             col = mix(i.fill, i.border, t) * (ring * dash_cov(arc.x, arc.y, i.uv.xyz));
         } else {
             // Image (kind 7): params.z is a bitmask: bit 0 = premultiplied, bit 1 = alpha tint in
-            // fill, bit 2 = nearest-neighbour sampling. params.w selects wrap mode: <= 1.5 uses
+            // fill, bit 2 = nearest-neighbour sampling, bits 3+ = saturation. params.w selects wrap mode: <= 1.5 uses
             // i.rect clamped to [lo, hi] (border unused); 2 = Extend, 3 = Repeat, 4 = Mirror
             // against the placed rect in i.border.
             let flags = u32(max(i.params.z, 0.0) + 0.5);
@@ -585,6 +585,14 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 }
             } else {
                 c = vec4<f32>(0.0);
+            }
+            // El::saturate: bits 3 and up hold 1 + saturation * 256 (0 = unchanged), mixed about
+            // Rec. 709 luminance and clamped back into premultiplied range.
+            let sat_code = flags >> 3u;
+            if (sat_code != 0u) {
+                let sat = f32(sat_code - 1u) / 256.0;
+                let luma = dot(c.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+                c = vec4<f32>(clamp(mix(vec3<f32>(luma), c.rgb, sat), vec3<f32>(0.0), vec3<f32>(c.a)), c.a);
             }
             let cov = clamp(0.5 - d, 0.0, 1.0);
             if (tinted) {

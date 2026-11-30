@@ -119,6 +119,7 @@ impl RuntimeCore {
                 if image_filter == crate::ImageFilter::Nearest {
                     flags |= crate::render::shader_consts::IMAGE_FLAG_NEAREST;
                 }
+                flags |= crate::render::image_saturation_bits(n.vis.saturation);
                 let fill = match pixels_tint {
                     Some(tint) => {
                         flags |= crate::render::shader_consts::IMAGE_FLAG_TINT;
