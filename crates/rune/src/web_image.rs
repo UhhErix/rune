@@ -69,7 +69,7 @@ pub struct WebImageDraw {
     /// when `unscaled` is true.
     pub fit: Option<crate::SurfaceFit>,
     /// Horizontal and vertical anchor (`El::surface_anchor`, CSS `object-position`).
-    pub anchor: [crate::Align; 2],
+    pub anchor: [f32; 2],
     /// Draw at intrinsic size without scaling (`El::surface_unscaled`, CSS `object-fit: none`).
     pub unscaled: bool,
     /// Nearest-neighbour sampling (`El::image_filter(ImageFilter::Nearest)`, CSS `pixelated`).
@@ -163,18 +163,13 @@ pub(crate) fn css_fit(fit: Option<crate::SurfaceFit>, unscaled: bool) -> &'stati
 }
 
 #[inline]
-pub(crate) fn css_position(anchor: [crate::Align; 2]) -> &'static str {
-    match anchor {
-        [crate::Align::Start, crate::Align::Start] => "0% 0%",
-        [crate::Align::Start, crate::Align::Center] => "0% 50%",
-        [crate::Align::Start, crate::Align::End] => "0% 100%",
-        [crate::Align::Center, crate::Align::Start] => "50% 0%",
-        [crate::Align::Center, crate::Align::Center] => "50% 50%",
-        [crate::Align::Center, crate::Align::End] => "50% 100%",
-        [crate::Align::End, crate::Align::Start] => "100% 0%",
-        [crate::Align::End, crate::Align::Center] => "100% 50%",
-        [crate::Align::End, crate::Align::End] => "100% 100%",
-    }
+pub(crate) fn css_position(anchor: [f32; 2]) -> String {
+    let pct = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) * 100.0 } else { 50.0 };
+    let fmt = |v: f32| {
+        let r = (v * 100.0).round() / 100.0;
+        if r.fract().abs() < 1e-6 { format!("{}", r as i64) } else { format!("{r}") }
+    };
+    format!("{}% {}%", fmt(pct(anchor[0])), fmt(pct(anchor[1])))
 }
 
 /// Serializes `draws` for `bridge.js::syncWebImages`.
