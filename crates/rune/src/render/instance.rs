@@ -200,6 +200,9 @@ const KIND_SLOT_LUT: [Option<Kind>; 30] = {
 /// gives per-side widths `[top, right, bottom, left]`; `params.x` is then the widest.
 pub const KIND_RECT: f32 = Kind::Rect.as_f32();
 pub const KIND_SHADOW: f32 = Kind::Shadow.as_f32();
+/// Glyph-atlas or outline text. When `radii[3] == 0.0` (atlas glyph) and `radii[1..=2]` is
+/// non-zero, `radii[1..=2]` holds the linear gradient step per device pixel and ink runs from
+/// `fill` at the minimum-projection corner of `rect` to `border` at the opposite corner.
 pub const KIND_GLYPH: f32 = Kind::Glyph.as_f32();
 /// Inset shadow inside a rounded rect: `params.x` spread, `params.z` sigma, `uv.xy` offset.
 pub const KIND_INSET: f32 = Kind::Inset.as_f32();
@@ -476,6 +479,14 @@ impl Instance {
         Some(effect_mark(self))
     }
 
+    /// An atlas glyph (`radii[3] == 0`, not an outline glyph) filled with a linear gradient
+    /// (`El::text_gradient`): `radii[1..=2]` is the ramp per device pixel and `border` its end
+    /// colour, so `border` scales with opacity like `fill`.
+    #[inline]
+    pub(crate) fn gradient_glyph(&self) -> bool {
+        self.kind() == Some(Kind::Glyph) && self.radii[3] == 0.0 && (self.radii[1] != 0.0 || self.radii[2] != 0.0)
+    }
+
     /// Scales only the colour and opacity fields of this instance by `opacity`, leaving
     /// non-colour payloads (outline glyph records, wrapped-image placement rects, layer pivots,
     /// effect marks, wrap modes, etc.) untouched. Mirrors `crates/rune-gpu/src/springs.wgsl`.
@@ -487,7 +498,9 @@ impl Instance {
         let Some(kind) = self.kind() else {
             return;
         };
-        let f = kind.opacity_fields();
+        let mut f = kind.opacity_fields();
+        // A gradient atlas glyph's `border` is its ramp's end colour (`El::text_gradient`).
+        if self.gradient_glyph() { f.border = true; }
         if f.fill { self.fill = self.fill.map(|v| v * opacity); }
         if f.border { self.border = self.border.map(|v| v * opacity); }
         if f.uv { self.uv = self.uv.map(|v| v * opacity); }

@@ -323,7 +323,15 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
     if let Some(tt) = crate::runtime::web_a11y::text_transform_name(spec.case) {
         d.push(("text-transform", tt.into()));
     }
-    d.push(("color", color(spec.color)));
+    if let Some(g) = spec.cold.gradient.as_deref() {
+        d.push(("background-image", gradient(g, (0.0, 0.0))));
+        d.push(("-webkit-background-clip", "text".into()));
+        d.push(("background-clip", "text".into()));
+        d.push(("-webkit-text-fill-color", "transparent".into()));
+        d.push(("color", "transparent".into()));
+    } else {
+        d.push(("color", color(spec.color)));
+    }
     match spec.align {
         crate::el::Align::Start => {}
         crate::el::Align::Center => d.push(("text-align", "center".into())),

@@ -64,8 +64,10 @@ fn vs_springs(input: In, @builtin(instance_index) instance: u32) -> Out {
     // Match CPU opacity folding (`render/instance.rs` `Kind::opacity_fields` / `Instance::scale_opacity`):
     // - Scale `fill` on every colour-bearing kind (not LayerEnd (9) or Effect (12)).
     // - Scale `border` ONLY on kinds whose `border` holds a colour: Rect (0), Gradient (4),
-    //   Dashed (10), and Radial (11). Every other kind stores non-colour payloads or zeroes in
-    //   `border` (Glyph outline records, Image wrapped placement rect, Layer pivot, Effect mark).
+    //   Dashed (10), Radial (11), and a gradient atlas glyph (2 with `radii.w == 0` and a
+    //   non-zero ramp in `radii.yz`, `El::text_gradient`). Every other kind stores non-colour
+    //   payloads or zeroes in `border` (Glyph outline records, Image wrapped placement rect,
+    //   Layer pivot, Effect mark).
     // - Scale `uv` ONLY on Gradient (4, bottom colour).
     // - Scale `params.w` ONLY on Rect (0) and Gradient (4, `border_over` opacity).
     if (!(kind > 8.5 && kind < 9.5) && !(kind > 11.5 && kind < 12.5)) {
@@ -79,6 +81,8 @@ fn vs_springs(input: In, @builtin(instance_index) instance: u32) -> Out {
         i.uv *= alpha;
         i.params.w *= alpha;
     } else if (kind > 9.5 && kind < 11.5) {
+        i.border *= alpha;
+    } else if (kind > 1.5 && kind < 2.5 && i.radii.w == 0.0 && (i.radii.y != 0.0 || i.radii.z != 0.0)) {
         i.border *= alpha;
     }
     // Outline glyphs (kind 2, radii.w > 0) keep their pen in screen-space device pixels in

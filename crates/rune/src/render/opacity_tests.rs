@@ -319,12 +319,16 @@ fn springs_wgsl_opacity_rules_match_kind_opacity_fields_and_gpu_parity() {
     // Guard against reintroducing a blocklist `border *= alpha` fallback in `springs.wgsl`.
     let border_scales = SPRINGS_SHADER.matches("i.border *= alpha;").count();
     assert_eq!(
-        border_scales, 3,
-        "springs.wgsl must allowlist border scaling only on Rect, Gradient, and Dashed/Radial",
+        border_scales, 4,
+        "springs.wgsl must allowlist border scaling only on Rect, Gradient, Dashed/Radial, and gradient atlas glyphs",
     );
     assert!(
         SPRINGS_SHADER.contains("else if (kind > 9.5 && kind < 11.5)"),
         "springs.wgsl must positively allowlist Dashed (10) and Radial (11) for border scaling",
+    );
+    assert!(
+        SPRINGS_SHADER.contains("else if (kind > 1.5 && kind < 2.5 && i.radii.w == 0.0 && (i.radii.y != 0.0 || i.radii.z != 0.0))"),
+        "springs.wgsl must scale a glyph's border only when it is a gradient atlas glyph (Instance::gradient_glyph)",
     );
 
     // Real-GPU parity: draw every rasterized primitive kind with non-zero sentinel `border`
