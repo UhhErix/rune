@@ -247,7 +247,7 @@ impl RuntimeCore {
             .map(|h| (h.path.clone(), h.button))
         else { return };
         if let Some(i) = self.node_index(&path)
-            && self.allowed(i)
+            && self.pointer_allowed(i)
             && self.drags_with(i, button)
         {
             let fresh = self.tree.nodes[i].handlers.on_drag.clone();
@@ -314,6 +314,9 @@ impl RuntimeCore {
     /// `(x, y)`. Mouse presses run this on down; touch presses defer it until tap-up so panning
     /// a scroll view keeps any focused field and soft keyboard open.
     pub(in crate::runtime) fn apply_press_focus(&mut self, ti: usize, x: f32, y: f32, on_link: bool) {
+        // A node live through the open modal (`El::modal_live`) takes the press, but no focus:
+        // focus stays inside the modal, and nothing blurs.
+        if !self.modal_member(ti) { return; }
         let n = &self.tree.nodes[ti];
         // Clicking a link leaves focus where it is (a composer keeps typing). Selectable text
         // off its links isn't a control: the press blurs, as a click on plain content does.
@@ -396,7 +399,7 @@ impl RuntimeCore {
             self.edit.clear_input_click();
         }
         if let Some(i) = self.active_modal()
-            && target.is_none_or(|t| !self.allowed(t))
+            && target.is_none_or(|t| !self.pointer_allowed(t))
         {
             self.host.titlebar.other_press();
             if !self.point_in_modal(i, x, y)
@@ -406,6 +409,15 @@ impl RuntimeCore {
             }
             return false;
         }
+        // A press on a node live through the open modal (`El::modal_live`) dismisses the open
+        // modals that dismiss on an outside press, innermost first, and then goes on to the node
+        // in the same frame: on down for a press delivered on down, else at release.
+        let live = target.is_some_and(|t| !self.modal_member(t));
+        let dismiss: Vec<String> = if live {
+            self.kbd.outside_modals().iter().map(|&i| self.tree.nodes[i].path.clone()).collect()
+        } else {
+            Vec::new()
+        };
         self.playground_pointer_down(app, x);
         if !touch {
             self.press_selection(target, x, y);
@@ -446,7 +458,7 @@ impl RuntimeCore {
         let second = n.handlers.on_double_press.is_some() && pending.is_some_and(|first| {
             first.path == n.path && press_run::follows(first.at, first.point, now, (x, y), self.double_click_interval)
         });
-        if let Some(ji) = self.textbox_input(ti) {
+        if let Some(ji) = self.textbox_input(ti).filter(|_| !live) {
             if touch {
                 self.input_touch_down(ji, (x, y), now, second, link.filter(|_| ji == ti));
             } else {
@@ -458,6 +470,18 @@ impl RuntimeCore {
         if !touch {
             self.apply_press_focus(ti, x, y, on_link);
         }
+        let n = &self.tree.nodes[ti];
+        // A press delivered on down dismisses first, ahead of its drag and its press; one
+        // delivered at release keeps its dismissals for `release`.
+        let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
+        let held_dismiss = if on_down {
+            for path in dismiss {
+                self.frame.queue.push(Action::Dismiss(path));
+            }
+            Vec::new()
+        } else {
+            dismiss
+        };
         let n = &self.tree.nodes[ti];
         let r = n.target;
         let [lx, ly] = self.to_local(ti, x, y);
@@ -485,13 +509,13 @@ impl RuntimeCore {
         if drag_handler.is_some() {
             self.frame.queue.push(Action::Drag(path.clone(), d, crate::PointerButton::Primary));
         }
-        let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
         if on_down {
             let point = self.pointer_event(ti, x, y);
             self.frame.queue.push(Action::Press(path.clone(), crate::PointerButton::Primary, false, Some(point)));
         }
         let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler);
         held.touch = touch;
+        held.dismiss = held_dismiss;
         self.pointer.press.hold(held);
         true
     }
@@ -578,10 +602,19 @@ impl RuntimeCore {
             && h.button == crate::PointerButton::Primary
             && self.live_index(&h.path).is_some_and(|i| self.tree.nodes[i].handlers.on_double_press.is_some()))
             .then(|| capture::FirstClick { path: h.path.clone(), at: h.down_at, point: h.at });
-        let Some(held) = self.pointer.press.release(first) else { return false };
+        let Some(mut held) = self.pointer.press.release(first) else { return false };
         let (inside, double) = (held.inside(), held.hit.second());
+        let scrolled = held.hit == capture::Hit::Cancelled;
+        let dismiss = std::mem::take(&mut held.dismiss);
         let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, .. } = *held;
         if !left { self.refresh_hover_within(); }
+        // A press on a live node (`El::modal_live`) dismisses the open modals before it delivers
+        // anything, in this frame's queue; a scroll that took the press dismisses nothing.
+        if !scrolled {
+            for modal in dismiss {
+                self.frame.queue.push(Action::Dismiss(modal));
+            }
+        }
         if moved { self.pointer.clear_press_clicks(); }
         if input_capture {
             if input_following
@@ -668,7 +701,7 @@ impl RuntimeCore {
     fn cursor_origin(&self, x: f32, y: f32) -> Option<usize> {
         match self.pointer.press.path() {
             Some(_) if self.edit.selectable.phase.dragging() => self.selection_holder(),
-            Some(p) => self.live_index(p).filter(|&i| self.allowed(i)),
+            Some(p) => self.live_index(p).filter(|&i| self.pointer_allowed(i)),
             // Moving layout holds hover: the cursor stays with what the pointer was over.
             None => self.held_hover().flatten().or_else(|| self.cursor_target(x, y)),
         }

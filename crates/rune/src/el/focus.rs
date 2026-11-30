@@ -129,6 +129,8 @@ pub(crate) struct ModalSpec {
     pub outside: bool,
     pub wheel_outside: bool,
     pub secondary_repost: Option<bool>,
+    /// [`El::modal_live`]: the keys whose nodes (and their subtrees) stay live while it's open.
+    pub live: Vec<String>,
 }
 
 impl El {
@@ -663,21 +665,48 @@ impl El {
     /// `has_popup`, and `controls` states, and inert to assistive actions—while pointer and
     /// keyboard input stay blocked outside the modal.
     pub fn modal<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None,
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, live: Vec::new(),
             dismiss: Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))) });
         self
     }
     /// [`El::modal`] whose dismissal gets the change's [`Tx`]: a dialog that closes at once
     /// (`tx.instant()`), say.
     pub fn modal_tx<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None,
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, live: Vec::new(),
             dismiss: Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))) });
         self
     }
     /// Trap focus and make the background inert while mounted, with no Escape or outside-click
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
     pub fn modal_trap(mut self) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, dismiss: None });
+        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, live: Vec::new(), dismiss: None });
+        self
+    }
+    /// Keeps the nodes with these keys, and everything inside them, live while this modal is open
+    /// (call it after [`El::modal`] or [`El::modal_tx`]): a menu's bar stays hoverable, and its
+    /// presses land. Such a node gets the pointer, its cursor and its presses as it does with no
+    /// modal open. It stays outside the modal's scope for focus, keys and assistive technology:
+    /// Tab stays in the modal, and a press on the node is pointer-only. A press on it first
+    /// dismisses each open modal that dismisses on an outside press, innermost first, then
+    /// delivers the press, in the same frame. A nested modal keeps a node live only when it names
+    /// it too, so a dialog over a menu makes the bar inert again. With no modal open, or with
+    /// the default (no keys), nothing changes.
+    ///
+    /// ```
+    /// use rune::{El, col};
+    ///
+    /// struct App { open: bool }
+    /// let _menu: El = col()
+    ///     .role("menu")
+    ///     .modal(true, |s: &mut App| s.open = false)
+    ///     .modal_live(["menubar"]);
+    /// ```
+    pub fn modal_live<K: Into<String>>(mut self, keys: impl IntoIterator<Item = K>) -> Self {
+        if let Some(h) = self.handlers.get_mut_if_some()
+            && let Some(m) = &mut h.modal
+        {
+            m.live = keys.into_iter().map(Into::into).collect();
+        }
         self
     }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
