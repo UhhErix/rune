@@ -6,6 +6,7 @@ mod layers;
 pub(in crate::runtime) mod pose;
 mod primitives;
 pub(in crate::runtime) mod subtree;
+mod self_clip;
 
 impl RuntimeCore {
     pub(in crate::runtime) fn build(&mut self) -> bool {
