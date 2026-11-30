@@ -28,6 +28,12 @@ pub use audio::AudioPosition;
 pub use audio::AudioPushError;
 pub use audio::SampleFormat;
 pub use audio::list_audio_input_devices;
+#[cfg(target_os = "windows")]
+pub use native_surface::ExternalHostCallback;
+#[cfg(target_os = "windows")]
+pub use native_surface::ExternalHostEvent;
+#[cfg(target_os = "windows")]
+pub use native_surface::ExternalLayer;
 pub use native_surface::NativeSurface;
 pub use native_surface::SurfaceFit;
 pub use recorder::FakeMicrophone;

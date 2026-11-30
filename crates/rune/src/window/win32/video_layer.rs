@@ -13,13 +13,14 @@
 //! region the UI presents, which costs nothing while it's still but 12-15% of an integrated GPU
 //! while it animates (`proof\video-win\layer`).
 
-use crate::native_surface::{SurfaceDraw, place};
+use crate::native_surface::{ExternalHostEvent, SurfaceDraw, place};
 use crate::platform::win32::dcomp_handover::Handover;
 use crate::time::Instant;
 use crate::video::LayerSurface;
 use std::sync::Arc;
 use std::time::Duration;
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
+use windows::core::Interface;
 
 /// How long no layer shows before the UI's swap chain goes back to opaque.
 const OPAQUE_AFTER: Duration = Duration::from_secs(2);
@@ -108,6 +109,15 @@ struct Entry {
     logged: Option<(bool, bool, bool, bool, bool, bool, bool, bool)>,
 }
 
+/// An external surface's visual under the UI (`NativeSurface::set_external_layer` /
+/// `set_external_host`): the visual and the `ExternalLayer::id` it shows (`None` for a host's
+/// empty visual), and the rect it was last placed at.
+struct ExternalEntry {
+    key: usize,
+    visual: Option<(IDCompositionVisual, Option<u64>)>,
+    last_rect: Option<[i32; 4]>,
+}
+
 /// What a frame does about the window's layers.
 #[derive(Default)]
 pub(in crate::window) struct Frame {
@@ -133,6 +143,7 @@ enum Opaque {
 #[derive(Default)]
 pub(in crate::window) struct VideoLayers {
     entries: Vec<Entry>,
+    externals: Vec<ExternalEntry>,
     /// The UI's swap chain should composite premultiplied (Some(true)) or opaque (Some(false));
     /// `Host::draw` makes it so before its next frame.
     pending_alpha: Option<bool>,
@@ -147,6 +158,66 @@ pub(in crate::window) struct VideoLayers {
 }
 
 impl VideoLayers {
+    /// Places external surface `d`'s visual under the UI at its rect: the app's DirectComposition
+    /// surface (`ExternalLayer`), or an empty visual its host fills (`ExternalHostEvent`, sent
+    /// whenever the visual or its rect changes). Punched once the UI composites premultiplied
+    /// (`punch`); until then, or without a DirectComposition target, the frame asks for another.
+    /// True when the tree changed and needs a commit.
+    #[allow(unsafe_code)]
+    fn external(&mut self, d: &SurfaceDraw, handover: Option<&Handover>, punch: bool, out: &mut Frame) -> bool {
+        let Some(h) = handover else {
+            out.again = true;
+            return false;
+        };
+        let key = d.surface.key();
+        let rect = [d.rect[0].round() as i32, d.rect[1].round() as i32, d.rect[2].round().max(1.0) as i32, d.rect[3].round().max(1.0) as i32];
+        let entry = match self.externals.iter().position(|e| e.key == key) {
+            Some(i) => &mut self.externals[i],
+            None => {
+                self.externals.push(ExternalEntry { key, visual: None, last_rect: None });
+                self.externals.last_mut().unwrap()
+            }
+        };
+        let mut changed = false;
+        match d.surface.external_layer() {
+            Some(layer) if entry.visual.as_ref().is_none_or(|(_, id)| *id != Some(layer.id)) => {
+                if let Some((old, _)) = entry.visual.take() {
+                    h.remove(&old);
+                }
+                if let Ok(v) = h.add_under(layer.handle) {
+                    entry.visual = Some((v, Some(layer.id)));
+                    changed = true;
+                }
+            }
+            Some(_) => {}
+            None if entry.visual.is_none() => {
+                if let Ok(v) = h.add_under_empty() {
+                    entry.visual = Some((v, None));
+                    changed = true;
+                }
+            }
+            None => {}
+        }
+        let Some((visual, _)) = &entry.visual else { return changed };
+        if changed || entry.last_rect != Some(rect) {
+            // SAFETY: COM calls on a visual this window's DirectComposition device made.
+            unsafe {
+                visual.SetOffsetX2(rect[0] as f32).ok();
+                visual.SetOffsetY2(rect[1] as f32).ok();
+            }
+            entry.last_rect = Some(rect);
+            changed = true;
+            d.surface.notify_external_host(ExternalHostEvent {
+                hwnd: h.hwnd(),
+                dcomp_device: h.device_raw() as usize,
+                slot_visual: visual.as_raw() as usize,
+                rect,
+            });
+        }
+        if punch { out.punched.push(key) } else { out.again = true }
+        changed
+    }
+
     /// Before a frame's surfaces are prepared: steps each drawn clip and carries out its effect.
     pub(in crate::window) fn frame(&mut self, draws: &[SurfaceDraw], instances: &[crate::render::Instance], handover: Option<&Handover>, premultiplied: bool, punch_ready: bool) -> Frame {
         let mut out = Frame::default();
@@ -154,7 +225,20 @@ impl VideoLayers {
         let isolated_now = crate::render::isolated_surfaces(draws, instances);
         let mut wanted = false;
         let mut kept = Vec::with_capacity(draws.len());
+        let mut kept_ext = Vec::new();
+        let mut ext_dirty = false;
         for (draw_index, d) in draws.iter().enumerate() {
+            // A surface an app's own DirectComposition content fills (`NativeSurface::set_external_layer`
+            // or `set_external_host`) is a layer under the UI, whatever it plays.
+            if d.surface.external_layer().is_some() || d.surface.has_external_host() {
+                let key = d.surface.key();
+                if !kept_ext.contains(&key) {
+                    kept_ext.push(key);
+                    wanted = true;
+                    ext_dirty |= self.external(d, handover, premultiplied && punch_ready, &mut out);
+                }
+                continue;
+            }
             let (Some(video), Some(frame)) = (d.surface.video(), d.surface.latest()) else { continue };
             let key = d.surface.key();
             if kept.contains(&key) {
@@ -229,7 +313,17 @@ impl VideoLayers {
             }
             drawn
         });
-        if self.entries.len() != before
+        let ext_before = self.externals.len();
+        self.externals.retain(|e| {
+            let drawn = kept_ext.contains(&e.key);
+            if !drawn
+                && let (Some(h), Some((v, _))) = (handover, &e.visual)
+            {
+                h.remove(v);
+            }
+            drawn
+        });
+        if (self.entries.len() != before || self.externals.len() != ext_before || ext_dirty)
             && let Some(h) = handover
         {
             h.commit().ok();
@@ -271,6 +365,11 @@ impl VideoLayers {
     pub(in crate::window) fn release(&mut self, handover: Option<&Handover>) {
         for e in self.entries.drain(..) {
             release(handover, &e);
+        }
+        for e in self.externals.drain(..) {
+            if let (Some(h), Some((v, _))) = (handover, &e.visual) {
+                h.remove(v);
+            }
         }
         if let Some(h) = handover {
             h.commit().ok();

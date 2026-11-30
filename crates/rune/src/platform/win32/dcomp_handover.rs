@@ -54,12 +54,31 @@ impl Handover {
             root.AddVisual(&visual, true, None).map_err(|e| format!("AddVisual: {e}"))?;
             target.SetRoot(&root).map_err(|e| format!("SetRoot: {e}"))?;
             Ok(Handover {
+                hwnd,
                 device,
                 target,
                 root,
                 visual,
                 topmost,
             })
+        }
+    }
+
+    /// The window this target composes (`ExternalHostEvent::hwnd`).
+    pub(crate) fn hwnd(&self) -> isize { self.hwnd }
+
+    /// The raw `IDCompositionDevice`, for an external host that adds its own visuals
+    /// (`ExternalHostEvent::dcomp_device`).
+    pub(crate) fn device_raw(&self) -> *mut std::ffi::c_void { self.device.as_raw() }
+
+    /// An empty visual under the UI's, for an external host to fill (`NativeSurface::set_external_host`),
+    /// uncommitted.
+    pub(crate) fn add_under_empty(&self) -> Result<IDCompositionVisual, String> {
+        // SAFETY: COM calls on our device and visuals.
+        unsafe {
+            let visual = self.device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
+            self.root.AddVisual(&visual, false, &self.visual).map_err(|e| format!("AddVisual: {e}"))?;
+            Ok(visual)
         }
     }
 
