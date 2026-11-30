@@ -666,36 +666,47 @@ impl RuntimeCore {
     }
 
     /// `Tx::scroll_into_view` on x: scrolls the nearest horizontal viewport around row `key`
-    /// (within `scope`, when given) just far enough to show it, leaving its `El::scroll_margin`.
-    pub(in crate::runtime) fn reveal_row_x(&mut self, scope: Option<&str>, key: &str) {
+    /// (within `scope`, when given) just far enough to show it, leaving its `El::scroll_margin`. True when it moved one.
+    pub(in crate::runtime) fn reveal_row_x(&mut self, scope: Option<&str>, key: &str) -> bool {
         let target = self.live_named(scope, key)
             .map(|i| (i, self.tree.nodes[i].target[0], self.tree.nodes[i].local.w))
             .or_else(|| {
                 let (i, [x0, _, x1, _]) = self.highlight_target_in(&self.tree.nodes, scope, key)?;
                 (!self.subtree_exiting(i)).then_some((i, x0, (x1 - x0).max(0.0)))
             });
-        let Some((i, target_x, target_w)) = target else { return };
-        let Some(v) = std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent)
-            .take_while(|&p| in_scope(&self.tree.nodes[p].path, scope))
-            .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x()) else { return };
-        let view = &self.tree.nodes[v];
-        // From the viewport's start edge: its right, right to left.
-        let start = match view.flow {
-            crate::el::Flow::Ltr => target_x - view.target[0],
-            crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
+        let (v, left, width) = if let Some((i, target_x, target_w)) = target {
+            let Some(v) = std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent)
+                .take_while(|&p| in_scope(&self.tree.nodes[p].path, scope))
+                .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x()) else { return false };
+            let view = &self.tree.nodes[v];
+            // From the viewport's start edge: its right, right to left.
+            let start = match view.flow {
+                crate::el::Flow::Ltr => target_x - view.target[0],
+                crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
+            };
+            (v, f64::from(start), f64::from(target_w))
+        } else {
+            // An item of a horizontal strip (`El::virtual_cols`) that isn't mounted stands where
+            // its measured or estimated widths put it; the reveal's commit mounts it.
+            let Some((vl, index)) = self.resolve_virtual_row(scope, key, true) else { return false };
+            let Some(&v) = self.tree.path_ids.get(&vl.scroll_path).and_then(|id| self.tree.node_index.get(id)) else { return false };
+            let left = f64::from(vl.top + vl.pad_top + vl.prefix(index));
+            (v, left, f64::from(vl.height(&vl.keys[index])))
         };
-        let (left, width, viewport) = (f64::from(start), f64::from(target_w), f64::from(view.local.w));
+        let view = &self.tree.nodes[v];
+        let viewport = f64::from(view.local.w);
         let (margin, id) = (f64::from(view.scroll_edges.margin), view.id);
         // A vertical reveal may have just mounted rows (virtual ones) that widened the content.
         let max = self.scroll_overflow_x(v).max(0.0);
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
         st.x.max = max;
         let offset = scroll_edge::reveal(st.x.offset, left, width, viewport, margin).clamp(0.0, max);
-        if offset == st.x.offset { return; }
+        if offset == st.x.offset { return false; }
         st.x.offset = offset;
         st.x.motion = XMotion::Rest;
         st.moved();
         st.note_source(crate::ScrollSource::Programmatic);
+        true
     }
 }
 

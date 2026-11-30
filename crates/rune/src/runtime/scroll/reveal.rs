@@ -155,7 +155,12 @@ impl RuntimeCore {
                 self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
             }
         }
-        self.reveal_row_x(scope, key);
+        // A horizontal strip (`El::virtual_cols`) the reveal scrolled mounts the item it moved to,
+        // and the item, measured, is placed again.
+        if self.reveal_row_x(scope, key) && self.virtual_window_changed() {
+            self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() });
+            self.reveal_row_x(scope, key);
+        }
     }
 
     /// One placement of [`Self::reveal_row`]: whether it committed, and on the first, where the
@@ -198,7 +203,7 @@ impl RuntimeCore {
             let laid_end = self.scroll_children(s).map(|c| self.tree.nodes[c].target[3] - parent.target[1]).reduce(f32::max).unwrap_or(0.0);
             Some((parent.path.clone(), f64::from(top), f64::from(height), f64::from(parent.local.h), f64::from(laid_top), f64::from(laid_h), f64::from(laid_end)))
         }).or_else(|| {
-            let (v, index) = self.resolve_virtual_row(scope, key)?;
+            let (v, index) = self.resolve_virtual_row(scope, key, false)?;
             let row_key = &v.keys[index];
             let top = f64::from(v.top + v.pad_top + v.prefix(index));
             let height = f64::from(v.height(row_key));
@@ -259,12 +264,14 @@ impl RuntimeCore {
 impl RuntimeCore {
     /// Resolves a scroll selector `key` (within optional ancestor `scope`) to an unmounted
     /// virtual list and row index in tree order.
-    pub(super) fn resolve_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&VirtualList, usize)> {
+    /// The virtual list (a vertical one, or a horizontal strip when `horizontal`) and row index`r
+    /// `key` names inside `scope`.
+    pub(super) fn resolve_virtual_row(&self, scope: Option<&str>, key: &str, horizontal: bool) -> Option<(&VirtualList, usize)> {
         if key.is_empty() || self.commit.virtuals.is_empty() {
             return None;
         }
         let lists: Vec<(&str, &VirtualList)> = self.tree.nodes.iter()
-            .filter_map(|n| Some((n.path.as_str(), self.commit.virtuals.get(&n.path)?)))
+            .filter_map(|n| Some((n.path.as_str(), self.commit.virtuals.get(&n.path).filter(|v| v.horizontal == horizontal)?)))
             .collect();
         let (list_idx, row_idx) = resolve_virtual_row_in(&lists, scope, key)?;
         Some((lists[list_idx].1, row_idx))

@@ -173,7 +173,7 @@ impl RuntimeCore {
         }
         // A row that isn't mounted stands where the estimates put it; the jump mounts it and
         // `scroll_to_offsets` places the row or `mark` once it has.
-        let (list, index) = self.resolve_virtual_row(None, key)?;
+        let (list, index) = self.resolve_virtual_row(None, key, false)?;
         let v = *self.tree.node_index.get(self.tree.path_ids.get(&list.scroll_path)?)?;
         let mid = match mode {
             ScrollAnchor::CenterSnapped => list.height(&list.keys[index]) * 0.5,
@@ -333,6 +333,19 @@ impl ScrollState {
         }
         if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::ShrunkEnd(to), .. } = &mut self.mode {
             *to = (*to + delta).max(0.0);
+        }
+    }
+
+    /// Shifts the horizontal offset by `delta` points when content before a horizontal virtual
+    /// strip's anchor changed width, carrying a running glide or wheel curve along with it.
+    pub(in crate::runtime) fn shift_anchor_x(&mut self, delta: f32) {
+        if delta == 0.0 { return; }
+        let delta = f64::from(delta);
+        self.x.offset = (self.x.offset + delta).max(0.0);
+        match &mut self.x.motion {
+            XMotion::Glide { aim, .. } => *aim = (*aim + delta).max(0.0),
+            XMotion::Wheel(curve) => curve.follow(self.x.offset),
+            _ => {}
         }
     }
 

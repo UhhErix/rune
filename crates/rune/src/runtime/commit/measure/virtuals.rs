@@ -9,31 +9,44 @@ impl Measurement<'_> {
         let mut retry = false;
         for (path, v) in self.virtuals.iter_mut() {
             let Some(ci) = node_at(self.path_ids, self.node_index, nodes, path, |n| n.virtual_list) else { continue };
+            // A horizontal strip (`El::virtualize_x`) measures widths and windows along x; it
+            // never pins to an end.
+            let horizontal = v.horizontal;
+            // The main axis: x (0) for a strip, y (1) for a list.
+            let ax = if horizontal { 0 } else { 1 };
+            let len = |w: f32, h: f32| if horizontal { w } else { h };
             for n in children(nodes, ci).map(|c| &nodes[c]) {
                 if let Some(key) = n.key.as_deref() {
-                    v.set_height(key, n.local.h);
+                    v.set_height(key, len(n.local.w, n.local.h));
                     v.set_no_anchor(key, n.scroll_edges.no_anchor);
                 }
             }
             let Some(si) = node_at(self.path_ids, self.node_index, nodes, &v.scroll_path, |_| true) else { continue };
             let scroll = &nodes[si];
             let Some(scroll_spec) = scroll.scroll else { continue };
-            v.viewport = scroll.local.h;
-            v.top = (nodes[ci].target[1] - scroll.target[1]).max(0.0);
+            v.viewport = len(scroll.local.w, scroll.local.h);
+            v.top = (nodes[ci].target[ax] - scroll.target[ax]).max(0.0);
             if v.nested {
-                // What the viewport's content holds under the list, for its window while the
+                // What the viewport's content holds after the list, for its window while the
                 // viewport holds its end.
-                let bottom = children(nodes, si).map(|c| nodes[c].target[1] + nodes[c].local.h).fold(0.0f32, f32::max);
-                v.tail = (bottom - nodes[ci].target[1] - nodes[ci].local.h).max(0.0);
+                let end = children(nodes, si).map(|c| nodes[c].target[ax] + len(nodes[c].local.w, nodes[c].local.h)).fold(0.0f32, f32::max);
+                v.tail = (end - nodes[ci].target[ax] - len(nodes[ci].local.w, nodes[ci].local.h)).max(0.0);
             }
             let st = self.scrolls.get_mut(&scroll.id);
-            let sticky = scroll_spec.stick_bottom;
-            let held = (settle && sticky) || st.as_ref().map_or(sticky, |s| s.pinned());
+            let sticky = !horizontal && scroll_spec.stick_bottom;
+            let held = !horizontal && ((settle && sticky) || st.as_ref().map_or(sticky, |s| s.pinned()));
             let owned = self.scroll_requests.owns(&v.scroll_path);
-            let offset = if let Some(st) = st {
-                if !held && !owned { st.shift_anchor(v.anchor_delta()); }
-                st.offset as f32
-            } else { 0.0 };
+            let offset = match st {
+                Some(st) if horizontal => {
+                    if !owned { st.shift_anchor_x(v.anchor_delta()); }
+                    st.x.offset as f32
+                }
+                Some(st) => {
+                    if !held && !owned { st.shift_anchor(v.anchor_delta()); }
+                    st.offset as f32
+                }
+                None => 0.0,
+            };
             // Rows that shrank or went leave the offset past the end until scrolling clamps it;
             // what shows then is the end. Never present a blank caused by an estimate: expand
             // and measure again first.
@@ -51,10 +64,11 @@ impl Measurement<'_> {
         at.or_else(|| self.nodes.iter().position(|n| n.path == path))
     }
 
-    /// `bound` is the most `el` can be tall (see [`crate::el::virtual_list::height_bound`]); `scroll`
-    /// is the scroll viewport `el` is the content of.
+    /// `bound` is the most `el` can be tall (see [`crate::el::virtual_list::height_bound`]) and
+    /// `w_bound` the most it can be wide (`width_bound`); `scroll` is the scroll viewport `el` is
+    /// the content of.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bound: f32, inert: bool, selection_off: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
+    pub(super) fn window_tree(&mut self, el: &mut El, parent: &str, index: usize, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, (bound, w_bound): (f32, f32), inert: bool, selection_off: bool, group: Option<&str>, parent_sx: bool, keep_windows: bool, in_region: bool) {
         if !el.flags.has(ElFlags::HAS_VIRTUAL) {
             return;
         }
@@ -62,7 +76,7 @@ impl Measurement<'_> {
         // A memo reused whole whose lists mount what the last commit did stays a placeholder,
         // so flattening reuses its nodes, rows included. Flattening skips memo reuse for a direct
         // child of a horizontal scroll viewport (`parent_sx`), so those must expand here.
-        if keep_windows && !parent_sx && self.keeps_windows(el, &path, scroll, tx, force_all, bound, group) {
+        if keep_windows && !parent_sx && self.keeps_windows(el, &path, scroll, tx, force_all, (bound, w_bound), group) {
             return;
         }
         let memo_region = el.memo.as_ref().map(|b| b.region);
@@ -78,6 +92,7 @@ impl Measurement<'_> {
         let inert = inert || el.flags.has(ElFlags::INERT);
         let selection_off = crate::el::selection_off(el.cold.selection_enabled, selection_off);
         let bound = crate::el::virtual_list::height_bound(&el.style, bound);
+        let w_bound = crate::el::virtual_list::width_bound(&el.style, w_bound);
         let is_virtual = el.cold.virtual_estimate.is_some();
         let is_virtual_items = el.cold.virtual_items.is_some();
         if let Some(estimate) = el.cold.virtual_estimate {
@@ -97,8 +112,13 @@ impl Measurement<'_> {
             for (i, key) in w.renamed {
                 el.children[i].key = Some(key);
             }
-            el.style.set_pad_top(w.pad_top);
-            el.style.set_pad_bottom(w.pad_bottom);
+            if w.horizontal {
+                el.style.set_pad_left(w.pad_top);
+                el.style.set_pad_right(w.pad_bottom);
+            } else {
+                el.style.set_pad_top(w.pad_top);
+                el.style.set_pad_bottom(w.pad_bottom);
+            }
             self.populate_virtual_children(el, &path, source, inert, selection_off, group);
             if let Some(id) = record_list_id {
                 el.cold_mut().virtual_flat = crate::el::VirtualFlat::Record(id);
@@ -118,15 +138,16 @@ impl Measurement<'_> {
         // A virtual stack windows against the nearest scroll viewport around it, its rows' lists
         // included: a list in a row windows against the same viewport (`VirtualList::nested`).
         let scroll = match el.cold.scroll {
-            Some(s) => Some(ScrollCtx { path: path.as_str(), sticky: s.stick_bottom, bound, nested: false, no_anchor: el.cold.scroll_edges.no_anchor }),
+            Some(s) => Some(ScrollCtx { path: path.as_str(), sticky: s.stick_bottom, bound, w_bound, x: el.cold.scroll_axes.x(), nested: false, no_anchor: el.cold.scroll_edges.no_anchor }),
             None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, ..sc }),
         };
         let child_sx = el.cold.scroll.is_some() && el.cold.scroll_axes.x();
+        let child_w_bound = if child_sx { f32::INFINITY } else { w_bound };
         let child_group = if el.flags.has(ElFlags::SELECTION_GROUP) { Some(path.as_str()) } else { group };
         for (i, child) in el.children.iter_mut().enumerate() {
             if !child.flags.has(ElFlags::HAS_VIRTUAL) { continue; }
             let bound = bounds.of(child);
-            self.window_tree(child, &path, i, scroll, tx, force_all, bound, inert, selection_off, child_group, child_sx, keep_windows, in_region);
+            self.window_tree(child, &path, i, scroll, tx, force_all, (bound, child_w_bound), inert, selection_off, child_group, child_sx, keep_windows, in_region);
         }
     }
 
@@ -134,18 +155,30 @@ impl Measurement<'_> {
     /// offset its anchor keeps and the rows it culls. Reads `el` only: the caller applies the
     /// padding, the renamed keys and the rows.
     fn window(&mut self, el: &El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool) -> Window {
-        assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
-        let ScrollCtx { path: scroll_path, sticky, bound: scroll_bound, nested, no_anchor: scroll_no_anchor } = scroll.expect("virtual stack must be inside a scroll viewport");
+        // A horizontal strip (`El::virtualize_x`) windows along x against a `scroll_x` viewport,
+        // needs no growth stack and never pins to an end.
+        let horizontal = el.cold.virtual_horizontal;
+        if !horizontal {
+            assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
+        }
+        let ScrollCtx { path: scroll_path, sticky, bound: scroll_bound, w_bound: scroll_w_bound, x: scroll_x, nested, no_anchor: scroll_no_anchor } =
+            scroll.expect("virtual stack must be inside a scroll viewport");
+        if horizontal {
+            assert!(scroll_x, "`.virtualize_x(..)` at {path:?} must be inside a `.scroll_x()` or `.scroll_xy()` viewport");
+        }
+        let sticky = !horizontal && sticky;
         let old_scroll = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));
-        let pinned = (tx.commit.lands() && sticky) || old_scroll.map_or(sticky, |s| s.pinned());
-        let mut offset = old_scroll.map_or(0.0, |s| s.offset as f32);
-        // A new viewport has no height yet: its bound from the tree, else the window's.
-        let first = if scroll_bound.is_finite() { scroll_bound } else { self.viewport.1 };
+        let pinned = !horizontal && ((tx.commit.lands() && sticky) || old_scroll.map_or(sticky, |s| s.pinned()));
+        let mut offset = old_scroll.map_or(0.0, |s| if horizontal { s.x.offset as f32 } else { s.offset as f32 });
+        let len = |w: f32, h: f32| if horizontal { w } else { h };
+        // A new viewport has no extent yet: its bound from the tree, else the window's.
+        let (scroll_bound, window_extent) = if horizontal { (scroll_w_bound, self.viewport.0) } else { (scroll_bound, self.viewport.1) };
+        let first = if scroll_bound.is_finite() { scroll_bound } else { window_extent };
         let height = self.committed_node(scroll_path).map_or(first, |i| {
-            let old = self.nodes[i].local.h;
+            let old = len(self.nodes[i].local.w, self.nodes[i].local.h);
             // A viewport filling the old window follows its new bound on resize. Picking
-            // rows for the old height first can require running the entire view twice.
-            if tx.relayout && old == self.nodes[0].local.h { first } else { old }
+            // rows for the old extent first can require running the entire view twice.
+            if tx.relayout && old == len(self.nodes[0].local.w, self.nodes[0].local.h) { first } else { old }
         });
         let padding = |p: LengthPercentage| match p.expand() {
             taffy::style::ExpandedLengthPercentage::Length(x) => x,
@@ -153,14 +186,16 @@ impl Measurement<'_> {
         };
         let list = self.committed_node(path);
         let v = self.virtuals.entry(path.to_owned()).or_default();
-        let estimate = if el.style.whole_rows_column() { (estimate + 0.5).floor() } else { estimate };
+        v.horizontal = horizontal;
+        let estimate = if !horizontal && el.style.whole_rows_column() { (estimate + 0.5).floor() } else { estimate };
         v.scroll_path = scroll_path.to_owned();
         // A retry keeps the viewport the last pass measured; `self.nodes` is the last commit's.
         if self.pass.trusts_estimates() { v.viewport = height; }
+        // A strip's leading and trailing padding are its left and right.
         let el_pad = el.style.padding();
-        v.pad_top = padding(el_pad.top);
-        v.pad_bottom = padding(el_pad.bottom);
-        v.set_gap(crate::el::virtual_list::gap_y(&el.style));
+        v.pad_top = padding(if horizontal { el_pad.left } else { el_pad.top });
+        v.pad_bottom = padding(if horizontal { el_pad.right } else { el_pad.bottom });
+        v.set_gap(if horizontal { crate::el::virtual_list::gap_x(&el.style) } else { crate::el::virtual_list::gap_y(&el.style) });
         v.nested = nested;
         v.no_anchor = el.cold.scroll_edges.no_anchor || scroll_no_anchor;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
@@ -233,7 +268,7 @@ impl Measurement<'_> {
         if !held && !owned
             && let Some(st) = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get_mut(id))
         {
-            st.shift_anchor(delta);
+            if horizontal { st.shift_anchor_x(delta) } else { st.shift_anchor(delta) }
         }
         // Rows new since the last commit spread over frames, unless this pass is a retry to
         // fill the viewport or a settle. A list's first showing is all new rows: it mounts
@@ -254,7 +289,7 @@ impl Measurement<'_> {
             self.virtual_culled.insert(node_path(path, Some(key), 0));
         }
         v.shown = shown;
-        Window { same, renamed: renamed_children, pad_top: v.pad_top + v.before, pad_bottom: v.pad_bottom + v.after }
+        Window { same, renamed: renamed_children, horizontal, pad_top: v.pad_top + v.before, pad_bottom: v.pad_bottom + v.after }
     }
 
     /// Whether memo placeholder `el` at `path` can stay one: a region's, flattened by the last
@@ -263,13 +298,13 @@ impl Measurement<'_> {
     /// and no focused or selected row built off screen. Its lists are windowed either way, once:
     /// when it can't stay, `window_tree` applies these windows to the expanded subtree.
     #[allow(clippy::too_many_arguments)]
-    fn keeps_windows(&mut self, el: &El, path: &str, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bound: f32, group: Option<&str>) -> bool {
+    fn keeps_windows(&mut self, el: &El, path: &str, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool, bounds: (f32, f32), group: Option<&str>) -> bool {
         let Some(built) = el.memo_built() else { return false };
         if !built.region || !built.reusable || force_all || !matches!(self.pass, Pass::First) || !crate::memo::flattened(built.id) || !memo_reuse::same_root_el(el, built, false) {
             return false;
         }
         let mut lists = Vec::new();
-        if !windowed_lists(el, path, scroll, bound, group, &mut lists) {
+        if !windowed_lists(el, path, scroll, bounds, group, &mut lists) {
             return false;
         }
         let prefix = format!("{path}/");
@@ -510,6 +545,10 @@ pub(super) struct ScrollCtx<'a> {
     path: &'a str,
     sticky: bool,
     bound: f32,
+    /// The most the viewport can be wide, for a horizontal strip's first window.
+    w_bound: f32,
+    /// The viewport scrolls along x (`El::scroll_x`/`scroll_xy`), as `El::virtualize_x` needs.
+    x: bool,
     nested: bool,
     no_anchor: bool,
 }
@@ -518,16 +557,18 @@ struct OwnedScrollCtx {
     path: String,
     sticky: bool,
     bound: f32,
+    w_bound: f32,
+    x: bool,
     nested: bool,
     no_anchor: bool,
 }
 
 impl OwnedScrollCtx {
     fn from_ctx(c: ScrollCtx<'_>) -> Self {
-        Self { path: c.path.to_owned(), sticky: c.sticky, bound: c.bound, nested: c.nested, no_anchor: c.no_anchor }
+        Self { path: c.path.to_owned(), sticky: c.sticky, bound: c.bound, w_bound: c.w_bound, x: c.x, nested: c.nested, no_anchor: c.no_anchor }
     }
     fn as_ref(&self) -> ScrollCtx<'_> {
-        ScrollCtx { path: self.path.as_str(), sticky: self.sticky, bound: self.bound, nested: self.nested, no_anchor: self.no_anchor }
+        ScrollCtx { path: self.path.as_str(), sticky: self.sticky, bound: self.bound, w_bound: self.w_bound, x: self.x, nested: self.nested, no_anchor: self.no_anchor }
     }
 }
 
@@ -547,7 +588,7 @@ fn has_offscreen_pin(v: &crate::el::virtual_list::VirtualList) -> bool {
 
 type WindowedList<'e> = (String, &'e El, Option<OwnedScrollCtx>, Option<String>);
 
-fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, bound: f32, group: Option<&str>, out: &mut Vec<WindowedList<'e>>) -> bool {
+fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, (bound, w_bound): (f32, f32), group: Option<&str>, out: &mut Vec<WindowedList<'e>>) -> bool {
     if !el.flags.has(ElFlags::HAS_VIRTUAL) {
         return true;
     }
@@ -557,6 +598,7 @@ fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, bou
         None => &el.children,
     };
     let bound = crate::el::virtual_list::height_bound(&el.style, bound);
+    let w_bound = crate::el::virtual_list::width_bound(&el.style, w_bound);
     if el.cold.virtual_items.is_some() {
         return false;
     }
@@ -570,10 +612,11 @@ fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, bou
     }
     let bounds = crate::el::virtual_list::child_bounds(&el.style, el.cold.scroll.is_some(), bound, kids);
     let scroll = match el.cold.scroll {
-        Some(s) => Some(ScrollCtx { path, sticky: s.stick_bottom, bound, nested: false, no_anchor: el.cold.scroll_edges.no_anchor }),
+        Some(s) => Some(ScrollCtx { path, sticky: s.stick_bottom, bound, w_bound, x: el.cold.scroll_axes.x(), nested: false, no_anchor: el.cold.scroll_edges.no_anchor }),
         None => scroll.map(|sc| ScrollCtx { nested: sc.nested || is_virtual, ..sc }),
     };
+    let child_w_bound = if el.cold.scroll.is_some() && el.cold.scroll_axes.x() { f32::INFINITY } else { w_bound };
     kids.iter().enumerate().filter(|(_, c)| c.flags.has(ElFlags::HAS_VIRTUAL)).all(|(i, child)| {
-        windowed_lists(child, &node_path(path, child.key.as_deref(), i), scroll, bounds.of(child), child_group, out)
+        windowed_lists(child, &node_path(path, child.key.as_deref(), i), scroll, (bounds.of(child), child_w_bound), child_group, out)
     })
 }
