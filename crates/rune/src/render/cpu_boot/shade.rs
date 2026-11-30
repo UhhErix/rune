@@ -608,6 +608,17 @@ fn wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
     k.clamp(0, n - 1)
 }
 
+/// `El::saturate` on a premultiplied texel: `code` is the image flags' saturation field
+/// (`0` leaves the colour as it is, else `(code - 1) / IMAGE_SATURATION_SCALE`), mixed about
+/// Rec. 709 luminance as CSS `filter: saturate()` and clamped back into premultiplied range.
+fn saturate(c: [f32; 4], code: u32) -> [f32; 4] {
+    if code == 0 { return c; }
+    let sat = (code - 1) as f32 / shader_consts::IMAGE_SATURATION_SCALE as f32;
+    let luma = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+    let ch = |v: f32| (luma + (v - luma) * sat).clamp(0.0, c[3]);
+    [ch(c[0]), ch(c[1]), ch(c[2]), c[3]]
+}
+
 /// `KIND_IMAGE` at pixel centre `p`: bilinear or nearest-neighbour, optionally alpha-tinted,
 /// clamped to the image's own texels or wrapped (`Extend`, `Repeat`, `Mirror`) against `i.border`.
 pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32; 4] {
@@ -692,6 +703,7 @@ pub(super) fn image(i: &Instance, page: &super::Image<'_>, p: [f32; 2]) -> [f32;
     } else {
         [0.0; 4]
     };
+    let c = saturate(c, flags >> shader_consts::IMAGE_SATURATION_SHIFT);
     let cov = clamp01(0.5 - d);
     if tinted {
         scale4(i.fill, c[3] * cov)

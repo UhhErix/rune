@@ -104,6 +104,8 @@ pub struct VisualCold {
     /// Colour whose RGB and alpha tint `pixels`'s alpha mask (`El::pixels_tint`); `None` draws
     /// the image's own colours.
     pub(crate) pixels_tint: Option<Color>,
+    /// Saturation multiplier for image elements (`El::saturate`); `1.0` is unchanged, `0.0` greyscale.
+    pub(crate) saturation: f32,
     /// Display-only web `<img>` URL and fit (`El::web_image`, `El::web_image_fit`).
     pub(crate) web_image: Option<Rc<crate::web_image::WebImage>>,
     /// Sampling filter for `pixels`, `native_surface`, and `web_image` (`El::image_filter`); `Linear` by default.
@@ -232,6 +234,7 @@ impl Empty for VisualCold {
         pixels_fit: None,
         pixels_wrap: None,
         pixels_tint: None,
+        saturation: 1.0,
         web_image: None,
         image_filter: crate::ImageFilter::Linear,
         image_menu: None,

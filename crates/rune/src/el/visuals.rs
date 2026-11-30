@@ -335,6 +335,25 @@ impl El {
         self.vis.cold_mut().pixels_tint = Some(color);
         self
     }
+    /// Saturation filter for image elements ([`Self::pixels`], [`Self::pixels_fit`],
+    /// [`Self::pixels_wrap`], [`Self::pixels_tile`] and colour icons), like CSS
+    /// `filter: saturate(amount)`: `0.0` is greyscale, `1.0` unchanged and values above `1.0`
+    /// boost saturation (up to `64.0`). Negative values clamp to `0.0`; non-finite values fall
+    /// back to `1.0`. Applied in the shader at 1/256 steps, with no CPU re-encode.
+    ///
+    /// ```
+    /// # use rune::{SurfaceFit, el};
+    /// # let cover = rune::Pixels::new();
+    /// let muted = el().pixels_fit(&cover, SurfaceFit::Fill).saturate(0.45);
+    /// # let _ = muted;
+    /// ```
+    pub fn saturate(mut self, amount: f32) -> Self {
+        let s = if amount.is_finite() { amount.clamp(0.0, 64.0) } else { 1.0 };
+        if s != 1.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().saturation = s;
+        }
+        self
+    }
     /// Chooses how this element's [`Self::pixels`] / [`Self::pixels_fit`] / [`Self::pixels_wrap`] /
     /// [`Self::pixels_tile`] / [`Self::native_surface`] / [`Self::video`] / [`Self::web_image`] is sampled when scaled: [`ImageFilter::Linear`](crate::ImageFilter::Linear) (default, bilinear with
     /// prefiltered mips) or [`ImageFilter::Nearest`](crate::ImageFilter::Nearest)

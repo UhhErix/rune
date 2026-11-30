@@ -76,6 +76,8 @@ mod opacity_tests;
 #[cfg(test)]
 mod prewarm_tests;
 #[cfg(test)]
+mod saturate_tests;
+#[cfg(test)]
 #[path = "render/warm_tests.rs"]
 mod warm_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -106,6 +108,7 @@ pub(crate) use instance::Globals;
 pub(crate) use instance::INSTANCE_WORDS;
 pub(crate) use instance::effect_mark;
 pub(crate) use instance::end_layer;
+pub(crate) use instance::image_saturation_bits;
 pub(crate) use instance::pack_u64_f32;
 pub(crate) use instance::shader_consts;
 pub(crate) use instance::turned_bounds;

@@ -192,6 +192,7 @@ impl RuntimeCore {
                     if n.vis.image_filter == crate::ImageFilter::Nearest {
                         flags |= crate::render::shader_consts::IMAGE_FLAG_NEAREST;
                     }
+                    flags |= crate::render::image_saturation_bits(n.vis.saturation);
                     let fill = match n.vis.pixels_tint {
                         Some(tint) => {
                             flags |= crate::render::shader_consts::IMAGE_FLAG_TINT;
@@ -287,7 +288,12 @@ impl RuntimeCore {
                         radii: [0.0; 4],
                         fill: [0.0, 0.0, 0.0, premul(color, o, srgb)[3]],
                         border: [0.0; 4],
-                        params: [image.page as f32, KIND_IMAGE, image.premultiplied as u8 as f32, 1.0],
+                        params: [
+                            image.page as f32,
+                            KIND_IMAGE,
+                            ((image.premultiplied as u32) | crate::render::image_saturation_bits(n.vis.saturation)) as f32,
+                            1.0,
+                        ],
                         uv: image.rect.map(|v| v as f32),
                         clip,
                         fade: crate::render::pack_fade(fade, clip, clip),
