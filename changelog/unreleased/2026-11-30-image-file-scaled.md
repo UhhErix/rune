@@ -1,0 +1,1 @@
+- **`ImageCache::file_scaled(path, size_pt, scale)` reads an image file on the worker and downsamples a raster as `load_scaled` does**, keyed by path and pixel size, so large artwork drawn small (cover art, screenshots) holds only the pixels drawn. `file` still decodes rasters at full size. On web it fetches as `file` does.

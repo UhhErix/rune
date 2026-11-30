@@ -630,6 +630,21 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     let strip = encode_png(&image::RgbaImage::from_pixel(1000, 2, image::Rgba([10, 20, 30, 255])));
     assert_eq!(cache.load_scaled(strip, 32.0, 1.0).wait(), Ok([32, 1]));
 
+    // `file_scaled` downsamples a raster file the same way, keyed by path and pixel size.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = std::env::temp_dir().join(format!("rune-file-scaled-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("board.png");
+        std::fs::write(&path, &board_png).unwrap();
+        let by_file = cache.file_scaled(&path, 32.0, 2.0);
+        assert!(Arc::ptr_eq(&by_file.0, &cache.file_scaled(&path, 64.0, 1.0).0), "same path and pixel size share a handle");
+        assert_eq!(by_file.wait(), Ok([64, 32]));
+        assert_eq!(cache.file(&path, 32.0, 2.0).wait(), Ok([512, 256]), "file ignores the size for rasters");
+        assert!(cache.file_scaled(dir.join("missing.png"), 32.0, 2.0).wait().is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     // Never upscales a small raster image.
     let tiny = encode_png(&image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 80, 120, 255])));
     assert_eq!(cache.load_scaled(tiny.clone(), 64.0, 2.0).wait(), Ok([16, 16]));
