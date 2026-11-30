@@ -4,6 +4,7 @@ use super::*;
 mod layers;
 pub(in crate::runtime) mod pose;
 mod primitives;
+mod self_clip;
 
 impl RuntimeCore {
     pub(in crate::runtime) fn build(&mut self) -> bool {
@@ -640,9 +641,10 @@ impl RuntimeCore {
             };
             self.clip_text_instances(i, text_start, (r, r_exact), sc, text_clip, fade, fade_origin);
             let n = &self.tree.nodes[i];
-            if let Some((_, radii)) = rounded {
+            if let Some((mask, radii)) = rounded {
                 for (idx, instance) in self.instances[primitive_start..].iter_mut().enumerate() {
                     if glyphs_clear && text_start.is_some_and(|ts| primitive_start + idx >= ts) { continue; }
+                    if self_clip::own_shape_is_mask(instance, mask, radii) { continue; }
                     instance.round_clip_corners(radii);
                 }
                 let packed = crate::render::pack_clip_radii(clip, radii);
