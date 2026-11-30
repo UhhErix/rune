@@ -949,4 +949,21 @@ fn pixels_shared_arc_zero_copy_from_caller_through_gpu_atlas_upload() {
     // from_shared rejects malformed or empty buffers without panicking.
     assert_eq!(Pixels::from_shared(2, 2, Arc::from(vec![0u8; 4])).size(), (0, 0));
     assert_eq!(Pixels::from_shared(0, 0, Arc::from([])).size(), (0, 0));
+fn to_rgba8_reads_set_and_decoded_pixels_back_straight() {
+    let src: Vec<u8> = [[255u8, 0, 0, 255], [0, 128, 255, 255], [10, 20, 30, 255], [200, 200, 0, 255]].concat();
+    let set = Pixels::new();
+    assert_eq!(set.to_rgba8(), (0, 0, Vec::new()), "nothing set yet");
+    set.set(2, 2, src.clone());
+    assert_eq!(set.to_rgba8(), (2, 2, src.clone()));
+    // A decoded image's top mip is linear-premultiplied; opaque pixels read back exactly.
+    let cache = crate::ImageCache::new(std::sync::Arc::new(|| {}));
+    let decoded = cache.rgba(2, 2, src.clone());
+    decoded.wait().expect("decodes");
+    assert_eq!(decoded.pixels().to_rgba8(), (2, 2, src.clone()));
+    #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+    {
+        let png = crate::encode_png(2, 2, &src).expect("encodes");
+        assert_eq!(Pixels::from_png(&png).expect("decodes").to_rgba8(), (2, 2, src));
+        assert!(crate::encode_png(2, 2, &[0; 4]).is_err(), "length must match the size");
+    }
 }

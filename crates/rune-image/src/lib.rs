@@ -35,6 +35,7 @@ mod mips;
 pub mod pixels;
 #[doc(hidden)]
 pub mod place;
+pub mod qr;
 mod readback;
 mod shelf;
 mod slots;
@@ -46,6 +47,7 @@ pub use app_icon::app_icon_rgba;
 pub use cache::ImageCache;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 #[doc(hidden)]
+pub use decode::encode_png;
 pub use decode::png_rgba_bytes;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub use decode::png_rgba8;
@@ -64,6 +66,9 @@ pub use place::Align;
 pub use place::ImageFilter;
 pub use place::PixelsWrap;
 pub use place::SurfaceFit;
+pub use qr::EcLevel;
+pub use qr::QrCode;
+pub use qr::QrError;
 #[doc(hidden)]
 pub use readback::CopyPixels;
 #[doc(hidden)]
