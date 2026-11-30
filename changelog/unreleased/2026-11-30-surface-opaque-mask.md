@@ -1,0 +1,1 @@
+- **Windows: `NativeSurface::seed_opaque_mask(w, h)` pushes an opaque frame of that size to a surface an external host fills (a DRM player or web view in a DirectComposition visual), so it lays out, fits and punches before the host draws, and the host's visual is clipped to the surface's rect.**
