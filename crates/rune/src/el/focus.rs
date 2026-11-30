@@ -123,6 +123,14 @@ impl crate::cold::Empty for FocusSpec {
     };
 }
 
+/// A full-window scrim painted behind a modal (`El::modal_scrim`, `El::modal_scrim_blur`): its
+/// colour, and the blur in points under it (0 for none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ModalScrim {
+    pub color: Color,
+    pub blur: f32,
+}
+
 #[derive(Clone)]
 pub(crate) struct ModalSpec {
     pub dismiss: Option<PressFn>,
@@ -131,6 +139,8 @@ pub(crate) struct ModalSpec {
     pub secondary_repost: Option<bool>,
     /// [`El::modal_live`]: the keys whose nodes (and their subtrees) stay live while it's open.
     pub live: Vec<String>,
+    /// [`El::modal_scrim`]: the scrim painted behind it.
+    pub scrim: Option<ModalScrim>,
 }
 
 impl El {
@@ -665,21 +675,21 @@ impl El {
     /// `has_popup`, and `controls` states, and inert to assistive actions—while pointer and
     /// keyboard input stay blocked outside the modal.
     pub fn modal<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, live: Vec::new(),
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, live: Vec::new(), scrim: None,
             dismiss: Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))) });
         self
     }
     /// [`El::modal`] whose dismissal gets the change's [`Tx`]: a dialog that closes at once
     /// (`tx.instant()`), say.
     pub fn modal_tx<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, live: Vec::new(),
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None, live: Vec::new(), scrim: None,
             dismiss: Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))) });
         self
     }
     /// Trap focus and make the background inert while mounted, with no Escape or outside-click
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
     pub fn modal_trap(mut self) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, live: Vec::new(), dismiss: None });
+        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, live: Vec::new(), scrim: None, dismiss: None });
         self
     }
     /// Keeps the nodes with these keys, and everything inside them, live while this modal is open
@@ -706,6 +716,34 @@ impl El {
             && let Some(m) = &mut h.modal
         {
             m.live = keys.into_iter().map(Into::into).collect();
+        }
+        self
+    }
+    /// Paints a full-window scrim of `color` behind this modal (call after [`El::modal`],
+    /// [`El::modal_tx`] or [`El::modal_trap`]): the room under it stays visible, dimmed, and the
+    /// scrim fades with the modal. It paints where the modal does, ahead of the modal's own paint
+    /// and backdrop blur, so a frosted sheet blurs the dimmed room.
+    ///
+    /// ```
+    /// use rune::{Color, El, col};
+    ///
+    /// struct App { open: bool }
+    /// let _sheet: El = col()
+    ///     .role("dialog")
+    ///     .modal(true, |s: &mut App| s.open = false)
+    ///     .modal_scrim(Color::BLACK.alpha(0.4));
+    /// ```
+    pub fn modal_scrim(mut self, color: Color) -> Self {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+            m.scrim = Some(ModalScrim { color, blur: 0.0 });
+        }
+        self
+    }
+    /// Like [`El::modal_scrim`], also blurring the room under the scrim by `sigma` points (as
+    /// [`El::backdrop_blur`] does; skipped under Reduce Transparency).
+    pub fn modal_scrim_blur(mut self, color: Color, sigma: f32) -> Self {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+            m.scrim = Some(ModalScrim { color, blur: if sigma.is_finite() { sigma.max(0.0) } else { 0.0 } });
         }
         self
     }

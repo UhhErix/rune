@@ -67,6 +67,7 @@ pub(crate) use dnd::{DndSourceSpec, DndTargetSpec};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo};
 pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::FocusSpec;
+pub(crate) use focus::ModalScrim;
 pub(crate) use focus::ModalSpec;
 pub(crate) use handler_set::{CustomA11yAction, Handlers};
 pub use grid::{GridRow, grid};

@@ -1,0 +1,1 @@
+- **`El::modal_scrim(color)` and `El::modal_scrim_blur(color, sigma)` paint a full-window scrim behind a modal**, ahead of the modal's own paint and backdrop blur and fading with it, so the room stays visible, dimmed (and blurred, unless Reduce Transparency is on), under a frosted sheet.
