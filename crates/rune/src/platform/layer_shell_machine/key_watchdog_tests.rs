@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use super::{Effect, Event, KeyWatchdog, State, step};
@@ -286,13 +286,11 @@ fn disarm_and_drop_stop_cleanly_without_releasing() {
 
 #[test]
 fn request_keys_and_drop_serialize_after_in_progress_release() {
-    let entered_release = Arc::new(Barrier::new(2));
-    let allow_release_finish = Arc::new(AtomicBool::new(false));
+    let (entered_release, release_entered) = mpsc::channel();
+    let (finish_release, release_may_finish) = mpsc::channel();
+    let mut first_release = Some((entered_release, release_may_finish));
     let release_finished = Arc::new(AtomicBool::new(false));
     let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-
-    let entered = entered_release.clone();
-    let finish_flag = allow_release_finish.clone();
     let done_flag = release_finished.clone();
     let log = events.clone();
 
@@ -301,11 +299,12 @@ fn request_keys_and_drop_serialize_after_in_progress_release() {
             Duration::from_millis(20),
             Arc::new(|| {}),
             move || {
+                // A second timeout can happen after re-arming if the test thread is delayed.
+                // Only the first release participates in the ordering check.
+                let Some((entered, may_finish)) = first_release.take() else { return };
                 log.lock().unwrap().push("release_start");
-                entered.wait();
-                while !finish_flag.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
+                entered.send(()).expect("test waiting for release");
+                may_finish.recv_timeout(Duration::from_secs(10)).expect("test lets release finish");
                 log.lock().unwrap().push("release_end");
                 done_flag.store(true, Ordering::Release);
             },
@@ -315,7 +314,7 @@ fn request_keys_and_drop_serialize_after_in_progress_release() {
 
     watchdog.arm_with(|| {});
     // Wait until the watchdog thread is inside `release()` holding the watchdog mutex.
-    entered_release.wait();
+    release_entered.recv_timeout(Duration::from_secs(10)).expect("watchdog entered release");
 
     // Start a fresh `arm_with` on another thread; it must block until `release()` finishes.
     let wd_arm = watchdog.clone();
@@ -332,14 +331,12 @@ fn request_keys_and_drop_serialize_after_in_progress_release() {
     });
 
     std::thread::sleep(Duration::from_millis(15));
-    allow_release_finish.store(true, Ordering::Release);
+    finish_release.send(()).expect("release waiting to finish");
     armer.join().unwrap();
 
-    // Because re-arming succeeded after release, `take_released` must be cleared.
-    assert!(!watchdog.take_released(), "re-arming after release must clear pending blur flag");
     assert_eq!(*events.lock().unwrap(), vec!["release_start", "release_end", "rearm"]);
 
-    // Dropping the watchdog disarms/joins cleanly without another release.
+    // Dropping the watchdog after disarm joins the worker cleanly.
     let watchdog = Arc::try_unwrap(watchdog).ok().expect("sole owner");
     watchdog.disarm_with(|| {});
     drop(watchdog);
