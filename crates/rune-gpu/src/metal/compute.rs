@@ -10,24 +10,22 @@ use std::sync::atomic::Ordering;
 
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
-use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLPipelineOption, MTLSize};
+use objc2_metal::{MTLBinaryArchive, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLPipelineOption, MTLSize};
 use objc2::rc::autoreleasepool;
 use parking_lot::Mutex;
 use wgpu::custom::*;
 use wgpu::naga;
 
-use crate::lazy_init::Event;
+use super::cache::PipelineCache;
 use super::derive::{self, Use};
 use super::encode::Rec;
 use super::layout::{COMPUTE, LayoutRaw, PipelineLayout};
-use super::pass::{BoundGroup, SmallU32};
+use super::pass::{BoundGroup, GROUPS, SmallU32, bind_group, recycle_pass_keep, set_immediates};
 use super::resource::MetalBuffer;
 use super::shader::{Stage, compile};
 use super::store::SWAPS;
 use super::submit::Keep;
 use super::{Obj, Shared, query, send_sync};
-
-const GROUPS: usize = 8;
 
 #[derive(Debug)]
 pub(crate) struct ComputePipeline {
@@ -36,7 +34,8 @@ pub(crate) struct ComputePipeline {
 
 #[derive(Debug)]
 pub(crate) struct ComputeRaw {
-    state: Obj<dyn MTLComputePipelineState>,
+    /// `None` when pipeline creation failed inside an active wgpu error scope: passes skip it.
+    state: Option<Obj<dyn MTLComputePipelineState>>,
     layout: Arc<LayoutRaw>,
     /// The storage bindings whose sizes the shader reads, in order.
     sized: Vec<naga::ResourceBinding>,
@@ -48,31 +47,41 @@ send_sync!(ComputeRaw);
 
 pub(super) fn create(shared: &Shared, desc: &wgpu::ComputePipelineDescriptor<'_>) -> ComputePipeline {
     let label = desc.label.unwrap_or("compute pipeline");
+    // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
-        Some(layout) => layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone(),
-        None => derive::layout(label, &[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }]).raw,
+        Some(layout) => Ok(layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone()),
+        None => derive::layout(label, &[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }]),
     };
     let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants,
         kind: naga::ShaderStage::Compute };
-    let cs = compile(shared, &stage, &layout.stages[COMPUTE], false).unwrap_or_else(|e| panic!("{label}: {e}"));
-    let d = MTLComputePipelineDescriptor::new();
-    d.setComputeFunction(Some(&cs.function));
-    #[cfg(debug_assertions)]
-    if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
-    let state = shared.device
-        .newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::empty(), None)
-        .unwrap_or_else(|e| panic!("{label}: {}", e.localizedDescription()));
-    let [x, y, z] = cs.workgroup.map(|n| n as usize);
-    let workgroup_memory = cs.workgroup_memory.into_iter().map(|size| size.next_multiple_of(16)).collect();
-    ComputePipeline {
-        raw: Arc::new(ComputeRaw {
-            state,
-            layout,
-            sized: cs.sized,
-            workgroup_memory,
-            workgroup: MTLSize { width: x, height: y, depth: z },
-        }),
-    }
+    let built = layout.and_then(|layout| compile(shared, &stage, &layout.stages[COMPUTE], false).and_then(|cs| {
+        let d = MTLComputePipelineDescriptor::new();
+        d.setComputeFunction(Some(&cs.function));
+        #[cfg(debug_assertions)]
+        if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
+        let make = |options| shared.device.newComputePipelineStateWithDescriptor_options_reflection_error(&d, options, None);
+        let state = match PipelineCache::of(desc.cache) {
+            Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
+            None => make(MTLPipelineOption::empty()),
+        }.map_err(|e| e.localizedDescription().to_string())?;
+        Ok((state, cs, layout))
+    }));
+    // As render pipelines do: an error scope catches the failure, else it panics.
+    let (state, sized, workgroup_memory, workgroup, layout) = match built {
+        Ok((state, cs, layout)) => {
+            let [x, y, z] = cs.workgroup.map(|n| n as usize);
+            let workgroup_memory = cs.workgroup_memory.into_iter().map(|size| size.next_multiple_of(16)).collect();
+            (Some(state), cs.sized, workgroup_memory, MTLSize { width: x, height: y, depth: z }, layout)
+        }
+        Err(error) => {
+            let msg = format!("{label}: {error}");
+            if !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
+                shared.report(wgpu::ErrorFilter::Validation, msg);
+            }
+            (None, Vec::new(), Box::default(), MTLSize { width: 1, height: 1, depth: 1 }, PipelineLayout::empty())
+        }
+    };
+    ComputePipeline { raw: Arc::new(ComputeRaw { state, layout, sized, workgroup_memory, workgroup }) }
 }
 
 impl ComputePipelineInterface for ComputePipeline {
@@ -184,9 +193,11 @@ impl MetalComputePass {
             }
             bytes(&self.raw, self.sizes_scratch.as_slice(), slot);
         }
-        if std::mem::take(&mut self.immediates_dirty) && !self.immediates.is_empty()
+        // No more than the layout declares, whatever `set_immediates` wrote past it.
+        let immediates = &self.immediates[..self.immediates.len().min(layout.immediates as usize)];
+        if std::mem::take(&mut self.immediates_dirty) && !immediates.is_empty()
             && let Some(slot) = layout.stages[COMPUTE].immediates_buffer {
-            bytes(&self.raw, &self.immediates, slot);
+            bytes(&self.raw, immediates, slot);
         }
     }
 }
@@ -200,9 +211,7 @@ fn bytes<T: Copy>(raw: &Obj<dyn MTLComputeCommandEncoder>, data: &[T], slot: u8)
 impl Drop for MetalComputePass {
     fn drop(&mut self) {
         self.raw.endEncoding();
-        let mut rec = self.rec.lock();
-        rec.keep.append(&mut self.keep);
-        rec.shared().recycle(std::mem::take(&mut self.keep));
+        recycle_pass_keep(&self.rec, &mut self.keep);
     }
 }
 
@@ -210,6 +219,12 @@ impl ComputePassInterface for MetalComputePass {
     fn set_pipeline(&mut self, pipeline: &DispatchComputePipeline) {
         let next = &pipeline.as_custom::<ComputePipeline>().expect("a Metal compute pipeline").raw;
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
+        // A pipeline an error scope caught has no state: the pass dispatches nothing until a
+        // valid one is set, as wgpu-core invalidates the pass.
+        let Some(state) = &next.state else {
+            self.pipeline = None;
+            return;
+        };
         if self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout)) {
             self.dirty = self.bound();
             // Zeroed for a new layout, as wgpu-core does.
@@ -217,7 +232,7 @@ impl ComputePassInterface for MetalComputePass {
             self.immediates.resize(next.layout.immediates as usize, 0);
             self.immediates_dirty = true;
         }
-        self.raw.setComputePipelineState(&next.state);
+        self.raw.setComputePipelineState(state);
         for (index, &size) in next.workgroup_memory.iter().enumerate() {
             // SAFETY: `index` and 16-byte-aligned `size` match the `threadgroup` arguments Naga
             // emitted for this compute function.
@@ -228,46 +243,17 @@ impl ComputePassInterface for MetalComputePass {
         self.pipeline = Some(next.clone());
     }
     fn set_bind_group(&mut self, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
-        let index = index as usize;
-        if index >= GROUPS { super::unsupported!("bind group {index}") }
-        let Some(group) = group else {
-            self.groups[index].group = None;
-            self.groups[index].offsets.clear();
-            return;
-        };
-        let group = &group.as_custom::<super::layout::BindGroup>().expect("a Metal bind group").raw;
-        if self.groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group))
-            && self.groups[index].offsets.as_slice() == offsets
-        {
-            return;
-        }
-        for (tex, range) in &group.lazy_views {
-            if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                let effects = lazy.step(Event::Read(*range));
-                if !effects.is_empty() {
-                    let shared = self.rec.lock().shared_arc();
-                    shared.clear_effects(tex, effects);
-                }
-            }
-        }
-        self.keep.push(group.clone());
-        for uses in &group.texture_uses { self.keep.use_texture(uses); }
-        self.groups[index].group = Some(group.clone());
-        self.groups[index].offsets.set_slice(offsets);
-        self.dirty |= 1 << index;
+        bind_group(&self.rec, &mut self.groups, &mut self.keep, &mut self.dirty, index, group, offsets);
     }
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        let at = offset as usize;
-        if self.immediates.len() < at + data.len() { self.immediates.resize(at + data.len(), 0); }
-        self.immediates[at..at + data.len()].copy_from_slice(data);
-        self.immediates_dirty = true;
+        set_immediates(&mut self.immediates, &mut self.immediates_dirty, offset, data);
     }
     fn insert_debug_marker(&mut self, _: &str) {}
     fn push_debug_group(&mut self, _: &str) {}
     fn pop_debug_group(&mut self) {}
-    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported!("timestamps inside passes") }
-    fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported!("query sets") }
-    fn end_pipeline_statistics_query(&mut self) { super::unsupported!("query sets") }
+    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "timestamps inside passes") }
+    fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
+    fn end_pipeline_statistics_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
     fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
         if x == 0 || y == 0 || z == 0 { return }
         self.flush();
@@ -281,9 +267,8 @@ impl ComputePassInterface for MetalComputePass {
         let offset = match crate::indirect::validate_dispatch(buffer.usage, indirect_offset, raw.size) {
             Ok(offset) => offset,
             Err(error) => {
-                if !self.rec.lock().shared().capture_error(wgpu::ErrorFilter::Validation, error.clone()) {
-                    panic!("{error}");
-                }
+                let shared = self.rec.lock().shared_arc();
+                shared.report(wgpu::ErrorFilter::Validation, error);
                 return;
             }
         };

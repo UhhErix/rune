@@ -50,6 +50,19 @@ impl AnyHost for Host {
         #[cfg(target_os = "linux")]
         self.app.rt_mut().primary_selection_lost();
     }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn primary_text_wanted(&mut self, source: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.app.rt_mut().primary_text_wanted(source) {
+            use crate::window::DriverBridge;
+            self.app.driver(|rt, app| rt.serve_primary(app));
+            self.clipboard.flush_core(self.app.rt_mut());
+            return true;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = source;
+        false
+    }
     fn finished(&self) -> bool { self.life.finished() }
     fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
@@ -135,19 +148,22 @@ impl AnyHost for Host {
     // What reaches the app's state runs in its turn scope (`App::turn_scope`).
     fn terminate(&mut self) { self.in_turn(Self::terminate_in_turn) }
     fn has_quit_request(&self) -> bool { !self.life.finished() && self.app.has_quit_request() }
-    fn quit_request_hook(&mut self, event_loop: &ActiveEventLoop) -> Option<crate::QuitResponse> {
-        self.in_turn(|h| h.quit_request_in_turn(event_loop))
+    fn quit_request_hook(&mut self, event_loop: &ActiveEventLoop, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        self.in_turn(|h| h.quit_request_in_turn(event_loop, reason))
     }
     fn quit_hook(&mut self) { self.in_turn(Self::quit_hook_in_turn) }
     fn vanish(&mut self) {
         if let Some(w) = self.shown_win() { w.hide(); }
     }
+    fn release_window_hook(&mut self) { self.notify_window_released(); }
     #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     fn release_wayland_surface(&mut self) {
         // Drop only `Win` (a11y, Wayland native helpers, `wgpu::Surface`, and `Arc<Window>`) in
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
+            self.flush_wayland_external_links(None);
+            self.notify_window_released();
             self.win = None;
         }
     }
@@ -176,7 +192,7 @@ impl AnyHost for Host {
         self.in_turn(|h| h.window_event_in_turn(event_loop, id, event))
     }
     fn pointer_motion(&mut self, dx: f64, dy: f64) {
-        if !self.app.rt().pointer_locked() { return; }
+        if !self.app.rt().wants_raw_pointer_motion() { return; }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
 }
@@ -221,7 +237,7 @@ impl Host {
     fn pointer_motion_in_turn(&mut self, dx: f64, dy: f64) {
         if self.poll_gpu_loss() { return; }
         let Some(w) = self.shown_win() else { return };
-        if !self.app.rt().pointer_locked() || !w.window.has_focus() {
+        if !self.app.rt().wants_raw_pointer_motion() || !w.window.has_focus() {
             return;
         }
         let [mx, my] = crate::window::pointer_lock::scale_motion(
@@ -353,12 +369,16 @@ impl Host {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.cancel_wayland_activation();
+            self.flush_wayland_external_links(None);
             self.wayland_drop_closed();
         }
     }
 
     fn quit_hook_in_turn(&mut self) {
-        if quit_hook_core(&mut *self.app, &mut self.clipboard, self.life) && let Some(w) = self.shown_win() {
+        let redraw = quit_hook_core(&mut *self.app, &mut self.clipboard, self.life);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.flush_wayland_external_links(None);
+        if redraw && let Some(w) = self.shown_win() {
             w.request_redraw();
         }
     }
@@ -416,7 +436,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.watch_resize_sync(crate::time::now());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.poll_wayland_activation(crate::time::now());
+        self.poll_wayland_activation(event_loop, crate::time::now());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(attempt) = self.win.as_ref().and_then(|w| w.native.drop_binding.grace_attempt())
             && self.win.as_ref().and_then(|w| w.native.drop_binding.deadline()).is_some_and(|due| due <= crate::time::now())
@@ -543,8 +563,9 @@ impl Host {
         self.flush_files(event_loop);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
+            self.flush_deferred_open_urls(Some(event_loop));
             self.poll_wayland_backdrop();
-            self.poll_wayland_activation(crate::time::now());
+            self.poll_wayland_activation(event_loop, crate::time::now());
         }
         self.drain_frame_presented();
         // Another window switched the font families (`Tx::set_font_families`).

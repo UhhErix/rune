@@ -428,7 +428,7 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     assert_eq!((win.rt.state.close_requests, CALLS.get()), (1, 2), "on_close_request");
 
     CALLS.set(0);
-    assert_eq!(win.run_on_quit_request(), Some(crate::QuitResponse::Defer));
+    assert_eq!(win.run_on_quit_request(crate::QuitReason::User), Some(crate::QuitResponse::Defer));
     assert_eq!((win.rt.state.quit_requests, CALLS.get()), (1, 2), "on_quit_request");
 
     CALLS.set(0);
@@ -484,6 +484,7 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
         cx.press_cursor(crate::el::Cursor::Pointer);
         cx.force_focus_rings();
         cx.web_focus();
+        cx.press_on_return();
         el().size(40.0, 20.0)
     }
     CALLS.set(0);
@@ -496,6 +497,7 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
     assert_eq!(rt.commit.defaults.press_cursor, Some(crate::el::Cursor::Pointer), "cx.press_cursor survives hot builds");
     assert!(rt.commit.defaults.force_focus_rings, "cx.force_focus_rings survives hot builds");
     assert!(rt.commit.defaults.web_focus, "cx.web_focus survives hot builds");
+    assert!(rt.commit.defaults.press_on_return, "cx.press_on_return survives hot builds");
 }
 
 #[test]
@@ -599,4 +601,30 @@ fn patched_or_original_evaluates_and_reuses_non_copy_args() {
     assert_eq!(built, 1, "argument expressions must be evaluated once");
     assert_eq!(CALLS.get(), 2, "fallback runs once after panic");
     assert_eq!(out, ["payload-1"]);
+}
+
+#[test]
+fn an_unwritable_park_file_is_an_error_not_a_panic() {
+    let dir = std::env::temp_dir().join(format!("rune-hot-write-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    // Its parent is a file, so the folder it needs cannot be made.
+    let path = blocker.join("park");
+    let caught = std::panic::catch_unwind(|| {
+        let _ = atomic_write(&path, b"parked");
+    });
+    assert!(caught.is_ok(), "a failed write is reported, not a panic");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_failed_park_write_says_what_went_wrong() {
+    let dir = std::env::temp_dir().join(format!("rune-hot-park-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    let err = atomic_write(&blocker.join("park"), b"parked").expect_err("a write under a file must fail");
+    assert!(err.raw_os_error().is_some(), "the OS error is kept: {err}");
+    std::fs::remove_dir_all(&dir).ok();
 }

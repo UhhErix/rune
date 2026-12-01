@@ -82,8 +82,8 @@ impl El {
     /// (`Tx::key_base` its character) instead of the character the keyboard layout composes, and
     /// the input method composes nothing for it. An unselected Option key keeps composing the
     /// layout's characters (for example, right Option on a German layout still types `[` and `@`
-    /// while [`OptionAsAlt::Left`](crate::OptionAsAlt::Left) is active). Ignored off macOS,
-    /// ignored while `mode` is [`OptionAsAlt::None`](crate::OptionAsAlt::None), and reset to
+    /// while [`OptionAsAlt::Left`] is active). Ignored off macOS,
+    /// ignored while `mode` is [`OptionAsAlt::None`], and reset to
     /// `None` whenever a text field or another caret takes the input method.
     ///
     /// ```
@@ -95,6 +95,29 @@ impl El {
     pub fn ime_option_as_alt_mode(mut self, mode: crate::OptionAsAlt) -> Self {
         if mode != crate::OptionAsAlt::None || !self.cold.is_empty() {
             self.cold_mut().option_as_alt = mode;
+        }
+        self
+    }
+    /// With [`Self::ime_cursor`]: advertise the input method's content purpose while this caret
+    /// holds the input method (winit's `ImePurpose`: `Normal`, `Password`, `Terminal`).
+    ///
+    /// On Wayland (`zwp_text_input_v3`), this publishes the matching `content_type` so compositors
+    /// and virtual keyboards adapt their behaviour—for example,
+    /// [`ImePurpose::Terminal`] lets KDE Plasma Keyboard suppress its
+    /// hold-key accent overlay so key repeat works while IME composition stays available. Ignored
+    /// where the platform does not support IME purpose, defaults to
+    /// [`ImePurpose::Normal`], and resets to `Normal` whenever a text
+    /// field or another caret takes the input method.
+    ///
+    /// ```
+    /// use rune::{ImePurpose, el};
+    ///
+    /// let caret = el().ime_cursor().ime_purpose(ImePurpose::Terminal);
+    /// # let _ = caret;
+    /// ```
+    pub fn ime_purpose(mut self, purpose: crate::ImePurpose) -> Self {
+        if purpose != crate::ImePurpose::Normal || !self.cold.is_empty() {
+            self.cold_mut().ime_purpose = purpose;
         }
         self
     }

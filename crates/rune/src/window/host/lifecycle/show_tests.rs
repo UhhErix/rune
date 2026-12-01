@@ -1,4 +1,7 @@
-use super::{resolve_open_token, take_startup_activation_token_from};
+use super::{
+    UrlCallbackDelivery, decide_url_callback_delivery, resolve_open_token,
+    take_startup_activation_token_from,
+};
 use crate::app::{SharedCore, WindowRequest};
 use crate::window::WindowHandle;
 
@@ -66,10 +69,50 @@ fn take_startup_activation_token_from_respects_visibility_and_preserves_other_re
 #[test]
 fn host_resume_passes_pre_queued_activation_token_to_open_before_create_window() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let events = std::fs::read_to_string(manifest.join("src/window/host/events.rs")).unwrap();
+    let events = std::fs::read_to_string(manifest.join("src/window/host/events/mod.rs")).unwrap();
     assert!(
         events.contains("let token = self.take_startup_activation_token();")
             && events.contains("self.open(event_loop, token);"),
         "Host::resume must pass pre-queued activation tokens into Host::open before initial create_window",
+    );
+}
+
+#[test]
+fn url_callback_delivery_handles_covered_minimized_hidden_drawable_and_terminal_loss() {
+    // Finished or terminally GPU-lost windows never request a redraw.
+    assert_eq!(
+        decide_url_callback_delivery(true, false, true, false, false, false),
+        UrlCallbackDelivery::Skip,
+    );
+    assert_eq!(
+        decide_url_callback_delivery(false, true, true, false, false, false),
+        UrlCallbackDelivery::Skip,
+    );
+
+    // Hidden windows deliver via hidden_input without drawing.
+    assert_eq!(
+        decide_url_callback_delivery(false, false, false, false, false, false),
+        UrlCallbackDelivery::Hidden,
+    );
+
+    // Covered, minimized, or backing-off shown windows deliver immediately via covered_frame.
+    assert_eq!(
+        decide_url_callback_delivery(false, false, true, true, false, false),
+        UrlCallbackDelivery::CoveredFrame,
+    );
+    assert_eq!(
+        decide_url_callback_delivery(false, false, true, false, true, false),
+        UrlCallbackDelivery::CoveredFrame,
+    );
+    assert_eq!(
+        decide_url_callback_delivery(false, false, true, false, false, true),
+        UrlCallbackDelivery::CoveredFrame,
+    );
+
+    // Shown drawable windows (focused or unfocused) request a redraw with a stall-bounded
+    // covered_wake fallback in case Wayland withholds wl_surface.frame while physically covered.
+    assert_eq!(
+        decide_url_callback_delivery(false, false, true, false, false, false),
+        UrlCallbackDelivery::RedrawWithStallFallback,
     );
 }

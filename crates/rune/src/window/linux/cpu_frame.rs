@@ -141,13 +141,13 @@ impl Host {
             rt.set_viewport((size.0 as f32 / scale, size.1 as f32 / scale), scale);
             rt.set_renderer_kind(crate::RendererKind::Cpu);
             // Reopening paints the settled state in the first frame (guarantee 8).
-            if self.shown && !built { rt.settle_all(); }
+            if self.shown && !built { rt.settle_reveal(); }
         }
         self.shown = true;
         self.life.show();
         self.idle = true;
         self.app.set_live_visible(true);
-        *self.native_handle.native.window.lock().unwrap() = Arc::downgrade(&window);
+        *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         self.win = Some(Win {
             a11y,
@@ -168,6 +168,7 @@ impl Host {
             backoff: Backoff::default(),
             hidden_pace: HiddenPace::default(),
             cursor: crate::cursor::os::OsCursor::new(),
+            pointer_grab: Default::default(),
             alpha: None,
             corners: None,
             timer_frame: TimerFrame::default(),

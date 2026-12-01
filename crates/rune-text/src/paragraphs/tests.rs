@@ -10,6 +10,7 @@ fn input<'a>(content: &'a str, blocks: &'a [Block], style: TextStyle, dir: TextD
         pills: &[],
         span_boxes: &[],
         inline_boxes: &[],
+        no_wrap_ranges: &[],
         text_indent: 0.0,
         style,
         shape_key: None,
@@ -143,6 +144,7 @@ fn rich_input<'a>(
         pills: &[],
         span_boxes: &[],
         inline_boxes: &[],
+        no_wrap_ranges: &[],
         text_indent: 0.0,
         style,
         shape_key: None,
@@ -483,7 +485,8 @@ fn spanned_multiline_edits_reuse_unchanged_paragraphs() {
     let mut cur_tl = TextLayout::Paragraphs(filled);
 
     // Edit at start, middle (plain + spanned), end, same-length replacement, newline insert/delete.
-    let edits: Vec<(&str, Box<dyn Fn(&mut Vec<String>)>)> = vec![
+    type EditStep = Box<dyn Fn(&mut Vec<String>)>;
+    let edits: Vec<(&str, EditStep)> = vec![
         ("start", Box::new(|l| l[0].push('x'))),
         ("middle_plain", Box::new(|l| l[111].push('y'))),
         ("middle_spanned", Box::new(|l| l[100].push('z'))),

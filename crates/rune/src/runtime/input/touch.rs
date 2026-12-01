@@ -328,6 +328,7 @@ impl RuntimeCore {
 
     /// Like [`Self::touch`], tagging the native pointer class (`Touch` for fingers, `Hover` for
     /// Windows `WM_POINTER*` pens that winit also forwards as `WindowEvent::Touch`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn touch_with_pointer(
         &mut self,
         app: &mut dyn AppDriver,
@@ -445,6 +446,11 @@ impl RuntimeCore {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
                     self.pointer_leave();
                 }
+                TouchEffect::ClaimDrag { node, horizontal } => {
+                    if self.claim_press_drag(node, horizontal) && let Some((x, y)) = self.pointer.pos {
+                        self.refresh_hover(x, y);
+                    }
+                }
                 TouchEffect::CancelDrag => { let _ = self.cancel_drag(); }
                 TouchEffect::CancelPointer => self.cancel_pointer(),
                 TouchEffect::EdgeDrag { node, edge, phase, origin, pos, cancelled } => {
@@ -536,11 +542,15 @@ impl RuntimeCore {
     }
 
     fn touch_move(&mut self, app: &dyn ViewDriver, id: u64, x: f32, y: f32, time: f64) {
-        let slop = self.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, _)| {
+        let slop = self.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
+            let press_drags = self.press_drags();
+            let across = horizontal_bias.then(|| self.scroll_at_axis(origin.0, origin.1, true)).flatten();
+            let same_axis_scroll = if horizontal_bias { across } else { scroll };
             SlopResolution {
-                press_drags: self.press_drags(),
+                press_drags,
                 drag_axis: self.press_drag_axis(),
-                across: horizontal_bias.then(|| self.scroll_at_axis(origin.0, origin.1, true)).flatten(),
+                across,
+                claim: (!press_drags).then(|| self.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten(),
             }
         });
         let effects = step_touch(&mut self.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });

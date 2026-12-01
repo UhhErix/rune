@@ -225,6 +225,7 @@ impl WarmedBackdropBlur {
         let precompiled = super::dxbc::backdrop_blur(device, BLUR_WGSL, |m| (pass(&m[0], &m[1], "fs_down"), pass(&m[0], &m[2], "fs_up")));
         #[cfg(not(target_os = "windows"))]
         let precompiled = None;
+        #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
         let (down, up) = precompiled.unwrap_or_else(|| {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("backdrop blur"), source: wgpu::ShaderSource::Wgsl(BLUR_WGSL.into()) });
             (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
@@ -235,6 +236,7 @@ impl WarmedBackdropBlur {
         #[cfg(not(target_os = "windows"))]
         let composite = None;
         let composite_precompiled = composite.is_some();
+        #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
         let composite = composite.unwrap_or_else(|| composite_from_wgsl(device, &composite_wgsl));
         let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("backdrop blur composite"),
@@ -297,6 +299,8 @@ impl WarmedBackdropBlur {
     }
 }
 
+type PlacedBlur = (u32, usize, f32, [f32; 4], [f32; 2]);
+
 pub(super) struct BackdropBlur {
     warmed: WarmedBackdropBlur,
     dummy: wgpu::TextureView,
@@ -306,6 +310,8 @@ pub(super) struct BackdropBlur {
     /// The down pass into level 0, reading the pooled backdrop of each format.
     first: Vec<(wgpu::TextureFormat, wgpu::BindGroup)>,
     records: Vec<Record>,
+    placed: Vec<PlacedBlur>,
+    levels: Vec<u8>,
 }
 
 /// The up chain's start level `n` (1..=top) and the share of level `n` that gives `sigma`.
@@ -337,7 +343,7 @@ impl BackdropBlur {
             mapped_at_creation: false,
         });
         BackdropBlur {
-            warmed, dummy, uniforms, capacity, pyramid: None, first: Vec::new(), records: Vec::new(),
+            warmed, dummy, uniforms, capacity, pyramid: None, first: Vec::new(), records: Vec::new(), placed: Vec::new(), levels: Vec::new(),
         }
     }
 
@@ -373,6 +379,8 @@ impl BackdropBlur {
     pub(super) fn give_back(&mut self) {
         self.pyramid = None;
         self.first.clear();
+        self.placed = Vec::new();
+        self.levels = Vec::new();
     }
 
     pub(super) fn bind_backdrop(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, view: &wgpu::TextureView) {
@@ -515,25 +523,26 @@ impl Renderer {
         let (corner, held) = self.backdrops.iter().find(|b| b.format == self.format).map_or(([0.0; 2], [vw as f32, vh as f32]), |b| {
             ([b.origin[0] as f32, b.origin[1] as f32], [b.texture.width() as f32, b.texture.height() as f32])
         });
-        let mut placed = Vec::new();
+        blur.placed.clear();
         let mut need = [STEP; 2];
         let records = self.effects.iter().filter(|(_, i)| i.kind() == Some(Kind::BackdropBlur));
         for (at, i) in records {
             let Some(plan) = plan_region(i, (vw, vh)) else { continue };
-            for k in 0..2 { need[k] = need[k].max(plan.size[k]); }
-            placed.push((*at, plan.levels, plan.share, plan.region, plan.origin));
+            for (n, size) in need.iter_mut().zip(plan.size) { *n = (*n).max(size); }
+            blur.placed.push((*at, plan.levels, plan.share, plan.region, plan.origin));
         }
-        if placed.is_empty() { return; }
-        let slots = blur.ensure_capacity(device, placed.len(), &self.backdrops);
-        placed.truncate(slots);
-        if placed.is_empty() { return; }
+        if blur.placed.is_empty() { return; }
+        let slots = blur.ensure_capacity(device, blur.placed.len(), &self.backdrops);
+        blur.placed.truncate(slots);
+        if blur.placed.is_empty() { return; }
         // The window plus the most an aligned origin can sit before it.
         let cap = [vw, vh].map(|v| (v.div_ceil(2) + STEP).next_multiple_of(STEP));
         blur.ensure_pyramid(device, need, cap);
-        let Some(pyramid) = &blur.pyramid else { return };
-        let extent = [pyramid.size[0] as f32 * 2.0, pyramid.size[1] as f32 * 2.0];
-        let mut levels_data = vec![0u8; placed.len() * SLOTS * SLOT as usize];
-        for (slot, (at, n, share, region, origin)) in placed.into_iter().enumerate() {
+        let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else { return };
+        let extent = [pyramid_size[0] as f32 * 2.0, pyramid_size[1] as f32 * 2.0];
+        blur.levels.clear();
+        blur.levels.resize(blur.placed.len() * SLOTS * SLOT as usize, 0);
+        for (slot, &(at, n, share, region, origin)) in blur.placed.iter().enumerate() {
             let inside = [(region[0] - origin[0]) / extent[0], (region[1] - origin[1]) / extent[1],
                 (region[2] - origin[0]) / extent[0], (region[3] - origin[1]) / extent[1]];
             let place = [origin[0], origin[1], extent[0], extent[1]];
@@ -548,11 +557,11 @@ impl Renderer {
                 };
                 let level = Level { w: [if m + 1 == n { share } else { 1.0 }, 0.0, 0.0, 0.0], region, map, place };
                 let at = (slot * SLOTS + m) * SLOT as usize;
-                levels_data[at..at + std::mem::size_of::<Level>()].copy_from_slice(bytemuck::bytes_of(&level));
+                blur.levels[at..at + std::mem::size_of::<Level>()].copy_from_slice(bytemuck::bytes_of(&level));
             }
             blur.records.push(Record { at, slot, levels: n, region, origin });
         }
-        staging.write_buffer(&blur.uniforms, 0, &levels_data);
+        staging.write_buffer(&blur.uniforms, 0, &blur.levels);
     }
 
     /// Draws the backdrop blur record at `at`: splits the pass to copy and blur what is below,

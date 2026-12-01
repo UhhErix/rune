@@ -7,7 +7,10 @@ use rune::{Cx, Env, Runtime};
 
 use crate::{LogLevel, Script, ScriptOptions, Sources};
 
-fn render_runtime(src: &str, viewport: (f32, f32)) -> (Runtime<Script>, Rc<RefCell<Vec<(LogLevel, String)>>>) {
+/// What a render logged, in order.
+type Logged = Rc<RefCell<Vec<(LogLevel, String)>>>;
+
+fn render_runtime(src: &str, viewport: (f32, f32)) -> (Runtime<Script>, Logged) {
     let logged = Rc::new(RefCell::new(Vec::new()));
     let sink = logged.clone();
     let options = ScriptOptions::new().on_log(move |level, msg| sink.borrow_mut().push((level, msg.to_owned())));
@@ -635,5 +638,22 @@ return {
         let bad_src = format!(r#"local ui = require("@rune/ui") return {{ render = function() return ui.box({{ w = 20, h = 20, dragAxis = {bad} }}) end }}"#);
         let errs = render_errors(&bad_src);
         assert!(errs.iter().any(|e| e.contains("dragAxis")), "expected dragAxis error for {bad}, got {errs:?}");
+    }
+}
+
+#[test]
+fn prop_key_with_interior_nul_reports_unknown_prop_instead_of_truncating() {
+    let level = if cfg!(debug_assertions) { LogLevel::Error } else { LogLevel::Warn };
+    for val in [r##""#ff0000""##, "123"] {
+        let src = format!(
+            "local ui = require(\"@rune/ui\")\nreturn {{ render = function() return ui.col({{ [\"fill\\0x\"] = {val} }}) end }}"
+        );
+        let (rt, logged) = render_runtime(&src, (200.0, 100.0));
+        drop(rt);
+        assert!(
+            logged.borrow().iter().any(|(l, m)| *l == level && m.contains("unknown prop `fill\\0x`")),
+            "expected unknown prop diagnostic for `{val}`, got {:?}",
+            logged.borrow()
+        );
     }
 }

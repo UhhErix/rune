@@ -1,0 +1,1 @@
+- A second primary press cancels an active in-app payload drag before targeting the new press, so a lost release cannot drop the old payload.

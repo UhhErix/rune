@@ -20,6 +20,8 @@ mod aria_tests;
 #[cfg(test)]
 mod auto_complete_tests;
 #[cfg(test)]
+mod checked_tests;
+#[cfg(test)]
 mod current_tests;
 #[cfg(test)]
 mod custom_actions_tests;
@@ -79,7 +81,7 @@ impl Announcement {
     /// a zero-width space, which readers don't speak, so a repeat still changes the name.
     pub(crate) fn words(&self) -> Option<(String, crate::LiveRegion)> {
         if self.text.trim().is_empty() { return None; }
-        let mark = if self.said % 2 == 0 { "\u{200B}" } else { "" };
+        let mark = if self.said.is_multiple_of(2) { "\u{200B}" } else { "" };
         Some((format!("{}{mark}", self.text), self.how))
     }
 }
@@ -202,6 +204,7 @@ impl AccessibilityLink {
         if inbox.settings {
             let was_dirty = rt.commit.dirty;
             rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+            rt.set_system_caret_blink(crate::platform::caret_blink::current());
             let contrast = crate::platform::preferences::contrast();
             rt.set_system_contrast(contrast);
             rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(contrast.is_some()));

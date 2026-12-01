@@ -119,7 +119,7 @@ use std::hash::{Hash, Hasher};
 use rune::{Color, El, TextStyle, oklch, oklcha, tok};
 
 use canvas::{Scene, scenes};
-pub(crate) use sheet::{EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec, parse_edge_style_props, parse_style_props};
+pub(crate) use sheet::{EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec, parse_edge_style_props, parse_px, parse_style_props};
 use error::SourceLine;
 pub use canvas::drawing::DrawingModel;
 pub use canvas::drawing::prepare_drawing;
@@ -460,6 +460,19 @@ pub(crate) fn parse_with(src: &str, max_items: usize) -> Option<Parsed> {
 }
 
 pub(crate) fn try_parse_with(src: &str, max_items: usize) -> Result<Parsed, MermaidError> {
+    // Defensive: a bug in a parser must cost a diagram, not the app. Search asks whether a fence
+    // draws without laying it out, and so outside the layout's own guard, where a panic would
+    // escape into `find`. The `?` carries the barrier's error (a panic) out; its `Ok` is the
+    // parse's own result.
+    guarded(|| parse_inner(src, max_items))?
+}
+
+/// Runs `f`, turning a panic into [`MermaidError::InternalError`].
+fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, MermaidError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| MermaidError::InternalError)
+}
+
+fn parse_inner(src: &str, max_items: usize) -> Result<Parsed, MermaidError> {
     let max_items = max_items.clamp(1, MAX_ITEMS_CEILING);
     let (fm_title, mut lines) = cleaned(src);
     let Some(header_line) = lines.next() else {
@@ -546,6 +559,18 @@ pub(crate) fn clean_quoted(s: &str) -> String {
         return clean(&inner.replace("\\\"", "\""));
     }
     clean(t)
+}
+
+/// The first word of a statement, split at whitespace or `:` (`subgraph` in
+/// `subgraph one[One]`).
+pub(crate) fn keyword(s: &str) -> &str {
+    s.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("")
+}
+
+/// A `title` statement's text, cleaned; `None` when it says nothing.
+pub(crate) fn parse_title_rest(s: &str) -> Option<String> {
+    let t = clean_quoted(s["title".len()..].trim());
+    (!t.is_empty()).then_some(t)
 }
 
 /// Mermaid label markup to plain text: `<br>` and `\n` breaks, entity codes, markdown-string backticks.

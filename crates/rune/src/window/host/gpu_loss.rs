@@ -163,6 +163,11 @@ impl Host {
             let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::Reset);
             drop(w.surface.take());
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            self.cancel_wayland_activation();
+            self.flush_wayland_external_links(None);
+        }
         self.reset_frame_presented();
         self.gpu = None;
         self.retire.clear();
@@ -184,8 +189,8 @@ impl Host {
         self.app.rt_mut().cancel_pointer();
         self.files = FileDrop::default();
         if let Some(w) = &mut self.win {
+            w.apply_pointer_lock_core(self.app.rt_mut(), false);
             w.apply_cursor_core(self.app.rt(), false);
-            w.apply_pointer_lock_core(self.app.rt_mut());
         }
         self.mods = ModifiersState::empty();
         self.idle = true;
@@ -203,10 +208,7 @@ impl Host {
         self.reset_frame_hold();
         self.clipboard.flush_core(self.app.rt_mut());
         if let Some(after) = requests.quit {
-            let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
-            self.app.popup_cancel(&mut self.popup);
-            self.app.file_dialog_cancel(&mut self.file_dialog);
-            event_loop.exit();
+            self.quit_from(event_loop, after);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -492,6 +494,7 @@ pub(in crate::window) fn classify_latched_wake_event(event: &crate::window::Wake
 
 /// Pure policy decision for a Windows/Linux CPU-first background GPU handover failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "the CPU-first handover that reads it is Windows'"))]
 pub(in crate::window) enum HandoverFailureAction {
     /// `GpuLossPolicy::Recover`: retry up to `max_tries` times on CPU, then stay on CPU.
     RetryOrStayOnCpu { retry: bool },
@@ -499,6 +502,7 @@ pub(in crate::window) enum HandoverFailureAction {
     LatchTerminal,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "the CPU-first handover that reads it is Windows'"))]
 pub(in crate::window) const fn decide_handover_failure(
     policy: GpuLossPolicy,
     tries: u8,
@@ -512,6 +516,9 @@ pub(in crate::window) const fn decide_handover_failure(
 
 impl Drop for Host {
     fn drop(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.flush_wayland_external_links(None);
+        self.notify_window_released();
         self.terminal_loss.disconnect_wake();
         self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));
         // What a give-back left in flight on a device another window or overlay keeps gets one

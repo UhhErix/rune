@@ -38,7 +38,17 @@ pub(in crate::runtime) fn push_shape(
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    let at = |p: [f32; 2]| [origin[0] + p[0] * k[0], origin[1] + p[1] * k[1]];
+    let quantize = !matches!(rect_snap, RectSnap::Exact { .. });
+    let at = |p: [f32; 2]| {
+        if quantize {
+            [
+                origin[0] + pixel_snap::quantize_px(p[0] * k[0]),
+                origin[1] + pixel_snap::quantize_px(p[1] * k[1]),
+            ]
+        } else {
+            [origin[0] + p[0] * k[0], origin[1] + p[1] * k[1]]
+        }
+    };
     for op in &shape.ops {
         match op {
             Op::Stroke { points, closed, width, cap, color } => {
@@ -47,7 +57,8 @@ pub(in crate::runtime) fn push_shape(
                     continue;
                 }
                 let hw = width * k_px * 0.5;
-                let pad = hw.max(0.5) + 1.0;
+                let raw_pad = hw.max(0.5) + 1.0;
+                let pad = if quantize && raw_pad < 131_072.0 { (raw_pad * 64.0).ceil() / 64.0 } else { raw_pad };
                 let n = points.len();
                 let count = if *closed { n } else { n - 1 };
                 for i in 0..count {
@@ -154,6 +165,7 @@ pub(in crate::runtime) fn push_shape(
 /// Builds `(indices, aa_mask)` and aligned premultiplied fills for ready-made triangles
 /// (`3 * k` vertices). Undirected edges are counted by endpoints quantized to 1/64 pt across all
 /// visible finite triangles; edges seen once get AA fringe, while shared interior edges stay hard.
+#[allow(clippy::type_complexity)]
 fn ready_triangles(
     points: &[[f32; 2]],
     palette: &[[f32; 4]],

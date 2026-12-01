@@ -124,6 +124,12 @@ impl OverlayCore {
         queued
     }
 
+    pub(super) fn clear_app_wake(&self) {
+        if let Some(gate) = &self.app_woken {
+            gate.clear();
+        }
+    }
+
     pub(super) fn connect(&mut self, app: &mut dyn OverlayApp, wake: Waker, _frame_wake: Waker, _slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>) {
         #[cfg(target_os = "macos")]
         { self.frame_wake = Some(_frame_wake); }
@@ -155,7 +161,7 @@ impl OverlayCore {
             let shared = self.shared.clone();
             Arc::new(move || {
                 if shared.is_closed() { return; }
-                let first = !std::mem::replace(&mut shared.requests.lock().unwrap().woken, true);
+                let first = !std::mem::replace(&mut crate::sync::lock_unpoisoned(&shared.requests).woken, true);
                 if first { shared.wake(); }
             })
         };
@@ -286,6 +292,9 @@ impl AnyHost for OverlayHost {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
+        if matches!(event, WakeEvent::App(_)) {
+            self.core.clear_app_wake();
+        }
         if self.core.shared.is_closed() {
             self.core.close_host(&mut *self.app);
             return;
@@ -378,9 +387,10 @@ impl AnyHost for OverlayHost {
                 }
             } else if core.options.keys.takes_keys() {
                 core.ime.reset_dead_key();
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if let Some(window) = core.live_window() {
+                if let Some(window) = core.live_window().cloned() {
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     window.reset_dead_keys();
+                    host_events::sync_ime(&window, app.rt_mut(), &mut core.ime, true);
                 }
             }
             app.rt_mut().ignore_minimize("an overlay");
@@ -388,8 +398,7 @@ impl AnyHost for OverlayHost {
                 Some(crate::el::Shell::Close) => core.hide(app),
                 Some(shell @ (crate::el::Shell::Quit | crate::el::Shell::Relaunch)) => {
                     let after = shell.after().unwrap_or(crate::quit::After::Exit);
-                    let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
-                    if !crate::quit::programmatic_quit() {
+                    if !crate::quit::start_programmatic_quit(after) {
                         event_loop.exit();
                     }
                 }
@@ -483,6 +492,7 @@ impl AnyHost for OverlayHost {
                     let has_contrast = rt.system_contrast().is_some();
                     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                     rt.double_click_interval = crate::platform::preferences::double_click_interval();
+                    rt.set_system_caret_blink(crate::platform::caret_blink::current());
                 }
                 core.dirty = true;
                 core.release_frame_hold();
@@ -730,6 +740,18 @@ impl AnyHost for OverlayHost {
         #[cfg(target_os = "linux")]
         self.app.rt_mut().primary_selection_lost();
     }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn primary_text_wanted(&mut self, source: u64) -> bool {
+        // Built as a clipboard reply is delivered: now when hidden, else on the next frame.
+        #[cfg(target_os = "linux")]
+        if self.app.rt_mut().primary_text_wanted(source) {
+            self.core.clipboard_due(self.app.as_mut());
+            return true;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = source;
+        false
+    }
 
     fn keeps_loop(&self) -> bool {
         false
@@ -739,6 +761,9 @@ impl AnyHost for OverlayHost {
 }
 
 impl PendingOverlay for OverlayHost {
+    fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate) {
+        self.core.app_woken = Some(gate);
+    }
     fn connect(&mut self, wake: Waker, frame_wake: Waker, slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>) {
         self.core.connect(&mut *self.app, wake, frame_wake, slot_wake, gpu);
     }

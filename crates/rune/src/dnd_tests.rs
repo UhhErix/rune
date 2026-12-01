@@ -165,6 +165,29 @@ fn escape_cancels_active_drag_and_clears_hover_and_preview() {
 }
 
 #[test]
+fn second_primary_press_cancels_active_payload_drag_before_targeting() {
+    let mut rt = Runtime::new(
+        DndApp::default(),
+        dnd_view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_move(120.0, 30.0);
+    rt.frame(0.016);
+    assert!(rt.is_dragging_payload());
+
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(!rt.is_dragging_payload());
+    assert_eq!(rt.state.ends, vec![DragOutcome::Cancelled]);
+    assert!(rt.state.dropped.is_empty());
+    assert_eq!(rt.state.pressed, 1);
+}
+
+#[test]
 fn accepts_drop_rejects_mismatched_payload_and_reports_rejected_hover() {
     let mut rt = Runtime::new(
         DndApp {

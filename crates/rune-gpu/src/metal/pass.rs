@@ -43,7 +43,7 @@ fn note_vertex_bind() {
     VERTEX_BIND_CALLS.with(|c| c.set(c.get() + 1));
 }
 
-const GROUPS: usize = 8;
+pub(super) const GROUPS: usize = 8;
 /// WebGPU `max_vertex_buffers` (matches `wgpu::Limits::default()`), stored inline to avoid
 /// per-pass heap allocation and support O(1) slot deduplication.
 const VERTEX_SLOTS: usize = 8;
@@ -124,6 +124,10 @@ pub(super) struct BoundGroup {
     pub(super) offsets: SmallU32,
 }
 
+/// The index buffer a pass draws from: its store, the storage bound then, the offset into it,
+/// the index kind and an index's size in bytes.
+type IndexBinding = (Arc<Store>, Arc<BufferRaw>, u64, MTLIndexType, u64);
+
 #[derive(Debug)]
 struct VertexSlot {
     store: Arc<Store>,
@@ -145,7 +149,7 @@ pub(crate) struct MetalPass {
     sizes_scratch: SmallU32,
     immediates: Vec<u8>,
     immediates_dirty: bool,
-    index: Option<(Arc<Store>, Arc<BufferRaw>, u64, MTLIndexType, u64)>,
+    index: Option<IndexBinding>,
     vertex: [Option<VertexSlot>; VERTEX_SLOTS],
     /// Bit `i` is set while `vertex[i]` holds a bound buffer.
     vertex_mask: u8,
@@ -411,10 +415,12 @@ impl MetalPass {
                 bytes(&self.raw, s, self.sizes_scratch.as_slice(), slot, &mut self.vertex_clobbered);
             }
         }
-        if std::mem::take(&mut self.immediates_dirty) && !self.immediates.is_empty() {
+        // No more than the layout declares, whatever `set_immediates` wrote past it.
+        let immediates = &self.immediates[..self.immediates.len().min(layout.immediates as usize)];
+        if std::mem::take(&mut self.immediates_dirty) && !immediates.is_empty() {
             for s in 0..2 {
                 if let Some(slot) = layout.stages[s].immediates_buffer {
-                    bytes(&self.raw, s, &self.immediates, slot, &mut self.vertex_clobbered);
+                    bytes(&self.raw, s, immediates, slot, &mut self.vertex_clobbered);
                 }
             }
         }
@@ -479,12 +485,62 @@ fn apply(
     }
 }
 
+pub(super) fn recycle_pass_keep(rec: &Mutex<Rec>, keep: &mut Keep) {
+    let mut rec = rec.lock();
+    rec.keep.append(keep);
+    rec.shared().recycle(std::mem::take(keep));
+}
+
+pub(super) fn bind_group(
+    rec: &Mutex<Rec>,
+    groups: &mut [BoundGroup; GROUPS],
+    keep: &mut Keep,
+    dirty: &mut u32,
+    index: u32,
+    group: Option<&DispatchBindGroup>,
+    offsets: &[wgpu::DynamicOffset],
+) {
+    let index = index as usize;
+    if index >= GROUPS { return super::unsupported_call!(rec.lock().shared_arc(), "bind group {index}") }
+    let Some(group) = group else {
+        groups[index].group = None;
+        groups[index].offsets.clear();
+        return;
+    };
+    let group = &group.as_custom::<super::layout::BindGroup>().expect("a Metal bind group").raw;
+    if groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group))
+        && groups[index].offsets.as_slice() == offsets
+    {
+        return;
+    }
+    for (tex, range) in &group.lazy_views {
+        if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
+            let effects = lazy.step(Event::Read(*range));
+            if !effects.is_empty() {
+                let shared = rec.lock().shared_arc();
+                shared.clear_effects(tex, effects);
+            }
+        }
+    }
+    keep.push(group.clone());
+    for uses in &group.texture_uses { keep.use_texture(uses); }
+    groups[index].group = Some(group.clone());
+    groups[index].offsets.set_slice(offsets);
+    *dirty |= 1 << index;
+}
+
+pub(super) fn set_immediates(immediates: &mut Vec<u8>, dirty: &mut bool, offset: u32, data: &[u8]) {
+    let at = offset as usize;
+    let Some(end) = at.checked_add(data.len()).filter(|&end| end <= super::MAX_IMMEDIATE_SIZE as usize) else { return };
+    if immediates.len() < end { immediates.resize(end, 0); }
+    immediates[at..end].copy_from_slice(data);
+    *dirty = true;
+}
+
 impl Drop for MetalPass {
     fn drop(&mut self) {
         self.raw.endEncoding();
-        let mut rec = self.rec.lock();
-        rec.keep.append(&mut self.keep);
-        rec.shared().recycle(std::mem::take(&mut self.keep));
+        recycle_pass_keep(&self.rec, &mut self.keep);
     }
 }
 
@@ -492,7 +548,24 @@ impl RenderPassInterface for MetalPass {
     fn set_pipeline(&mut self, pipeline: &DispatchRenderPipeline) {
         let next = &pipeline.as_custom::<RenderPipeline>().expect("a Metal render pipeline").raw;
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
-        let Some(state) = &next.state else { return };
+        // A pipeline an error scope caught has no state: the pass draws nothing until a valid one
+        // is set, and the pipeline it would have drawn with is unbound with it, as compute does.
+        let Some(state) = &next.state else {
+            if let Some(prev) = self.pipeline.take() {
+                // The field says what the encoder has bound, so any non-default state the next
+                // valid pipeline would compare against (depth stencil, depth clip) is reset with
+                // it. Metal forbids `setDepthStencilState:nil`, so reset with the cached default.
+                if prev.depth_stencil.is_some() {
+                    let shared = self.rec.lock().shared_arc();
+                    self.raw.setDepthStencilState(Some(shared.default_depth_stencil()));
+                    self.raw.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
+                }
+                if prev.depth_clip != MTLDepthClipMode::Clip {
+                    self.raw.setDepthClipMode(MTLDepthClipMode::Clip);
+                }
+            }
+            return;
+        };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
         self.raw.setRenderPipelineState(state);
         self.raw.setCullMode(next.cull);
@@ -502,7 +575,8 @@ impl RenderPassInterface for MetalPass {
             self.raw.setDepthStencilState(Some(ds));
             self.raw.setDepthBias_slopeScale_clamp(bias.constant as f32, bias.slope_scale, bias.clamp);
         } else if self.pipeline.as_ref().is_some_and(|p| p.depth_stencil.is_some()) {
-            self.raw.setDepthStencilState(None);
+            let shared = self.rec.lock().shared_arc();
+            self.raw.setDepthStencilState(Some(shared.default_depth_stencil()));
             self.raw.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
         }
         let prev_clip = self.pipeline.as_ref().map_or(MTLDepthClipMode::Clip, |p| p.depth_clip);
@@ -521,33 +595,7 @@ impl RenderPassInterface for MetalPass {
         self.pipeline = Some(next.clone());
     }
     fn set_bind_group(&mut self, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
-        let index = index as usize;
-        if index >= GROUPS { super::unsupported!("bind group {index}") }
-        let Some(group) = group else {
-            self.groups[index].group = None;
-            self.groups[index].offsets.clear();
-            return;
-        };
-        let group = &group.as_custom::<super::layout::BindGroup>().expect("a Metal bind group").raw;
-        if self.groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group))
-            && self.groups[index].offsets.as_slice() == offsets
-        {
-            return;
-        }
-        for (tex, range) in &group.lazy_views {
-            if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                let effects = lazy.step(Event::Read(*range));
-                if !effects.is_empty() {
-                    let shared = self.rec.lock().shared_arc();
-                    shared.clear_effects(tex, effects);
-                }
-            }
-        }
-        self.keep.push(group.clone());
-        for uses in &group.texture_uses { self.keep.use_texture(uses); }
-        self.groups[index].group = Some(group.clone());
-        self.groups[index].offsets.set_slice(offsets);
-        self.dirty |= 1 << index;
+        bind_group(&self.rec, &mut self.groups, &mut self.keep, &mut self.dirty, index, group, offsets);
     }
     fn set_index_buffer(&mut self, buffer: &DispatchBuffer, format: wgpu::IndexFormat, offset: wgpu::BufferAddress, _: Option<wgpu::BufferSize>) {
         let store = buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").store.clone();
@@ -604,10 +652,7 @@ impl RenderPassInterface for MetalPass {
         self.vertex_clobbered &= !bit;
     }
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        let at = offset as usize;
-        if self.immediates.len() < at + data.len() { self.immediates.resize(at + data.len(), 0); }
-        self.immediates[at..at + data.len()].copy_from_slice(data);
-        self.immediates_dirty = true;
+        set_immediates(&mut self.immediates, &mut self.immediates_dirty, offset, data);
     }
     fn set_blend_constant(&mut self, c: wgpu::Color) {
         self.raw.setBlendColorRed_green_blue_alpha(c.r as f32, c.g as f32, c.b as f32, c.a as f32);
@@ -642,33 +687,33 @@ impl RenderPassInterface for MetalPass {
                 instances.len(), base_vertex as isize, instances.start as usize)
         }
     }
-    fn draw_mesh_tasks(&mut self, _: u32, _: u32, _: u32) { super::unsupported!("mesh shaders") }
-    fn draw_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported!("indirect draws") }
-    fn draw_indexed_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported!("indirect draws") }
-    fn draw_mesh_tasks_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported!("mesh shaders") }
-    fn multi_draw_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) { super::unsupported!("indirect draws") }
+    fn draw_mesh_tasks(&mut self, _: u32, _: u32, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "mesh shaders") }
+    fn draw_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws") }
+    fn draw_indexed_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws") }
+    fn draw_mesh_tasks_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported_call!(self.rec.lock().shared_arc(), "mesh shaders") }
+    fn multi_draw_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws") }
     fn multi_draw_indexed_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) {
-        super::unsupported!("indirect draws")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws")
     }
     fn multi_draw_indirect_count(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) {
-        super::unsupported!("indirect draws")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws")
     }
     fn multi_draw_mesh_tasks_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) {
-        super::unsupported!("mesh shaders")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "mesh shaders")
     }
     fn multi_draw_indexed_indirect_count(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) {
-        super::unsupported!("indirect draws")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws")
     }
     fn multi_draw_mesh_tasks_indirect_count(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) {
-        super::unsupported!("mesh shaders")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "mesh shaders")
     }
     fn insert_debug_marker(&mut self, _: &str) {}
     fn push_debug_group(&mut self, _: &str) {}
     fn pop_debug_group(&mut self) {}
-    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported!("timestamps") }
-    fn begin_occlusion_query(&mut self, _: u32) { super::unsupported!("occlusion queries") }
-    fn end_occlusion_query(&mut self) { super::unsupported!("occlusion queries") }
-    fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported!("query sets") }
-    fn end_pipeline_statistics_query(&mut self) { super::unsupported!("query sets") }
-    fn execute_bundles(&mut self, _: &mut dyn Iterator<Item = &DispatchRenderBundle>) { super::unsupported!("render bundles") }
+    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "timestamps") }
+    fn begin_occlusion_query(&mut self, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "occlusion queries") }
+    fn end_occlusion_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "occlusion queries") }
+    fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
+    fn end_pipeline_statistics_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
+    fn execute_bundles(&mut self, _: &mut dyn Iterator<Item = &DispatchRenderBundle>) { super::unsupported_call!(self.rec.lock().shared_arc(), "render bundles") }
 }

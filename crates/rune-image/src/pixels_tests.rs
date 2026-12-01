@@ -827,4 +827,30 @@ fn to_rgba8_reads_set_and_decoded_pixels_back_straight() {
         assert_eq!(Pixels::from_png(&png).expect("decodes").to_rgba8(), (2, 2, src));
         assert!(crate::encode_png(2, 2, &[0; 4]).is_err(), "length must match the size");
     }
+
+#[test]
+fn pixels_replace_drops_a_mismatched_frame_without_panicking() {
+    let px = Pixels::new();
+    assert!(px.replace(2, 2, vec![7; 16]).is_empty());
+    let accepted = px.signature();
+
+    // A short buffer comes back empty and publishes nothing, so `set` never panics on a frame a
+    // codec got wrong and a good frame is never displaced by a bad one.
+    assert!(px.replace(2, 2, vec![0; 4]).is_empty());
+    assert_eq!(px.signature(), accepted, "a rejected frame must not bump the generation");
+    assert_eq!(px.rgba(), vec![7; 16]);
+    assert_eq!(px.size(), (2, 2));
+    px.set(2, 2, vec![9; 15]);
+    assert_eq!(px.rgba(), vec![7; 16]);
+
+    // A rejected frame leaves the latest-wins ticket alone, so an in-flight mip build still lands.
+    let ticket = px.advance_ticket();
+    px.replace(1, 1, vec![0; 3]);
+    assert!(px.store_mips_if_current(ticket, Arc::new(crate::mip_chain(1, 1, &[9, 9, 9, 255]).unwrap())));
+
+    // Neighbours that must keep working: a valid frame replaces, an empty one clears.
+    px.replace(1, 1, vec![1, 2, 3, 255]);
+    assert_eq!(px.rgba(), vec![1, 2, 3, 255]);
+    assert_eq!(px.replace(0, 0, Vec::new()), vec![1, 2, 3, 255], "clearing hands the frame back");
+    assert_eq!(px.size(), (0, 0));
 }

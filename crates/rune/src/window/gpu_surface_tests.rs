@@ -262,7 +262,7 @@ fn a_square_window_never_fades_its_corners() {
     target.copy(&mut enc);
     gpu.queue.submit([enc.finish()]);
     let pixels = target.read(&gpu.device);
-    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+    for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(pixel[3], 255, "pixel {i} faded with no radius");
     }
 }
@@ -410,7 +410,7 @@ fn a_renderer_after_a_failed_hand_over_draws_the_text_the_first_one_did() {
     // A window that opens on the CPU: its glyphs queue for the CPU fill, and its frames fill them.
     attach_text(&mut rt.core_mut().text.atlas);
     rt.frame(0.0);
-    let mut painter = CpuPainter::new(1);
+    let painter = CpuPainter::new(1);
     painter.fill_masks(&mut rt.core_mut().text.atlas);
     let Some(gpu) = Gpu::test_headless() else { return };
     let format = wgpu::TextureFormat::Bgra8Unorm;
@@ -433,7 +433,7 @@ fn a_renderer_after_a_failed_hand_over_draws_the_text_the_first_one_did() {
         renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
-    let lit = |px: &[u8]| px.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let lit = |px: &[u8]| px.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
     let first = draw(rt.core_mut());
     assert!(lit(&first) > 20, "the hand-over frame draws the text");
     // Try 1 failed after its frame (`fail_gpu`): its renderer is gone and the CPU draws on.
@@ -549,4 +549,55 @@ fn terminal_loss_input_teardown_clears_modifiers_pointer_ime_and_keys() {
     assert!(!rt.core().pointer_captured(), "active pointer capture must be cancelled");
     assert!(rt.core().edit.ime_reset, "IME composition must be marked for reset");
     assert!(rt.core().keys_queued(), "keys_lost must queue FocusLost release");
+}
+
+#[cfg(feature = "test-gpu-noop")]
+#[test]
+fn configure_and_acquire_checked_skip_zero_sized_surface_without_calling_wgpu() {
+    use std::num::NonZeroU32;
+    use std::ptr::NonNull;
+    use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
+    use crate::frame::surface_stats::SurfaceMeter;
+    use crate::window::surface::configure::{ConfigureErrorKind, configure_checked, generation};
+    use crate::window::surface::pacing::acquire_checked;
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop.enable = true;
+    let instance = wgpu::Instance::new(descriptor);
+    #[allow(unsafe_code)]
+    // SAFETY: NOOP backend never dereferences raw handles on any platform.
+    let surface = unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(NonNull::dangling()), 0))),
+            raw_window_handle: RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(1).unwrap())),
+        })
+    }
+    .unwrap();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let gpu = Gpu::from_device(instance, adapter, device, queue);
+
+    let mut meter = SurfaceMeter::new("zero-noop", Arc::default());
+    for (width, height) in [(0, 0), (0, 120), (200, 0)] {
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let err = configure_checked(&surface, &gpu, &config).unwrap_err();
+        assert_eq!(err.kind, ConfigureErrorKind::Refused);
+        assert!(err.message.contains("zero width or height"), "must reject before wgpu: {}", err.message);
+        assert!(!err.message.contains("Validation Error: In Surface::configure"), "must never invoke wgpu configure: {}", err.message);
+        assert_eq!(generation(&surface), 0, "rejected 0x0 configure must not advance surface generation");
+        assert_eq!(acquire_checked(&surface, &gpu, &config, true, 1, &mut meter, true), Err(Missed::Occluded));
+    }
+    assert_eq!(meter.totals().occluded, 3);
+    assert_eq!(meter.totals().outdated, 0);
 }

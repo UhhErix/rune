@@ -621,6 +621,9 @@ impl RuntimeCore {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
+        if self.record_raw_pointer_button(button, true) {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(button);
@@ -656,15 +659,13 @@ impl RuntimeCore {
             return;
         };
         let n = &self.tree.nodes[i];
-        let r = n.target;
-        let [lx, ly] = self.to_local(i, x, y);
-        let d = Drag { phase: Phase::Down, x: lx, y: ly, w: r[2] - r[0], h: r[3] - r[1], start_x: lx, start_y: ly, dx: 0.0, dy: 0.0, data: 0.0, clicks: 1, cancelled: false, rtl: n.flow == crate::el::Flow::Rtl, window: [x, y], screen: self.screen_at(x, y), edge: None };
+        let d = self.down_drag(i, x, y, 1);
         let path = n.path.clone();
         let drag_handler = self.drags_with(i, button).then(|| n.handlers.on_drag.clone()).flatten();
         if drag_handler.is_some() { self.frame.queue.push(Action::Drag(path.clone(), d, button)); }
         self.pointer.clear_press_clicks();
         let now = self.now_clock();
-        self.pointer.press.hold(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler));
+        self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler));
     }
 
     /// Element `i` opted in to `button` ([`El::pointer_buttons`]); every element takes the
@@ -687,6 +688,11 @@ impl RuntimeCore {
 
     /// A mouse button came up at (x, y): the release of [`Self::button_down`].
     pub(crate) fn button_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32, button: PointerButton) {
+        if !matches!(button, PointerButton::Primary | PointerButton::Secondary)
+            && self.record_raw_pointer_button(button, false)
+        {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(button);
         self.pointer.release_tint(button);

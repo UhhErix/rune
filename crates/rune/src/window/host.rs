@@ -2,7 +2,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, Weak, atomic::{AtomicBool, Ordering}};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::ModifiersState;
@@ -11,7 +13,7 @@ use super::file_drop::FileDrop;
 use super::handle::WindowHandle;
 use super::state::{Life, ReopenState, Rest};
 use super::surface::Win;
-use super::{WakeEvent, sync_screen_origin_core};
+use super::{WakeEvent, WakeGate, sync_screen_origin_core};
 use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::frame::surface_stats::SurfaceMeter;
@@ -52,7 +54,7 @@ pub(in crate::window) struct Host {
     /// The app's waker ran and its event isn't handled yet (`WakeEvent::App`): work it brought (a
     /// streamed token, a tool's result) may already be readable, so no frame is loop-only until
     /// the event's `drain` has polled it.
-    pub(in crate::window) app_woken: Arc<AtomicBool>,
+    pub(in crate::window) app_woken: WakeGate,
     /// `App::chrome`, as the app set it (`chrome::frame_chrome` lays a titlebar over it).
     pub(in crate::window) chrome: Chrome,
     /// `App::titlebar`, unless the window is borderless.
@@ -60,6 +62,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) options: WindowOptions,
     /// Explicit logical outer position (`App::logical_position`, `WindowHandle::set_logical_position`).
     pub(in crate::window) logical_position: Option<(f64, f64)>,
+    /// Centre the window on its screen at initial creation (`App::centered`).
+    pub(in crate::window) centered: bool,
     pub(in crate::window) placement: Option<crate::windows::PlaceRequest>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(in crate::window) macos_window: crate::MacWindowOptions,
@@ -89,9 +93,7 @@ pub(in crate::window) struct Host {
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,
     pub(in crate::window) native_handle: WindowHandle,
-    pub(in crate::window) on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
-    pub(in crate::window) on_window: Option<crate::app::OnWindow>,
-    pub(in crate::window) on_ready: Option<crate::app::OnWindow>,
+    pub(in crate::window) hooks: super::geometry::WindowHooks,
     pub(in crate::window) frame_reports: crate::frame::encoded::FrameReports,
     pub(in crate::window) observability: crate::frame::stage::HostObservability,
     pub(in crate::window) frame_presented: crate::frame::presented::FramePresentReports,
@@ -197,7 +199,7 @@ pub(in crate::window) struct Host {
 }
 
 struct HostWaker {
-    app_woken: Arc<AtomicBool>,
+    app_woken: WakeGate,
     waker: Waker,
     live_proxy: EventLoopProxy<WakeEvent>,
     #[cfg(target_os = "macos")]
@@ -225,12 +227,8 @@ impl HostWaker {
         let live_proxy = proxy.clone();
         #[cfg(target_os = "macos")]
         let frame_proxy = proxy.clone();
-        let app_woken = Arc::new(AtomicBool::new(false));
-        let woken = app_woken.clone();
-        let waker: Waker = Arc::new(move || {
-            woken.store(true, Ordering::Release);
-            proxy.send_event(WakeEvent::App(slot)).ok();
-        });
+        let app_woken = WakeGate::new();
+        let waker = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
         let prepared = Self {
             app_woken,
             waker,
@@ -251,6 +249,7 @@ struct HostInit {
     options: WindowOptions,
     logical_position: Option<(f64, f64)>,
     initial_placement: Option<crate::WindowPlacement>,
+    centered: bool,
     macos_window: crate::MacWindowOptions,
     windows_window: crate::WindowsWindowOptions,
     exclude_from_capture: Option<bool>,
@@ -262,9 +261,7 @@ struct HostInit {
     wide_color: bool,
     vsync: bool,
     native_handle: WindowHandle,
-    on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
-    on_window: Option<crate::app::OnWindow>,
-    on_ready: Option<crate::app::OnWindow>,
+    hooks: super::geometry::WindowHooks,
     on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     observability: crate::frame::stage::HostObservability,
     on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
@@ -323,9 +320,13 @@ impl Host {
         }
         let (prepared, native_handle, slot, gpu_pool, wayland) =
             HostWaker::prepare(&key, handle, &mut app.overlays, cx, app.standard_menus, !(cfg!(target_os = "macos") && app.macos_window.launcher) && app.open && options.visible);
-        let (on_window, on_ready, on_frame_encoded, on_frame_drawn) = (
+        let hooks = super::geometry::WindowHooks::new(
+            on_created,
             app.on_window.take(),
+            app.on_window_released.take(),
             app.on_ready.take(),
+        );
+        let (on_frame_encoded, on_frame_drawn) = (
             app.on_frame_encoded.take(),
             app.on_frame_drawn.take(),
         );
@@ -369,6 +370,7 @@ impl Host {
             on_placement,
             logical_position,
             initial_placement,
+            centered,
         } = std::mem::take(&mut app.placement);
         let comp = app.compositor.take();
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
@@ -413,6 +415,7 @@ impl Host {
             options,
             logical_position,
             initial_placement,
+            centered,
             macos_window,
             windows_window,
             exclude_from_capture,
@@ -424,9 +427,7 @@ impl Host {
             wide_color,
             vsync,
             native_handle,
-            on_created,
-            on_window,
-            on_ready,
+            hooks,
             on_frame_encoded,
             observability,
             on_frame_presented,
@@ -479,6 +480,7 @@ impl Host {
             options,
             logical_position,
             initial_placement,
+            centered,
             macos_window,
             windows_window,
             exclude_from_capture,
@@ -490,9 +492,7 @@ impl Host {
             wide_color,
             vsync,
             native_handle,
-            on_created,
-            on_window,
-            on_ready,
+            hooks,
             on_frame_encoded,
             observability,
             on_frame_presented,
@@ -586,6 +586,10 @@ impl Host {
             rt.track_marks = has_comp;
             rt.wall_start = Some(crate::time::now());
             rt.host.open_urls_natively = interactive;
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            {
+                rt.host.defer_open_urls = interactive && wayland;
+            }
             rt.frame.set_record_events(false);
             rt.host.surface_stats = Some(meter.shared());
             rt.host.represented_file.seed(macos_window.represented_file.clone());
@@ -611,7 +615,7 @@ impl Host {
                 wayland,
             );
             reopen.seed_initial(
-                pos.filter(|_| options.position.is_none() && logical_position.is_none()),
+                pos.filter(|_| options.position.is_none() && logical_position.is_none() && !centered),
                 size.filter(|_| options.physical_size.is_none() && args.size.is_none() && !fit_height),
             );
         }
@@ -621,6 +625,7 @@ impl Host {
             titlebar,
             options,
             logical_position,
+            centered,
             placement: None,
             macos_window,
             windows_window,
@@ -634,9 +639,7 @@ impl Host {
             vsync,
             applied_theme: None,
             native_handle,
-            on_created,
-            on_window,
-            on_ready,
+            hooks,
             frame_reports,
             observability,
             frame_presented,

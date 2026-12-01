@@ -3,6 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use winit::dpi::PhysicalPosition;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::ModifiersState;
@@ -75,11 +76,12 @@ pub(in crate::window) fn quit_request_core(
     clipboard: &mut crate::clipboard::Client,
     finished: bool,
     exiting: bool,
+    reason: crate::QuitReason,
 ) -> Option<crate::QuitResponse> {
     if finished || exiting {
         return None;
     }
-    let response = app.run_on_quit_request()?;
+    let response = app.run_on_quit_request(reason)?;
     clipboard.flush_core(app.rt_mut());
     Some(response)
 }
@@ -130,6 +132,8 @@ impl Host {
     pub(in crate::window) fn set_position(&mut self, event_loop: &ActiveEventLoop, position: (i32, i32)) {
         self.placement = None;
         self.logical_position = None;
+        self.centered = false;
+        self.app.rt_mut().host.fit.set_center_on_first_fit(false);
         self.options.position = Some(position);
         self.reopen.clear_position();
         if !is_wayland(event_loop) && let Some(w) = &self.win {
@@ -158,6 +162,8 @@ impl Host {
     pub(in crate::window) fn set_logical_position(&mut self, event_loop: &ActiveEventLoop, position: (f64, f64)) {
         self.placement = None;
         self.options.position = None;
+        self.centered = false;
+        self.app.rt_mut().host.fit.set_center_on_first_fit(false);
         self.logical_position = Some(position);
         self.reopen.clear_position();
         if !is_wayland(event_loop) && let Some(w) = &self.win {
@@ -357,6 +363,18 @@ impl Host {
         }
     }
 
+    /// Begins programmatic quit (`Windows::exiting` carries out its effects), cancels any open
+    /// pop-up or file dialog (a tracking menu holds the event loop until it ends), and exits the
+    /// event loop unless suppressed.
+    pub(in crate::window::host) fn quit_from(&mut self, event_loop: &ActiveEventLoop, after: crate::quit::After) {
+        let suppress = crate::quit::start_programmatic_quit(after);
+        self.app.popup_cancel(&mut self.popup);
+        self.app.file_dialog_cancel(&mut self.file_dialog);
+        if !suppress {
+            event_loop.exit();
+        }
+    }
+
     /// Applies everything other threads asked for since the last wake-up. A `wake` polls a
     /// hidden window first, so a reveal in the same turn sees what `poll` changed.
     pub(in crate::window) fn drain(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
@@ -379,15 +397,7 @@ impl Host {
         // The next frame polls for the wake.
         if wake && !quiet { self.app.rt_mut().cancel_timer_frame(); }
         if let Some(after) = requests.quit {
-            // Quitting from now on: a close later in this turn closes for the quit.
-            // `Windows::exiting` carries out its effects.
-            let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
-            // A tracking menu holds the event loop until it ends.
-            self.app.popup_cancel(&mut self.popup);
-            self.app.file_dialog_cancel(&mut self.file_dialog);
-            if !crate::quit::programmatic_quit() {
-                event_loop.exit();
-            }
+            self.quit_from(event_loop, after);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -507,6 +517,8 @@ impl Host {
     /// Carries out what a handler or update asked with `Tx::close_window` / `Tx::quit`, then
     /// opens the pop-up menu it asked for, if the window is still there to open it over.
     pub(in crate::window) fn shell(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.flush_deferred_open_urls(Some(event_loop));
         self.apply_tx_macos_document();
         self.show_title();
         self.apply_tx_color_scheme();
@@ -514,7 +526,15 @@ impl Host {
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
 
-        if !self.gpu_loss_failed() { self.apply_tx_window_backdrop(); }
+        if !self.gpu_loss_failed() {
+            self.apply_tx_window_backdrop();
+            if self.life.shown() && let Some(w) = &mut self.win {
+                let focused = w.window.has_focus();
+                let rt = self.app.rt_mut();
+                w.apply_pointer_lock_core(rt, focused);
+                w.apply_cursor_core(rt, focused);
+            }
+        }
         if self.app.rt_mut().take_toggle_maximized() && let Some(w) = self.shown_win() {
             w.toggle_maximized();
             #[cfg(target_os = "windows")]
@@ -544,14 +564,7 @@ impl Host {
         }
         for _ in 0..8 {
             match take_shell_action(self.app.rt_mut()) {
-                ShellCloseAction::Quit(after) => {
-                    let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
-                    self.app.popup_cancel(&mut self.popup);
-                    self.app.file_dialog_cancel(&mut self.file_dialog);
-                    if !crate::quit::programmatic_quit() {
-                        event_loop.exit();
-                    }
-                }
+                ShellCloseAction::Quit(after) => self.quit_from(event_loop, after),
                 ShellCloseAction::ProgrammaticClose => self.close(event_loop),
                 ShellCloseAction::UserCloseRequest => self.close_requested(event_loop),
                 ShellCloseAction::Minimize => self.minimize(),
@@ -665,7 +678,7 @@ impl Host {
                 .map(|p| self.pacing_config.apply(p));
         }
         if was {
-            self.app.rt_mut().settle_all();
+            self.app.rt_mut().settle_reveal();
             l.request_redraw();
             self.reset_frame_hold();
         } else if self.app.rt().stale() {

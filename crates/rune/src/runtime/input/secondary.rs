@@ -137,7 +137,7 @@ impl RuntimeCore {
 
     /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a direct child),
     /// excluding dialogs (`"dialog"`) and select listboxes (`"listbox"`).
-    fn is_menu_modal(&self, i: usize) -> bool {
+    pub(in crate::runtime) fn is_menu_modal(&self, i: usize) -> bool {
         let menu = |j: usize| self.tree.nodes[j].role == "menu";
         menu(i) || (i + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent.is_some_and(|p| p >= i))
@@ -176,6 +176,9 @@ impl RuntimeCore {
     pub(super) fn secondary_down_for(&mut self, x: f32, y: f32, platform: SecondaryPlatform) {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
+        }
+        if self.record_raw_pointer_button(crate::PointerButton::Secondary, true) {
+            return;
         }
         let (x, y) = self.locked_point(x, y);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
@@ -238,26 +241,7 @@ impl RuntimeCore {
             return false;
         };
         let n = &self.tree.nodes[di];
-        let r = n.target;
-        let [lx, ly] = self.to_local(di, x, y);
-        let d = Drag {
-            phase: Phase::Down,
-            x: lx,
-            y: ly,
-            w: r[2] - r[0],
-            h: r[3] - r[1],
-            start_x: lx,
-            start_y: ly,
-            dx: 0.0,
-            dy: 0.0,
-            data: 0.0,
-            clicks: 1,
-            cancelled: false,
-            rtl: n.flow == crate::el::Flow::Rtl,
-            window: [x, y],
-            screen: self.screen_at(x, y),
-            edge: None,
-        };
+        let d = self.down_drag(di, x, y, 1);
         let path = n.path.clone();
         let drag_handler = n.handlers.on_drag.clone();
         if drag_handler.is_some() {
@@ -265,7 +249,7 @@ impl RuntimeCore {
         }
         self.pointer.clear_press_clicks();
         let now = self.now_clock();
-        self.pointer.press.hold(
+        self.pointer.hold_press(
             capture::Held::new(path, d, crate::PointerButton::Secondary, (x, y), now, false, None)
                 .drag_handler(drag_handler),
         );
@@ -336,6 +320,9 @@ impl RuntimeCore {
     }
 
     pub(crate) fn secondary_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
+        if self.record_raw_pointer_button(crate::PointerButton::Secondary, false) {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(crate::PointerButton::Secondary);
         let mut drag_left = false;

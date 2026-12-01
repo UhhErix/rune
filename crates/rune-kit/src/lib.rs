@@ -163,6 +163,8 @@ pub use shell::Sidebar;
 pub use shell::SidebarHeader;
 pub use shell::SidebarRow;
 pub use shell::SidebarSection;
+pub use shell::SplitAxis;
+pub use shell::SplitPane;
 pub use shell::SplitView;
 pub use shell::TabStrip;
 pub use shell::Toolbar;
@@ -289,10 +291,18 @@ pub(crate) fn over(top: Color, bottom: Color) -> Color {
         return Color::TRANSPARENT;
     }
     let srgb = rune::theme::blends_srgb();
-    let (enc, dec): (fn(f32) -> f32, fn(f32) -> f32) =
+    type ChannelOp = fn(f32) -> f32;
+    let (enc, dec): (ChannelOp, ChannelOp) =
         if srgb { (rune::theme::srgb_encode, rune::theme::srgb_decode) } else { (|c| c, |c| c) };
     let mix = |t: f32, b: f32| dec((enc(t) * top.a + enc(b) * bottom.a * (1.0 - top.a)) / a);
     Color { r: mix(top.r, bottom.r), g: mix(top.g, bottom.g), b: mix(top.b, bottom.b), a }
+}
+
+/// `s` when it says something after trimming, else `None`: one rule for every accessible name a
+/// builder takes, where a blank title means "unnamed".
+pub(crate) fn nonblank(s: impl Into<String>) -> Option<String> {
+    let s = s.into();
+    (!s.trim().is_empty()).then_some(s)
 }
 
 /// Mounts overlays above `base`: `base` fills the window and each overlay follows it in paint

@@ -4230,6 +4230,501 @@ index 061adc666..3117be4ff 100644
  #[cfg(all(test, not(macos_platform)))]
  #[path = "macos/swipe.rs"]
  mod macos_swipe_tests;
+diff --git a/src/platform_impl/linux/x11/event_processor.rs b/src/platform_impl/linux/x11/event_processor.rs
+index ce78af014..16be23e6b 100644
+--- a/src/platform_impl/linux/x11/event_processor.rs
++++ b/src/platform_impl/linux/x11/event_processor.rs
+@@ -48,6 +48,7 @@ pub struct EventProcessor {
+     pub dnd: Dnd,
+     pub ime_receiver: ImeReceiver,
+     pub ime_event_receiver: ImeEventReceiver,
++    pub pending_ime_events: VecDeque<(XWindow, ImeEvent)>,
+     pub randr_event_offset: u8,
+     pub devices: RefCell<HashMap<DeviceId, Device>>,
+     pub xi2ext: ExtensionInformation,
+@@ -75,16 +76,17 @@ pub struct EventProcessor {
+ }
+ 
+ impl EventProcessor {
+-    pub fn process_event<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
+-    where
+-        F: FnMut(&RootAEL, Event<T>),
+-    {
+-        self.process_xevent(xev, &mut callback);
++    pub fn has_pending_ime_events(&self) -> bool {
++        !self.pending_ime_events.is_empty()
++    }
+ 
++    pub fn process_ime_requests(&mut self) {
+         let window_target = Self::window_target_mut(&mut self.target);
++        let mut handled = false;
+ 
+         // Handle IME requests.
+         while let Ok(request) = self.ime_receiver.try_recv() {
++            handled = true;
+             let ime = match window_target.ime.as_mut() {
+                 Some(ime) => ime,
+                 None => continue,
+@@ -100,8 +102,27 @@ impl EventProcessor {
+             }
+         }
+ 
+-        // Drain IME events.
+-        while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
++        if handled {
++            let _ = window_target.xconn.flush_requests();
++        }
++
++        while let Ok(item) = self.ime_event_receiver.try_recv() {
++            self.pending_ime_events.push_back(item);
++        }
++    }
++
++    pub fn drain_ime<T: 'static, F>(&mut self, mut callback: F)
++    where
++        F: FnMut(&RootAEL, Event<T>),
++    {
++        self.process_ime_requests();
++
++        // Drain the IME events buffered so far without unbounded re-entrancy.
++        let count = self.pending_ime_events.len();
++        for _ in 0..count {
++            let Some((window, event)) = self.pending_ime_events.pop_front() else {
++                break;
++            };
+             let window_id = mkwid(window as xproto::Window);
+             let event = match event {
+                 ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
+@@ -126,6 +147,21 @@ impl EventProcessor {
+ 
+             callback(&self.target, Event::WindowEvent { window_id, event });
+         }
++
++        self.process_ime_requests();
++    }
++
++    pub fn process_event<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
++    where
++        F: FnMut(&RootAEL, Event<T>),
++    {
++        // Apply any queued IME requests before evaluating `is_ime_allowed` / `XFilterEvent`
++        // for this X event so the first key after `set_ime_allowed(true)` is not missed.
++        self.drain_ime(&mut callback);
++
++        self.process_xevent(xev, &mut callback);
++
++        self.drain_ime(&mut callback);
+     }
+ 
+     /// XFilterEvent tells us when an event has been discarded by the input method.
+diff --git a/src/platform_impl/linux/x11/ime/callbacks.rs b/src/platform_impl/linux/x11/ime/callbacks.rs
+index fa0fa5c6f..af70bafe7 100644
+--- a/src/platform_impl/linux/x11/ime/callbacks.rs
++++ b/src/platform_impl/linux/x11/ime/callbacks.rs
+@@ -139,6 +139,9 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
+             }
+             result.map_err(ReplaceImError::ContextCreationFailed)?
+         };
++        if unsafe { (*inner).focused_windows.contains(window) } {
++            let _ = new_context.focus(xconn);
++        }
+         new_contexts.insert(*window, Some(new_context));
+     }
+ 
+@@ -151,6 +154,7 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
+         (*inner).is_destroyed = false;
+         (*inner).is_fallback = is_fallback;
+     }
++    let _ = xconn.flush_requests();
+     Ok(())
+ }
+ 
+diff --git a/src/platform_impl/linux/x11/ime/inner.rs b/src/platform_impl/linux/x11/ime/inner.rs
+index da1ccf401..8918686c3 100644
+--- a/src/platform_impl/linux/x11/ime/inner.rs
++++ b/src/platform_impl/linux/x11/ime/inner.rs
+@@ -1,4 +1,4 @@
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::mem;
+ use std::sync::Arc;
+ 
+@@ -23,6 +23,7 @@ pub(crate) struct ImeInner {
+     pub im: Option<InputMethod>,
+     pub potential_input_methods: PotentialInputMethods,
+     pub contexts: HashMap<ffi::Window, Option<ImeContext>>,
++    pub focused_windows: HashSet<ffi::Window>,
+     // WARNING: this is initially zeroed!
+     pub destroy_callback: ffi::XIMCallback,
+     pub event_sender: ImeEventSender,
+@@ -43,6 +44,7 @@ impl ImeInner {
+             im: None,
+             potential_input_methods,
+             contexts: HashMap::new(),
++            focused_windows: HashSet::new(),
+             destroy_callback: unsafe { mem::zeroed() },
+             event_sender,
+             is_destroyed: false,
+diff --git a/src/platform_impl/linux/x11/ime/mod.rs b/src/platform_impl/linux/x11/ime/mod.rs
+index 0a419c8d5..56d934b98 100644
+--- a/src/platform_impl/linux/x11/ime/mod.rs
++++ b/src/platform_impl/linux/x11/ime/mod.rs
+@@ -153,6 +153,7 @@ impl Ime {
+     }
+ 
+     pub fn remove_context(&mut self, window: ffi::Window) -> Result<bool, XError> {
++        self.inner.focused_windows.remove(&window);
+         if let Some(Some(context)) = self.inner.contexts.remove(&window) {
+             unsafe {
+                 self.inner.destroy_ic_if_necessary(context.ic)?;
+@@ -164,17 +165,21 @@ impl Ime {
+     }
+ 
+     pub fn focus(&mut self, window: ffi::Window) -> Result<bool, XError> {
++        self.inner.focused_windows.insert(window);
+         if self.is_destroyed() {
+             return Ok(false);
+         }
+         if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
+-            context.focus(&self.xconn).map(|_| true)
++            context.focus(&self.xconn)?;
++            let _ = self.xconn.flush_requests();
++            Ok(true)
+         } else {
+             Ok(false)
+         }
+     }
+ 
+     pub fn unfocus(&mut self, window: ffi::Window) -> Result<bool, XError> {
++        self.inner.focused_windows.remove(&window);
+         if self.is_destroyed() {
+             return Ok(false);
+         }
+@@ -199,17 +204,35 @@ impl Ime {
+             return;
+         }
+ 
+-        if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
+-            if allowed == context.is_allowed() {
+-                return;
++        let prev_spot = match self.inner.contexts.get(&window) {
++            Some(Some(context)) if allowed == context.is_allowed() => return,
++            Some(Some(context)) => {
++                (context.ic_spot.x != 0 || context.ic_spot.y != 0).then_some(context.ic_spot)
++            },
++            _ => None,
++        };
++
++        let was_focused = self.inner.focused_windows.contains(&window);
++
++        // Remove context for that window without dropping its focus tracking.
++        if let Some(Some(context)) = self.inner.contexts.remove(&window) {
++            unsafe {
++                let _ = self.inner.destroy_ic_if_necessary(context.ic);
+             }
+         }
+ 
+-        // Remove context for that window.
+-        let _ = self.remove_context(window);
+-
+-        // Create new context supporting IME input.
+-        let _ = self.create_context(window, allowed);
++        // Create new context supporting IME input and restore focus/spot immediately so the
++        // replacement XIC is active before the next KeyPress arrives.
++        if self.create_context(window, allowed).is_ok() {
++            if let Some(spot) = prev_spot {
++                self.send_xim_spot(window, spot.x, spot.y);
++            }
++            if was_focused {
++                let _ = self.focus(window);
++            } else {
++                let _ = self.xconn.flush_requests();
++            }
++        }
+     }
+ 
+     pub fn is_ime_allowed(&self, window: ffi::Window) -> bool {
+diff --git a/src/platform_impl/linux/x11/mod.rs b/src/platform_impl/linux/x11/mod.rs
+index f29b314a7..d52539a48 100644
+--- a/src/platform_impl/linux/x11/mod.rs
++++ b/src/platform_impl/linux/x11/mod.rs
+@@ -318,6 +318,7 @@ impl<T: 'static> EventLoop<T> {
+             randr_event_offset,
+             ime_receiver,
+             ime_event_receiver,
++            pending_ime_events: VecDeque::new(),
+             xi2ext,
+             xfiltered_modifiers: VecDeque::with_capacity(MAX_MOD_REPLAY_LEN),
+             xmodmap,
+@@ -436,6 +437,7 @@ impl<T: 'static> EventLoop<T> {
+ 
+     fn has_pending(&mut self) -> bool {
+         self.event_processor.poll()
++            || self.event_processor.has_pending_ime_events()
+             || self.user_receiver.has_incoming()
+             || self.redraw_receiver.has_incoming()
+     }
+@@ -517,6 +519,9 @@ impl<T: 'static> EventLoop<T> {
+             callback(Event::Resumed, &self.event_processor.target);
+         }
+ 
++        // Apply any IME requests/events queued in Resumed or buffered from the previous turn.
++        self.drain_ime(callback);
++
+         // Process all pending events
+         self.drain_events(callback);
+ 
+@@ -568,10 +573,27 @@ impl<T: 'static> EventLoop<T> {
+             }
+         }
+ 
++        // Apply IME requests queued during UserEvent / RedrawRequested immediately so the
++        // replacement XIC is created, focused, and flushed before the loop sleeps in poll.
++        self.drain_ime(callback);
++
+         // This is always the last event we dispatch before poll again
+         {
+             callback(Event::AboutToWait, &self.event_processor.target);
+         }
++
++        // Apply any IME requests queued inside AboutToWait without dispatching callbacks after
++        // AboutToWait; resulting ImeEvents wake the next iteration via `has_pending`.
++        self.event_processor.process_ime_requests();
++    }
++
++    fn drain_ime<F>(&mut self, callback: &mut F)
++    where
++        F: FnMut(Event<T>, &RootAEL),
++    {
++        self.event_processor.drain_ime(|window_target, event| {
++            callback(event, window_target);
++        });
+     }
+ 
+     fn drain_events<F>(&mut self, callback: &mut F)
+diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
+index 3fd072ab4..0450f5e2f
+--- a/src/platform_impl/macos/view.rs
++++ b/src/platform_impl/macos/view.rs
+@@ -441,10 +441,14 @@ declare_class!(
+                 let mut prev_input_source = self.ivars().input_source.borrow_mut();
+                 let current_input_source = self.current_input_source();
+                 if *prev_input_source != current_input_source && self.is_ime_enabled() {
+-                    *prev_input_source = current_input_source;
+-                    drop(prev_input_source);
+-                    self.with_ime(MacosIme::disable);
+-                    self.queue_event(WindowEvent::Ime(Ime::Disabled));
++                    // Rune: keep active marked text enabled through `interpretKeyEvents:` so a
++                    // conversion commit is not dropped when the input source changes mid-preedit.
++                    let has_marked_text = unsafe { self.hasMarkedText() };
++                    if self.with_ime(|ime| ime.on_input_source_changed(has_marked_text)) {
++                        *prev_input_source = current_input_source;
++                        drop(prev_input_source);
++                        self.queue_event(WindowEvent::Ime(Ime::Disabled));
++                    }
+                 }
+             }
+ 
+diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs
+index 34fb47608..9a339d990 100644
+--- a/src/platform_impl/macos_ime.rs
++++ b/src/platform_impl/macos_ime.rs
+@@ -67,6 +67,21 @@ impl MacosIme {
+         was_enabled
+     }
+ 
++    /// Called at the start of `keyDown:` when `selectedKeyboardInputSource` differs from the last
++    /// recorded input source.
++    ///
++    /// Keeps an active marked-text composition enabled so `interpretKeyEvents:` can commit it via
++    /// `insertText:replacementRange:`. Once marked text is gone, disables the IME and returns
++    /// `true` so the caller updates its recorded input source and emits `Ime::Disabled`.
++    pub(crate) fn on_input_source_changed(&mut self, has_marked_text: bool) -> bool {
++        if self.is_enabled() && !has_marked_text {
++            self.disable();
++            true
++        } else {
++            false
++        }
++    }
++
+     /// Called at the start of `keyDown:` before `interpretKeyEvents:`.
+     /// Returns the `ImeState` prior to `interpretKeyEvents:`.
+     pub(crate) fn begin_key_down(&mut self) -> ImeState {
+@@ -175,6 +190,8 @@ mod tests {
+     struct Harness {
+         ime: MacosIme,
+         marked: String,
++        input_source: String,
++        active_input_source: String,
+         events: Vec<String>,
+     }
+ 
+@@ -183,9 +200,14 @@ mod tests {
+             !self.marked.is_empty()
+         }
+ 
++        fn set_input_source(&mut self, source: &str) {
++            self.active_input_source = source.to_owned();
++        }
++
+         fn set_marked_text(&mut self, text: &str) {
+             self.marked = text.to_owned();
+             if self.ime.set_marked_text(self.has_marked()) {
++                self.input_source = self.active_input_source.clone();
+                 self.events.push("enabled".to_owned());
+             }
+             self.events.push(format!("preedit:{text}"));
+@@ -211,6 +233,13 @@ mod tests {
+         }
+ 
+         fn key_down(&mut self, label: &str, interpret: impl FnOnce(&mut Self)) {
++            if self.input_source != self.active_input_source && self.ime.is_enabled() {
++                let has_marked = self.has_marked();
++                if self.ime.on_input_source_changed(has_marked) {
++                    self.input_source = self.active_input_source.clone();
++                    self.events.push("disabled".to_owned());
++                }
++            }
+             let old = self.ime.begin_key_down();
+             interpret(self);
+             if self.ime.state() == ImeState::Committed {
+@@ -469,4 +498,135 @@ mod tests {
+         h.key_up("b");
+         assert_eq!(h.events, vec!["key_down:b", "key_up:b"]);
+     }
++
++    #[test]
++    fn input_source_change_during_marked_text_keeps_conversion_commit_alive() {
++        let mut h = Harness::default();
++        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
++        h.key_down("n", |h| h.set_marked_text("にほん"));
++        h.key_up("n");
++        assert_eq!(h.events, vec!["enabled", "preedit:にほん"]);
++        assert_eq!(h.ime.state(), ImeState::Preedit);
++        h.events.clear();
++
++        // Input source changes while marked text is still active (e.g. Japanese conversion or
++        // switching to ABC). Marked text stays enabled through conversion and commit.
++        h.set_input_source("com.apple.keylayout.ABC");
++        h.key_down("Space", |h| h.set_marked_text("日本"));
++        h.key_up("Space");
++        assert_eq!(h.events, vec!["preedit:日本"]);
++        assert_eq!(h.ime.state(), ImeState::Preedit);
++        h.events.clear();
++
++        h.key_down("Return", |h| h.insert_text("日本"));
++        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
++        assert!(!h.has_marked());
++        assert_eq!(h.ime.state(), ImeState::Ground);
++        h.events.clear();
++
++        // Once marked text is gone, the next key processes the input-source change and disables
++        // IME before forwarding normal Latin input.
++        h.key_down("a", |h| h.insert_text("a"));
++        h.key_up("a");
++        assert_eq!(h.events, vec!["disabled", "key_down:a", "key_up:a"]);
++        assert_eq!(h.input_source, "com.apple.keylayout.ABC");
++        assert_eq!(h.ime.state(), ImeState::Disabled);
++    }
++
++    #[test]
++    fn input_source_change_between_imes_re_enables_after_marked_text_commits() {
++        let mut h = Harness::default();
++        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
++        h.key_down("n", |h| h.set_marked_text("にほん"));
++        h.events.clear();
++
++        h.set_input_source("com.apple.inputmethod.SCIM.ITABC");
++        h.key_down("Return", |h| h.insert_text("日本"));
++        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
++        h.events.clear();
++
++        // Next key under the new IME disables the old session and immediately enables the new one.
++        h.key_down("n", |h| h.set_marked_text("n"));
++        assert_eq!(h.events, vec!["disabled", "enabled", "preedit:n"]);
++        assert_eq!(h.input_source, "com.apple.inputmethod.SCIM.ITABC");
++        assert_eq!(h.ime.state(), ImeState::Preedit);
++    }
++
++    #[test]
++    fn input_source_change_without_marked_text_or_after_cancel_and_external_commit() {
++        let mut h = Harness::default();
++        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
++        h.key_down("n", |h| h.set_marked_text("にほん"));
++        h.key_down("Return", |h| h.insert_text("日本"));
++        assert_eq!(h.ime.state(), ImeState::Ground);
++        assert!(!h.has_marked());
++        h.events.clear();
++
++        // In Ground with no marked text, an input-source change disables IME immediately.
++        h.set_input_source("com.apple.keylayout.ABC");
++        h.key_down("a", |h| h.insert_text("a"));
++        h.key_up("a");
++        assert_eq!(h.events, vec!["disabled", "key_down:a", "key_up:a"]);
++        assert_eq!(h.ime.state(), ImeState::Disabled);
++
++        // Input source changes while marked text is active, then Escape cancels via unmarkText.
++        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
++        h.key_down("k", |h| h.set_marked_text("か"));
++        h.events.clear();
++        h.set_input_source("com.apple.keylayout.ABC");
++        h.key_down("Escape", |h| h.unmark_text());
++        assert_eq!(h.events, vec!["preedit:"]);
++        assert_eq!(h.ime.state(), ImeState::Ground);
++        h.events.clear();
++
++        h.key_down("x", |h| h.insert_text("x"));
++        assert_eq!(h.events, vec!["disabled", "key_down:x"]);
++
++        // External insertText: commit outside keyDown: clears marked text; next key disables IME.
++        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
++        h.key_down("k", |h| h.set_marked_text("か"));
++        h.events.clear();
++        h.set_input_source("com.apple.keylayout.ABC");
++        h.insert_text("蚊");
++        assert_eq!(h.events, vec!["preedit:", "commit:蚊"]);
++        assert_eq!(h.ime.state(), ImeState::Committed);
++        assert!(!h.has_marked());
++        h.events.clear();
++
++        h.key_down("y", |h| h.insert_text("y"));
++        assert_eq!(h.events, vec!["disabled", "key_down:y"]);
++        assert_eq!(h.ime.state(), ImeState::Disabled);
++    }
++
++    #[test]
++    fn input_source_change_with_followup_key_or_transient_revert() {
++        let mut h = Harness::default();
++        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
++        h.key_down("n", |h| h.set_marked_text("にほん"));
++        h.events.clear();
++
++        // Transient change during conversion that reverts before the next key causes no disable.
++        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese.Katakana");
++        h.key_down("Return", |h| h.insert_text("日本"));
++        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
++        h.events.clear();
++
++        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
++        h.key_down("k", |h| h.set_marked_text("か"));
++        assert_eq!(h.events, vec!["preedit:か"]);
++        h.events.clear();
++
++        // Commit + follow-up character on the same keyDown: while input source changed commits
++        // marked text, forwards the follow-up key, and disables IME on the next key.
++        h.set_input_source("com.apple.keylayout.ABC");
++        h.key_down("Space", |h| {
++            h.insert_text("蚊");
++            h.insert_text(" ");
++        });
++        assert_eq!(h.events, vec!["preedit:", "commit:蚊", "key_down:Space"]);
++        h.events.clear();
++
++        h.key_down("z", |h| h.insert_text("z"));
++        assert_eq!(h.events, vec!["disabled", "key_down:z"]);
++    }
+ }
 
 diff --git a/src/platform_impl/windows/window.rs b/src/platform_impl/windows/window.rs
 index 85dfb5e3..097119f0 100644

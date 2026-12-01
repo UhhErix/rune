@@ -291,6 +291,7 @@ fn clamp_max_height(style: &mut rune_taffy::CompactStyle, max_h: f32) {
 
 /// Resolved `(Side, Align)` of anchored overlay `i` against anchor `j` and optional boundary `b`,
 /// accounting for inherited zoom when present.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolved_placement(
     nodes: &[Node],
     scrolls: &HashMap<NodeId, ScrollState>,
@@ -656,7 +657,7 @@ impl RuntimeCore {
         let (ax, ay, _, _) = anchor_position(a, target, (w, h), bounds);
         let pivot = attach_point(a, target, [ax, ay, ax + w, ay + h]);
         let world = self.scene.world(self.tree.nodes[i].id).unwrap_or(p.rect);
-        (pinh.rigid, pcold.snap_steady, pcold.snap_layer) = ([0.0; 2], [0.0; 2], 0);
+        (pinh.rigid, pcold.snap_steady, pcold.snap_phase, pcold.snap_layer) = ([0.0; 2], [0.0; 2], 0.0, 0);
         if k == 1.0 {
             (pinh.dx, pinh.dy) = (ax - world.x, ay - world.y);
             (pinh.scale, pcold.anchor, pcold.anchor_to) = (1.0, [0.0; 2], [0.0; 2]);
