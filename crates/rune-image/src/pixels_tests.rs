@@ -827,6 +827,7 @@ fn to_rgba8_reads_set_and_decoded_pixels_back_straight() {
         assert_eq!(Pixels::from_png(&png).expect("decodes").to_rgba8(), (2, 2, src));
         assert!(crate::encode_png(2, 2, &[0; 4]).is_err(), "length must match the size");
     }
+}
 
 #[test]
 fn pixels_replace_drops_a_mismatched_frame_without_panicking() {
