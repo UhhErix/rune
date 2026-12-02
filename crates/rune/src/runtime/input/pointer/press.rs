@@ -141,7 +141,10 @@ impl RuntimeCore {
         if !touch && target.and_then(|t| self.textbox_input(t)).is_none() {
             self.edit.clear_input_click();
         }
-        if let Some(i) = self.modal_blocking_point(x, y) {
+        // A press on an element live through the open modal (`El::modal_live`) is that element's,
+        // not the modal's: it neither dismisses the modal nor is swallowed by it.
+        let blocked = self.modal_blocking_point(x, y).filter(|_| !self.point_is_live(x, y));
+        if let Some(i) = blocked {
             self.host.titlebar.other_press();
             if self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some()) {
                 self.frame.queue.push(Action::Dismiss(self.tree.nodes[i].path.clone()));

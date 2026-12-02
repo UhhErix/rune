@@ -366,7 +366,7 @@ impl RuntimeCore {
     /// occluded by an active modal's isolation backdrop.
     #[inline]
     pub(in crate::runtime) fn top_hit(&self, x: f32, y: f32) -> Option<usize> {
-        if self.modal_blocking_point(x, y).is_some() { return None; }
+        if self.modal_blocking_point(x, y).is_some() && !self.point_is_live(x, y) { return None; }
         self.top_hit_where(x, y, |_| true)
     }
 
@@ -374,7 +374,7 @@ impl RuntimeCore {
     /// doesn't count, so what lies under it hovers as with no layer there.
     #[inline]
     pub(in crate::runtime) fn top_hover_hit(&self, x: f32, y: f32) -> Option<usize> {
-        if self.modal_blocking_point(x, y).is_some() { return None; }
+        if self.modal_blocking_point(x, y).is_some() && !self.point_is_live(x, y) { return None; }
         self.top_hit_where(x, y, |i| !self.tree.nodes[i].focus.hover_below)
     }
 
@@ -501,6 +501,12 @@ impl RuntimeCore {
     }
 
     /// Whether node `i` is a live, allowed primary input target (selectable text included).
+    /// Whether the topmost allowed element at `(x, y)` is live through the open modal
+    /// (`El::modal_live`): hover, the cursor and presses reach it as if none were open.
+    pub(in crate::runtime) fn point_is_live(&self, x: f32, y: f32) -> bool {
+        self.top_hit_where(x, y, |_| true).is_some_and(|i| self.kbd.live_through(i))
+    }
+
     fn is_primary_target(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         // A secondary-only child must not obscure primary input or background blur.
@@ -513,7 +519,7 @@ impl RuntimeCore {
 
     /// The topmost element under (x, y) that takes primary input, selectable text included.
     pub(in crate::runtime) fn top_target(&self, x: f32, y: f32) -> Option<usize> {
-        if self.modal_blocking_point(x, y).is_some() { return None; }
+        if self.modal_blocking_point(x, y).is_some() && !self.point_is_live(x, y) { return None; }
         self.hit.find_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
@@ -525,13 +531,15 @@ impl RuntimeCore {
     /// target painted above any primary target that sets a cursor (itself or on an ancestor not
     /// also enclosing the primary target), else the topmost primary target.
     pub(in crate::runtime) fn cursor_target(&self, x: f32, y: f32) -> Option<usize> {
-        if self.modal_blocking_point(x, y).is_some() { return None; }
+        // An element live through the open modal (`El::modal_live`) keeps its own cursor, as it
+        // keeps its presses: the modal's backdrop blocks nothing there.
+        if self.modal_blocking_point(x, y).is_some() && !self.point_is_live(x, y) { return None; }
         let primary = self.top_target(x, y);
         let shared_ancestor = |a: usize| primary.is_some_and(|p| self.node_holds(a, p));
         for &(id, r) in self.hit.hits().iter().rev() {
             if !self.hit_contains(id, r, x, y) { continue; }
             let Some(&i) = self.tree.node_index.get(&id) else { continue };
-            if self.subtree_exiting(i) || !self.allowed(i) { continue; }
+            if self.subtree_exiting(i) || !self.pointer_allowed(i) { continue; }
             if Some(i) == primary { return primary; }
             if std::iter::successors(Some(i), |&k| self.tree.nodes[k].parent)
                 .take_while(|&k| !shared_ancestor(k))
