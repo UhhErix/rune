@@ -17,6 +17,8 @@ use windows::Win32::Graphics::DirectComposition::{IDCompositionDevice, IDComposi
 use windows::core::{GUID, HRESULT, Interface};
 
 pub(crate) struct Handover {
+    /// The window this target composes (`ExternalHostEvent::hwnd`).
+    hwnd: isize,
     /// The UI's visual, which the wgpu surface goes on.
     visual: IDCompositionVisual,
     /// The target's root: no content of its own; the UI's visual and, under it, any clip's layer.

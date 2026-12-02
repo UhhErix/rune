@@ -385,7 +385,7 @@ impl RuntimeCore {
         self.hit.find_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
-            (!self.subtree_exiting(i) && self.pointer_allowed(i) && !self.tree.nodes[i].focus.hover_below).then_some(i)
+            (!self.subtree_exiting(i) && self.pointer_allowed(i) && accept(i)).then_some(i)
         })
     }
 

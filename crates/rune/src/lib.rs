@@ -132,7 +132,7 @@ pub use compose::Frame;
 pub use compose::GpuHandle;
 pub use dnd::ActiveDrag;
 pub use dnd::DND_THRESHOLD;
-pub use dnd::DragPayload;
+pub use dnd::DragPayload as DndPayload;
 pub use dnd::DropPlacement;
 pub use dnd::DropReorder;
 pub use dnd::ReorderAction;

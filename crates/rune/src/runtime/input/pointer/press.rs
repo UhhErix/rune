@@ -234,8 +234,9 @@ impl RuntimeCore {
         let dnd_threshold = (drag_out.is_none() && app_drag_threshold.is_none() && n.handlers.dnd_source.as_ref().is_some_and(|s| s.payload.is_some()))
             .then(|| n.handlers.drag_threshold.unwrap_or(crate::dnd::DND_THRESHOLD));
         let drag_handler = (drag_out.is_none() && app_drag_threshold.is_none() && dnd_threshold.is_none()).then(|| n.handlers.on_drag.clone()).flatten();
-        if let Some(threshold) = dnd_threshold {
-            let [lx, ly] = self.to_local(ti, x, y);
+        let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
+        let dnd_at = dnd_threshold.map(|threshold| (threshold, self.to_local(ti, x, y)));
+        if let Some((threshold, [lx, ly])) = dnd_at {
             self.arm_dnd(path.clone(), (x, y), (lx, ly), threshold);
         } else {
             self.disarm_dnd();
@@ -243,7 +244,6 @@ impl RuntimeCore {
         if drag_handler.is_some() {
             self.frame.queue.push(Action::Drag(path.clone(), d, crate::PointerButton::Primary));
         }
-        let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
         if on_down {
             let point = self.pointer_event(ti, x, y);
             self.frame.queue.push(Action::Press(path.clone(), crate::PointerButton::Primary, false, Some(point)));

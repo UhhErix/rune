@@ -79,10 +79,8 @@ pub(crate) use crate::clipboard::tx::{
 pub use crate::cursor::{Cursor, CursorImage};
 pub use direction::Direction;
 pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_side, mirror_visual, step as step_direction};
-pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
-pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_side, mirror_text, mirror_visual, step as step_direction};
 pub(crate) use dnd::{DndSourceSpec, DndTargetSpec};
-pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo};
+pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::FocusSpec;
 pub(crate) use focus::ModalScrim;

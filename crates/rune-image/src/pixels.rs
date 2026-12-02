@@ -522,6 +522,8 @@ impl Pixels {
         match data {
             FrameData::Rgba(rgba) => (width, height, (*rgba).clone()),
             FrameData::Mips(decoded) => crate::readback::decoded_to_rgba(&decoded).unwrap_or((width, height, Vec::new())),
+            // A streaming buffer shared with the caller (on web) is already straight sRGB RGBA8.
+            FrameData::SharedRgba(rgba) => (width, height, rgba.to_vec()),
             FrameData::Empty => (width, height, Vec::new()),
         }
     }

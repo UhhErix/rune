@@ -303,6 +303,8 @@ fn same_handlers(
         on_drag_start,
         on_drag_end,
         drop,
+        dnd_source,
+        dnd_target,
         app_drag,
         app_drop,
         on_at_bottom,
@@ -379,6 +381,17 @@ fn same_handlers(
         && opt_rc_eq(&a.on_drag_start, on_drag_start)
         && opt_rc_eq(&a.on_drag_end, on_drag_end)
         && same_drop(&a.drop, drop)
+        // DnD specs carry closures, so a rebuilt spec is a different drag source or target.
+        && match (&a.dnd_source, dnd_source) {
+            (None, None) => true,
+            (Some(x), Some(y)) => std::ptr::eq(&**x, &**y),
+            _ => false,
+        }
+        && match (&a.dnd_target, dnd_target) {
+            (None, None) => true,
+            (Some(x), Some(y)) => std::ptr::eq(&**x, &**y),
+            _ => false,
+        }
         && same_app_drag(&a.app_drag, app_drag)
         && same_app_drop(&a.app_drop, app_drop)
         && opt_rc_eq(&a.on_at_bottom, on_at_bottom)

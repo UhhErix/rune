@@ -694,7 +694,7 @@ impl El {
     /// Trap focus and make the background inert while mounted, with no Escape or outside-click
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
     pub fn modal_trap(mut self) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, scope: None, dismiss: None });
+        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, scope: None, live: Vec::new(), scrim: None, dismiss: None });
         self
     }
     /// Escape closes this open surface, wherever focus is, as a web popover's light dismiss:
@@ -726,7 +726,7 @@ impl El {
     /// is inside it. Returning `true` consumes the release; `false` falls through.
     pub fn key_layer_up<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
         self.handlers.key_layer_up = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
-        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, live: Vec::new(), scrim: None, dismiss: None });
+        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, scope: None, live: Vec::new(), scrim: None, dismiss: None });
         self
     }
     /// Keeps the nodes with these keys, and everything inside them, live while this modal is open

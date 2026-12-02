@@ -2,10 +2,7 @@
 //! `Cold<Handlers>`, so elements without callbacks pay one pointer.
 use crate::cold::Empty;
 use crate::el::{
-    A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
-    LayoutFn, LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn,
-    SelectionCopy, VisibleRowsFn, WindowFocusFn,
-    A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DndSourceSpec, DndTargetSpec, DragEndFn, DragFn, DragOutFn, DropSpec, LanguagesFn, LayoutFn,
+    A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DndSourceSpec, DndTargetSpec, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn, LayoutFn,
     LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn, SelectionCopy,
     VisibleRowsFn, WindowFocusFn,
 };

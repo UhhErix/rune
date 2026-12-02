@@ -389,8 +389,8 @@ impl El {
     }
 
     /// Alias for [`El::on_drag_payload`]: marks this element draggable with a state-derived
-    /// [`DragPayload`].
-    pub fn draggable<S: 'static>(
+    /// [`DragPayload`]. Named apart from [`El::draggable`], the pointer drag-and-drop source.
+    pub fn draggable_payload<S: 'static>(
         self,
         f: impl Fn(&S) -> Option<DragPayload> + 'static,
     ) -> Self {

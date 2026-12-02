@@ -186,8 +186,7 @@ impl Measurement<'_> {
         self.wrap_root_chrome(root, cx)
     }
 
-    fn wrap_root_chrome(&self, root: El, cx: cx::CxCore) -> (El, cx::CxCore) {
-        let (mut root, cx) = self.app.view(cx, self.viewport);
+    fn wrap_root_chrome(&self, mut root: El, cx: cx::CxCore) -> (El, cx::CxCore) {
         if let Some(preview) = &self.dnd_preview {
             root = root.child(preview.clone());
         }

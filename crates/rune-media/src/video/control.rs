@@ -80,6 +80,10 @@ pub struct Shared {
     pub(super) waker: WakerSlot,
     /// The generation windows last heard about.
     pub(super) notified: AtomicU64,
+    /// The app's poster image (`Player::set_poster`), shown while loading and on failure.
+    pub(super) poster: Mutex<Option<rune_image::Pixels>>,
+    /// `Player::on_ready` / `Player::on_error`.
+    pub(super) callbacks: Mutex<super::callbacks::Callbacks>,
     pub(super) native: Mutex<backend::Native>,
     pub(super) backend: &'static Backend,
 }
@@ -113,6 +117,7 @@ impl Shared {
     pub(super) fn settle(&self, windows: bool) {
         let generation = lock(&self.ctl).generation;
         self.waker.tell(generation);
+        self.deliver_callbacks();
         if self.notified.swap(generation, Ordering::AcqRel) != generation && windows {
             self.wake_windows();
         }
@@ -169,7 +174,7 @@ impl Shared {
         let pulled = {
             let mut c = lock(&self.ctl);
             for effect in step(&mut c, Event::Drawn) {
-                if effect == Effect::Placeholder {
+                if effect == Effect::Placeholder && !self.push_poster_if_any(surface) {
                     push_placeholder(surface);
                 }
             }

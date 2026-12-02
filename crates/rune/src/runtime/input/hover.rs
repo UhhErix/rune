@@ -569,7 +569,7 @@ impl RuntimeCore {
     }
 
     /// The innermost `hover_alone` element under the pointer.
-    fn hovered_alone_in(&self, top: Option<usize>, candidates: &[u32]) -> Option<usize> {
+    fn hovered_alone_in(&self, top: Option<usize>, _candidates: &[u32]) -> Option<usize> {
         if !self.tree.has_hover_alone { return None; }
         self.pointer.pos?;
         (0..self.tree.nodes.len())

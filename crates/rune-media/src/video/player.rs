@@ -117,6 +117,8 @@ impl Player {
             wakes: Mutex::new(Vec::new()),
             waker: WakerSlot::default(),
             notified: AtomicU64::new(0),
+            poster: Mutex::new(None),
+            callbacks: Mutex::new(super::callbacks::Callbacks::default()),
             native: Mutex::new(backend::Native::default()),
             backend: &BACKEND,
         });
