@@ -84,7 +84,6 @@ mod opacity_tests;
 #[cfg(test)]
 mod prewarm_tests;
 #[cfg(test)]
-#[cfg(test)]
 pub(crate) use prewarm_tests::lock_prewarm_for_test;
 #[cfg(test)]
 mod saturate_tests;
