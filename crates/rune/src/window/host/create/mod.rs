@@ -111,6 +111,11 @@ impl Host {
         #[cfg(target_os = "windows")]
         let frame = self.titlebar.map(|t| self.app.rt().titlebar_set().over(t))
             .and_then(|t| crate::platform::win32::CustomFrame::install(&window, t));
+        #[cfg(target_os = "windows")]
+        if let Some(frame) = &frame {
+            let rt = self.app.rt();
+            frame.sync_clear_color(&window, rt.clear_color(), rt.srgb_blend());
+        }
         // Standard OS-decorated windows get a Win32 menu bar; custom-titlebar (`App::titlebar`)
         // and borderless windows keep it unattached so Rune's custom chrome is not clobbered.
         #[cfg(target_os = "windows")]

@@ -31,6 +31,9 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
             crate::platform::win32::dark_mode::set_menu_theme(mode);
         }
         crate::platform::win32::drop_target::set_feedback(&l.window, rt.drop_feedback());
+        if let Some(frame) = &l.native.frame {
+            frame.sync_clear_color(&l.window, rt.clear_color(), rt.srgb_blend());
+        }
         let fullscreen = l.window.fullscreen().is_some();
         if l.native.drag_sync.needs_update(rt.commit_generation(), rt.zoom(), fullscreen, rt.animating) {
             let hits = if fullscreen { Vec::new() } else { rt.window_drag_hits() };

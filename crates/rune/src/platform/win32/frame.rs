@@ -32,14 +32,16 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient};
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, ScreenToClient};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
-use windows_sys::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::runtime::{DragHit, WindowMenu, drag_hit_at};
 use crate::titlebar::{Caption, CaptionButton, CaptionState, CaptionStyle, Titlebar};
+
+mod taskbar_gap;
 
 const SUBCLASS: usize = 0x5255_4e46;
 const DRAG_SUBCLASS: usize = 0x5255_4e44;
@@ -61,6 +63,7 @@ struct State {
     /// Windows' rect for the new scale while `WM_DPICHANGED` runs: winit's own `SetWindowPos`
     /// lands on it (`WM_WINDOWPOSCHANGING`), so the window moves and resizes once.
     dpi_rect: Cell<Option<RECT>>,
+    taskbar_gap: taskbar_gap::TaskbarGap,
     /// Committed bare `.window_drag()` hit-test region (top-to-bottom, window points), updated on
     /// layout commit so `WM_NCHITTEST` answers `HTCAPTION` for native touch and mouse dragging.
     drag_hits: RefCell<Vec<DragHit>>,
@@ -76,6 +79,7 @@ impl CustomFrame {
             style: Cell::new(titlebar.caption()),
             caption: Cell::new(CaptionState::Idle),
             dpi_rect: Cell::new(None),
+            taskbar_gap: taskbar_gap::TaskbarGap::default(),
             drag_hits: RefCell::new(Vec::new()),
         });
         let data = Rc::into_raw(state.clone());
@@ -122,6 +126,10 @@ impl CustomFrame {
         if self.state.controls.replace(controls) != controls && !controls {
             self.state.caption.set(CaptionState::Idle);
         }
+    }
+
+    pub(crate) fn sync_clear_color(&self, window: &winit::window::Window, clear: [f32; 4], srgb: bool) {
+        if let Some(hwnd) = super::hwnd(window) { self.state.taskbar_gap.sync_color(hwnd, clear, srgb); }
     }
 
     /// Publishes the committed bare `.window_drag()` hit-test region (window points).
@@ -360,6 +368,7 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
     };
     let state: &State = &state;
     if !framed(hwnd) {
+        state.taskbar_gap.clear_geometry();
         // Full screen: no frame to adjust, but keep suppressing GDI background erases and
         // non-client repaints so the classic frame cannot flash across transitions.
         // SAFETY: forwards to the next window procedure as documented for each message.
@@ -381,7 +390,11 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 let old_client = params.rgrc[2];
                 DefSubclassProc(hwnd, message, wparam, lparam);
                 params.rgrc[0] = nccalcsize_restored(outer, params.rgrc[0]);
-                if IsZoomed(hwnd) != 0 { fit_maximized(hwnd, &outer, &mut params.rgrc[0]); }
+                if IsZoomed(hwnd) != 0 {
+                    fit_maximized(hwnd, &outer, &mut params.rgrc[0], &state.taskbar_gap);
+                } else {
+                    state.taskbar_gap.clear_geometry();
+                }
                 if super::dpi_drag::wants_valid_rects(hwnd) {
                     super::dpi_drag::apply_valid_rects(params, old_client);
                     return WVR_VALIDRECTS as LRESULT;
@@ -393,6 +406,7 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 if hit != HTCLIENT as LRESULT { return hit; }
                 return hit_test(state, hwnd, POINT { x: lparam as i16 as i32, y: (lparam >> 16) as i16 as i32 }) as LRESULT;
             }
+            WM_NCPAINT if IsZoomed(hwnd) != 0 && state.taskbar_gap.paint(hwnd) => return 0,
             // The default procedure would paint the classic frame's background first.
             WM_ERASEBKGND => return 1,
             WM_NCMOUSEMOVE => {
@@ -748,29 +762,10 @@ pub(super) fn borders_for_styles(style: u32, ex: u32, has_menu: bool, dpi: u32) 
 /// that hangs off, and leaves a pixel at an edge with an auto-hiding taskbar so the pointer
 /// can still bring it up. `outer` is the window's new rect, on the display it maximizes on,
 /// which may not be the one it is on yet.
-fn fit_maximized(hwnd: HWND, outer: &RECT, client: &mut RECT) {
-    // SAFETY: Win32 calls on a live window, its monitor and the shell's app bars.
-    unsafe {
-        client.top += frame_thickness(GetDpiForWindow(hwnd));
-        let monitor = MonitorFromRect(outer, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) == 0 { return; }
-        for edge in [ABE_TOP, ABE_LEFT, ABE_BOTTOM, ABE_RIGHT] {
-            let mut bar: APPBARDATA = std::mem::zeroed();
-            bar.cbSize = size_of::<APPBARDATA>() as u32;
-            bar.uEdge = edge;
-            bar.rc = info.rcMonitor;
-            let found = SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut bar) as HWND;
-            if found.is_null() || IsWindow(found) == 0 { continue; }
-            match edge {
-                ABE_TOP => client.top += 1,
-                ABE_LEFT => client.left += 1,
-                ABE_BOTTOM => client.bottom -= 1,
-                _ => client.right -= 1,
-            }
-        }
-    }
+fn fit_maximized(hwnd: HWND, outer: &RECT, client: &mut RECT, gap: &taskbar_gap::TaskbarGap) {
+    // SAFETY: Windows reads DPI from a live window on this thread.
+    client.top += frame_thickness(unsafe { GetDpiForWindow(hwnd) });
+    gap.fit(outer, client);
 }
 
 fn client_size(hwnd: HWND) -> (i32, i32) {

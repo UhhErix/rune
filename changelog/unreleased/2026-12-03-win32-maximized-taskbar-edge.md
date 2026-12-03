@@ -1,0 +1,1 @@
+- On Windows, fill the one-pixel auto-hide taskbar reveal edge of a maximized custom-framed window with the window’s clear color.

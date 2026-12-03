@@ -321,3 +321,31 @@ fn standard_frame_borders_include_menu_bar_height_when_attached() {
         );
     }
 }
+
+#[test]
+fn maximized_taskbar_gap_is_one_pixel_on_each_requested_edge() {
+    use super::taskbar_gap::reserve_taskbar_gap;
+    use windows_sys::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP};
+
+    let outer = RECT { left: -108, top: -58, right: 308, bottom: 258 };
+    let base = RECT { left: -100, top: -50, right: 300, bottom: 250 };
+    let coords = |r: RECT| (r.left, r.top, r.right, r.bottom);
+    for (edge, client, gap) in [
+        (ABE_LEFT, (-99, -50, 300, 250), (8, 8, 9, 308)),
+        (ABE_TOP, (-100, -49, 300, 250), (8, 8, 408, 9)),
+        (ABE_RIGHT, (-100, -50, 299, 250), (407, 8, 408, 308)),
+        (ABE_BOTTOM, (-100, -50, 300, 249), (8, 307, 408, 308)),
+    ] {
+        let mut actual = base;
+        let strip = reserve_taskbar_gap(&outer, &mut actual, edge).expect("known appbar edge");
+        assert_eq!(coords(actual), client, "client for edge {edge}");
+        assert_eq!(coords(strip), gap, "window-relative paint strip for edge {edge}");
+    }
+
+    let mut actual = base;
+    let _ = reserve_taskbar_gap(&outer, &mut actual, ABE_TOP);
+    let left = reserve_taskbar_gap(&outer, &mut actual, ABE_LEFT).unwrap();
+    assert_eq!(coords(left), (8, 9, 9, 308), "the top-left pixel is painted only once");
+    assert!(reserve_taskbar_gap(&outer, &mut actual, u32::MAX).is_none());
+    assert_eq!(coords(actual), (-99, -49, 300, 250));
+}
