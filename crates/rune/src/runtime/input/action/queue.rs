@@ -154,6 +154,7 @@ impl Action {
             | Action::EdgeDrag(..)
             | Action::Files(_)
             | Action::AppDrag(_)
+            | Action::Dnd(_)
             | Action::Key { .. }
             | Action::KeyUp(_)
             | Action::Wheel { .. }
