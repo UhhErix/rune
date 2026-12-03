@@ -207,10 +207,33 @@ impl AnyHost for Host {
         if !self.app.rt().wants_raw_pointer_motion() { return; }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
-    fn app_drag_outside_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<(i32, i32)> { self.host_app_drag_outside_screen(pos) }
-    fn app_drag_last_outside_screen(&self) -> Option<(i32, i32)> { self.host_app_drag_last_outside_screen() }
+    fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_screen(pos) }
+    fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_last_screen() }
+    fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> { self.host_app_drag_target_candidate(slot, sx, sy) }
     fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.host_deliver_cross_window_app_drag(sx, sy, release) }
+    fn clear_cross_window_app_drag_hover(&mut self) { self.host_clear_cross_window_app_drag_hover() }
+    fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) { self.host_track_covered_app_drag_move(pos) }
+    fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool { self.host_finish_covered_app_drag_release(outside, screen) }
     fn wake_if_app_drag_pending(&mut self) { self.host_wake_if_app_drag_pending() }
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn parked_gpu_info(&self) -> Option<crate::window::ParkedGpuInfo> {
+        self.parked_gpu.as_ref().map(|(gpu, _)| crate::window::ParkedGpuInfo {
+            gpu_id: std::sync::Arc::as_ptr(gpu) as usize,
+            strong_count: std::sync::Arc::strong_count(gpu),
+            invalid: gpu.is_lost() || self.gpu_loss_failed(),
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn drop_parked_gpu(&mut self) {
+        if let Some((gpu, renderer)) = self.parked_gpu.take() {
+            drop(renderer);
+            if !gpu.is_lost() && std::sync::Arc::strong_count(&gpu) > 1 {
+                self.retire.retire_now(&gpu, crate::time::now());
+            } else {
+                self.retire.clear();
+            }
+        }
+    }
 }
 
 /// Whether a host's turn is inside its app's turn scope now.

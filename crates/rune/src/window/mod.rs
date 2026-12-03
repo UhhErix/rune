@@ -41,6 +41,8 @@ use crate::el::Tx;
 use crate::tooling::Chrome;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod app_drag;
+#[cfg(not(target_arch = "wasm32"))]
 mod app_events;
 mod backdrop;
 #[cfg(not(target_arch = "wasm32"))]
@@ -224,6 +226,8 @@ pub(in crate::window) use startup::{Windows, start_all};
 pub(crate) use startup::{Start, start, start_shared};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wake::AnyHost;
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub(crate) use wake::ParkedGpuInfo;
 pub(crate) use wake::{WakeEvent, WakeGate};
 
 #[cfg(test)]

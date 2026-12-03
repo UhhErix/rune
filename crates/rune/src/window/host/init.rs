@@ -479,6 +479,7 @@ impl Host {
         frame_capture.connect(waker.clone());
         let popup = crate::popup_menu::Presenter::new(waker.clone());
         let file_dialog = crate::file_dialog::Presenter::new(waker);
+        native_handle.native.click_through.store(options.click_through, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "windows")]
         {
             native_handle.native.no_activate.store(windows_window.no_activate, Ordering::Release);
@@ -557,7 +558,10 @@ impl Host {
             file_dialog,
             app,
             win: None,
-            gpu: None, initial_gpu, gpu_pool,
+            gpu: None,
+            #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+            parked_gpu: None,
+            initial_gpu, gpu_pool,
             shown: false,
             startup_error: None,
             started: false,

@@ -154,7 +154,6 @@ impl Host {
         };
         crate::marks::mark("gpu.window.ready");
         let Prepared { gpu, mut renderer, surface, mut config, handover } = prepared;
-        let gpu = Arc::new(gpu);
         if self.terminal_loss.is_terminal() {
             if gpu.is_lost() || gpu.sample_removal() {
                 drop((surface, renderer, gpu));
@@ -423,8 +422,13 @@ impl Host {
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!("only a CPU window hands over") };
         w.native.mode = SurfaceMode::Cpu { cpu, job };
         self.frame_presented.reset();
-        self.gpu = None;
+        let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+            drop(renderer);
+            gpu
+        });
+        crate::window::host::create::evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
         self.app.release_compositor_gpu();
+        drop(old_gpu);
         // Its hand-over frame took the atlases' dirty rows into the renderer that just went: the
         // next try's renderer starts empty and gets them all again.
         if handing_over { crate::window::cpu_takes_atlases_back(self.app.rt_mut()); }
