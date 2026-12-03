@@ -114,7 +114,7 @@ impl RuntimeCore {
         // one pointer on a layer-shell overlay, or a lost release) ends the held drag or press
         // cleanly before targeting the new one.
         self.cancel_edge_drag();
-        if self.pointer.press.is_held() {
+        if self.pointer.press.is_held() || self.pointer.dnd.is_dragging() {
             if self.edit.input_click.captured() {
                 self.edit.clear_input_click();
             }
@@ -166,7 +166,9 @@ impl RuntimeCore {
         let Some(ti) = target else {
             let now = self.input_clock();
             self.host.titlebar.press_empty(now, x, y, self.double_click_interval);
-            if !touch && self.kbd.focus.path().is_some() && !self.armed_marker_in_focused_caret_host() {
+            // A press on bare `.hit()` content live through the open modal blurs no field while a
+            // window modal is open: the modal keeps the keyboard it trapped.
+            if !touch && self.kbd.focus.path().is_some() && !self.armed_marker_in_focused_caret_host() && !self.has_window_modal() {
                 self.frame.queue.push(Action::Blur);
             }
             return true;
@@ -188,7 +190,13 @@ impl RuntimeCore {
             let now = self.input_clock();
             let defer = !touch && self.host.titlebar.defer_mouse_drag();
             self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer);
-            if !touch && self.kbd.focus.path().is_some() {
+            // A bare `.window_drag()` region live through the open modal still dismisses the modals
+            // that dismiss on an outside press, then moves the window; a window modal keeps the
+            // keyboard, so the press blurs no field.
+            for path in dismiss {
+                self.frame.queue.push(Action::Dismiss(path));
+            }
+            if !touch && self.kbd.focus.path().is_some() && !self.has_window_modal() {
                 self.frame.queue.push(Action::Blur);
             }
             return true;
