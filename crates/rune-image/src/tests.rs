@@ -643,7 +643,7 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
         let path = dir.join("board.png");
         std::fs::write(&path, &board_png).unwrap();
         let by_file = cache.file_scaled(&path, 32.0, 2.0);
-        assert!(Arc::ptr_eq(&by_file.0, &cache.file_scaled(&path, 64.0, 1.0).0), "same path and pixel size share a handle");
+        assert_eq!(by_file.id(), cache.file_scaled(&path, 64.0, 1.0).id(), "same path and pixel size share a handle");
         assert_eq!(by_file.wait(), Ok([64, 32]));
         assert_eq!(cache.file(&path, 32.0, 2.0).wait(), Ok([512, 256]), "file ignores the size for rasters");
         assert!(cache.file_scaled(dir.join("missing.png"), 32.0, 2.0).wait().is_err());
