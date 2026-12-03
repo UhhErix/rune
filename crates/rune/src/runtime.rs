@@ -357,10 +357,6 @@ macro_rules! runtime_core_fields {
             /// Builds a `Runtime<S>` from an initialized `RuntimeCore` and its `S`-dependent tail
             /// fields. Generated from the shared field list as an exhaustive struct literal so
             /// adding any field without initializing it is a compile error.
-            pub(crate) fn from_core(core: RuntimeCore, state: S, view: fn(&S, &mut Cx<S>) -> El) -> Self {
-                Self::from_parts(core, state, None, None, RuntimeHooks::new(view))
-            }
-
             pub(crate) fn from_parts(
                 core: RuntimeCore,
                 state: S,
@@ -544,7 +540,9 @@ impl<S: 'static> Runtime<S> {
     /// and [`crate::render::OFFSCREEN_FORMAT`]. Call [`Self::set_srgb_blend`] with `false` to
     /// blend in linear light.
     pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
-        Self::from_core(RuntimeCore::new(viewport, env, text), state, view)
+        // Pass the core straight to the field-moving constructor. An extra by-value forwarding
+        // call reserves another core-sized stack slot in unoptimized downstream builds.
+        Self::from_parts(RuntimeCore::new(viewport, env, text), state, None, None, RuntimeHooks::new(view))
     }
 
     #[inline(always)]

@@ -1,0 +1,1 @@
+- Avoid an extra `RuntimeCore` stack slot when constructing a standalone `Runtime` in unoptimized builds.
