@@ -604,6 +604,7 @@ pub(super) struct Measurement<'a> {
     pub(super) next_id: &'a mut u64,
     pub(super) scrolls: &'a mut HashMap<NodeId, ScrollState>,
     pub(super) scroll_requests: &'a scroll::requests::Requests,
+    pub(super) touch_scroll: &'a mut Option<scroll_touch::TouchScroll>,
     pub(super) virtuals: &'a mut HashMap<String, crate::el::virtual_list::VirtualList>,
     pub(super) virtual_items: &'a mut virtual_items::VirtualItemsState,
     pub(super) virtual_culled: &'a mut HashSet<String>,
@@ -697,7 +698,7 @@ impl RuntimeCore {
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_layout_reads(app, measured, tx);
         for _ in 0..4 {
-            if !self.sync_requested_focus(app, &mut measured.nodes) { break; }
+            if !self.sync_requested_focus(app, &mut measured.nodes, measured.defaults.no_focus_rescue) { break; }
             self.discard_measured(measured);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
@@ -715,7 +716,7 @@ impl RuntimeCore {
             let mut next_measured = self.measure_commit(app, &follow_tx);
             next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
             for _ in 0..4 {
-                if !self.sync_requested_focus(app, &mut next_measured.nodes) { break; }
+                if !self.sync_requested_focus(app, &mut next_measured.nodes, next_measured.defaults.no_focus_rescue) { break; }
                 self.discard_measured(next_measured);
                 next_measured = self.measure(app, &follow_tx);
                 next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);

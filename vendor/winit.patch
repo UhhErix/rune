@@ -6161,3 +6161,1430 @@ index b65f38187..628959d6e 100644
  
          // `will_finish_launching` did the rest already.
          if !self.ivars().init_dispatched.get() {
+diff --git a/src/platform_impl/linux/wayland/seat/mod.rs b/src/platform_impl/linux/wayland/seat/mod.rs
+index eed59800c..f395b0b07 100644
+--- a/src/platform_impl/linux/wayland/seat/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/mod.rs
+@@ -27,7 +27,9 @@ mod touch;
+ 
+ pub use pointer::pointer_gestures::{PinchGestureData, PointerGesturesState};
+ pub use pointer::relative_pointer::RelativePointerState;
+-pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
++pub use pointer::{
++    PointerConstraintsState, PointerWarpState, WinitPointerData, WinitPointerDataExt,
++};
+ pub use text_input::{TextInputState, ZwpTextInputV3Ext};
+ 
+ use keyboard::{KeyboardData, KeyboardState};
+diff --git a/src/platform_impl/linux/wayland/seat/pointer/mod.rs b/src/platform_impl/linux/wayland/seat/pointer/mod.rs
+index d9b8448d5..fd7c2f3f7 100644
+--- a/src/platform_impl/linux/wayland/seat/pointer/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/pointer/mod.rs
+@@ -16,6 +16,7 @@ use sctk::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_locked
+ use sctk::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+ use sctk::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+ use sctk::reexports::protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{Lifetime, ZwpPointerConstraintsV1};
++use sctk::reexports::protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
+ use sctk::reexports::client::globals::{BindError, GlobalList};
+ use sctk::reexports::csd_frame::FrameClick;
+ use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
+@@ -442,6 +443,47 @@ impl Deref for PointerConstraintsState {
+     }
+ }
+ 
++pub struct PointerWarpState {
++    pointer_warp: WpPointerWarpV1,
++}
++
++impl PointerWarpState {
++    pub fn new(
++        globals: &GlobalList,
++        queue_handle: &QueueHandle<WinitState>,
++    ) -> Result<Self, BindError> {
++        let pointer_warp = globals.bind(queue_handle, 1..=1, GlobalData)?;
++        Ok(Self { pointer_warp })
++    }
++}
++
++impl Deref for PointerWarpState {
++    type Target = WpPointerWarpV1;
++
++    fn deref(&self) -> &Self::Target {
++        &self.pointer_warp
++    }
++}
++
++impl Drop for PointerWarpState {
++    fn drop(&mut self) {
++        self.pointer_warp.destroy();
++    }
++}
++
++impl Dispatch<WpPointerWarpV1, GlobalData, WinitState> for PointerWarpState {
++    fn event(
++        _state: &mut WinitState,
++        _proxy: &WpPointerWarpV1,
++        _event: <WpPointerWarpV1 as wayland_client::Proxy>::Event,
++        _data: &GlobalData,
++        _conn: &Connection,
++        _qhandle: &QueueHandle<WinitState>,
++    ) {
++        unreachable!("wp_pointer_warp_v1 has no events")
++    }
++}
++
+ impl Dispatch<ZwpPointerConstraintsV1, GlobalData, WinitState> for PointerConstraintsState {
+     fn event(
+         _state: &mut WinitState,
+@@ -510,3 +552,4 @@ delegate_dispatch!(WinitState: [ WpCursorShapeDeviceV1: GlobalData] => SeatState
+ delegate_dispatch!(WinitState: [ZwpPointerConstraintsV1: GlobalData] => PointerConstraintsState);
+ delegate_dispatch!(WinitState: [ZwpLockedPointerV1: GlobalData] => PointerConstraintsState);
+ delegate_dispatch!(WinitState: [ZwpConfinedPointerV1: GlobalData] => PointerConstraintsState);
++delegate_dispatch!(WinitState: [WpPointerWarpV1: GlobalData] => PointerWarpState);
+diff --git a/src/platform_impl/linux/wayland/state.rs b/src/platform_impl/linux/wayland/state.rs
+index e3e02aff9..b0a2c5cd5 100644
+--- a/src/platform_impl/linux/wayland/state.rs
++++ b/src/platform_impl/linux/wayland/state.rs
+@@ -26,8 +26,8 @@ use sctk::subcompositor::SubcompositorState;
+ use crate::platform_impl::wayland::event_loop::sink::EventSink;
+ use crate::platform_impl::wayland::output::MonitorHandle;
+ use crate::platform_impl::wayland::seat::{
+-    PointerConstraintsState, PointerGesturesState, RelativePointerState, TextInputState,
+-    WinitPointerData, WinitPointerDataExt, WinitSeatState,
++    PointerConstraintsState, PointerGesturesState, PointerWarpState, RelativePointerState,
++    TextInputState, WinitPointerData, WinitPointerDataExt, WinitSeatState,
+ };
+ use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
+ use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
+@@ -107,6 +107,9 @@ pub struct WinitState {
+     /// Pointer constraints to handle pointer locking and confining.
+     pub pointer_constraints: Option<Arc<PointerConstraintsState>>,
+ 
++    /// Pointer warp manager (`wp_pointer_warp_v1`).
++    pub pointer_warp: Option<Arc<PointerWarpState>>,
++
+     /// Viewporter state on the given window.
+     pub viewporter_state: Option<ViewporterState>,
+ 
+@@ -216,6 +219,7 @@ impl WinitState {
+             pointer_constraints: PointerConstraintsState::new(globals, queue_handle)
+                 .map(Arc::new)
+                 .ok(),
++            pointer_warp: PointerWarpState::new(globals, queue_handle).map(Arc::new).ok(),
+             pointer_surfaces: Default::default(),
+ 
+             monitors: Arc::new(Mutex::new(monitors)),
+diff --git a/src/platform_impl/linux/wayland/window/mod.rs b/src/platform_impl/linux/wayland/window/mod.rs
+index 91583669e..df92b4aa6 100644
+--- a/src/platform_impl/linux/wayland/window/mod.rs
++++ b/src/platform_impl/linux/wayland/window/mod.rs
+@@ -591,12 +591,12 @@ impl Window {
+     pub fn set_cursor_position(&self, position: Position) -> Result<(), ExternalError> {
+         let scale_factor = self.scale_factor();
+         let position = position.to_logical(scale_factor);
+-        self.window_state
+-            .lock()
+-            .unwrap()
+-            .set_cursor_position(position)
+-            // Request redraw on success, since the state is double buffered.
+-            .map(|_| self.request_redraw())
++        let needs_redraw = self.window_state.lock().unwrap().set_cursor_position(position)?;
++        if needs_redraw {
++            // Request redraw on success, since the locked-pointer hint is double buffered.
++            self.request_redraw();
++        }
++        Ok(())
+     }
+ 
+     #[inline]
+diff --git a/src/platform_impl/linux/wayland/window/state.rs b/src/platform_impl/linux/wayland/window/state.rs
+index 6714852de..2006f5b7e 100644
+--- a/src/platform_impl/linux/wayland/window/state.rs
++++ b/src/platform_impl/linux/wayland/window/state.rs
+@@ -43,7 +43,8 @@ use crate::platform_impl::{PlatformCustomCursor, PlatformIcon, WindowId};
+ use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
+ 
+ use crate::platform_impl::wayland::seat::{
+-    PointerConstraintsState, WinitPointerData, WinitPointerDataExt, ZwpTextInputV3Ext,
++    PointerConstraintsState, PointerWarpState, WinitPointerData, WinitPointerDataExt,
++    ZwpTextInputV3Ext,
+ };
+ use crate::platform_impl::wayland::state::{WindowCompositorUpdate, WinitState};
+ 
+@@ -89,6 +90,9 @@ pub struct WindowState {
+     /// Pointer constraints to lock/confine pointer.
+     pub pointer_constraints: Option<Arc<PointerConstraintsState>>,
+ 
++    /// Pointer warp manager (`wp_pointer_warp_v1`).
++    pub pointer_warp: Option<Arc<PointerWarpState>>,
++
+     /// Queue handle.
+     pub queue_handle: QueueHandle<WinitState>,
+ 
+@@ -186,6 +190,7 @@ impl WindowState {
+     ) -> Self {
+         let compositor = winit_state.compositor_state.clone();
+         let pointer_constraints = winit_state.pointer_constraints.clone();
++        let pointer_warp = winit_state.pointer_warp.clone();
+         let viewport = winit_state
+             .viewporter_state
+             .as_ref()
+@@ -221,6 +226,7 @@ impl WindowState {
+             min_inner_size: MIN_WINDOW_SIZE,
+             resize_increments: None,
+             pointer_constraints,
++            pointer_warp,
+             pointers: Default::default(),
+             active_touches: ActiveTouches::default(),
+             queue_handle: queue_handle.clone(),
+@@ -1045,23 +1051,70 @@ impl WindowState {
+     }
+ 
+     /// Set the position of the cursor.
+-    pub fn set_cursor_position(&self, position: LogicalPosition<f64>) -> Result<(), ExternalError> {
+-        if self.pointer_constraints.is_none() {
+-            return Err(ExternalError::NotSupported(NotSupportedError::new()));
+-        }
+-
+-        // Position can be set only for locked cursor.
+-        if self.cursor_grab_mode.current_grab_mode != CursorGrabMode::Locked {
++    ///
++    /// Returns `Ok(true)` when a locked-pointer hint was updated (double-buffered, needs a surface
++    /// commit/redraw) or `Ok(false)` when `wp_pointer_warp_v1` warped immediately.
++    pub fn set_cursor_position(
++        &self,
++        position: LogicalPosition<f64>,
++    ) -> Result<bool, ExternalError> {
++        if !position.x.is_finite() || !position.y.is_finite() {
+             return Err(ExternalError::Os(os_error!(crate::platform_impl::OsError::Misc(
+-                "cursor position can be set only for locked cursor."
++                "cursor position must be finite."
+             ))));
+         }
+ 
+-        self.apply_on_pointer(|_, data| {
+-            data.set_locked_cursor_position(position.x, position.y);
+-        });
++        if self.cursor_grab_mode.current_grab_mode == CursorGrabMode::Locked {
++            if self.pointer_constraints.is_none() {
++                return Err(ExternalError::NotSupported(NotSupportedError::new()));
++            }
+ 
+-        Ok(())
++            self.apply_on_pointer(|_, data| {
++                data.set_locked_cursor_position(position.x, position.y);
++            });
++
++            return Ok(true);
++        }
++
++        if let Some(pointer_warp) = self.pointer_warp.as_ref() {
++            if !position_within_surface(position, self.size) {
++                return Err(ExternalError::Os(os_error!(crate::platform_impl::OsError::Misc(
++                    "cursor position is outside the window."
++                ))));
++            }
++
++            let surface = self.window.wl_surface();
++            let mut warped = false;
++            self.apply_on_pointer(|pointer, data| {
++                if let Some(serial) = data.pointer_data().latest_enter_serial() {
++                    pointer_warp.warp_pointer(
++                        surface,
++                        pointer.pointer(),
++                        position.x,
++                        position.y,
++                        serial,
++                    );
++                    warped = true;
++                }
++            });
++
++            if !warped {
++                return Err(ExternalError::Os(os_error!(crate::platform_impl::OsError::Misc(
++                    "pointer is not over this window."
++                ))));
++            }
++
++            let _ = self.connection.flush();
++            return Ok(false);
++        }
++
++        if self.pointer_constraints.is_none() {
++            return Err(ExternalError::NotSupported(NotSupportedError::new()));
++        }
++
++        Err(ExternalError::Os(os_error!(crate::platform_impl::OsError::Misc(
++            "cursor position can be set only for locked cursor."
++        ))))
+     }
+ 
+     /// Set the visibility state of the cursor.
+@@ -1385,9 +1438,19 @@ impl<S: PartialEq> ActiveTouches<S> {
+     }
+ }
+ 
++/// Whether a surface-local logical coordinate lies inside a surface of `size`.
++fn position_within_surface(position: LogicalPosition<f64>, size: LogicalSize<u32>) -> bool {
++    position.x >= 0.0
++        && position.y >= 0.0
++        && position.x < f64::from(size.width)
++        && position.y < f64::from(size.height)
++}
++
+ #[cfg(test)]
+ mod touch_serial_tests {
+-    use super::ActiveTouches;
++    use crate::dpi::{LogicalPosition, LogicalSize};
++
++    use super::{position_within_surface, ActiveTouches};
+ 
+     #[test]
+     fn active_touch_serial_tracks_down_up_and_multitouch() {
+@@ -1411,4 +1474,22 @@ mod touch_serial_tests {
+         touches.up(0, &"seat0");
+         assert_eq!(touches.latest(), None);
+     }
++
++    #[test]
++    fn pointer_warp_position_bounds_reject_outside_zero_and_non_finite() {
++        let size = LogicalSize::new(640, 480);
++        assert!(position_within_surface(LogicalPosition::new(0.0, 0.0), size));
++        assert!(position_within_surface(LogicalPosition::new(320.5, 240.25), size));
++        assert!(position_within_surface(LogicalPosition::new(639.99, 479.99), size));
++
++        assert!(!position_within_surface(LogicalPosition::new(-0.01, 10.0), size));
++        assert!(!position_within_surface(LogicalPosition::new(10.0, -0.01), size));
++        assert!(!position_within_surface(LogicalPosition::new(640.0, 10.0), size));
++        assert!(!position_within_surface(LogicalPosition::new(10.0, 480.0), size));
++        assert!(!position_within_surface(LogicalPosition::new(f64::NAN, 10.0), size));
++        assert!(!position_within_surface(LogicalPosition::new(10.0, f64::INFINITY), size));
++        assert!(!position_within_surface(LogicalPosition::new(f64::NEG_INFINITY, 10.0), size));
++        assert!(!position_within_surface(LogicalPosition::new(0.0, 0.0), LogicalSize::new(0, 480)));
++        assert!(!position_within_surface(LogicalPosition::new(0.0, 0.0), LogicalSize::new(640, 0)));
++    }
+ }
+diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
+index 0aefd4de5..82e71773a 100644
+--- a/src/platform_impl/macos/view.rs
++++ b/src/platform_impl/macos/view.rs
+@@ -8,7 +8,7 @@ use objc2::runtime::{AnyObject, Sel};
+ use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+ use objc2_app_kit::{
+     NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
+-    NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
++    NSTextInputContext, NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
+ };
+ use objc2_foundation::{
+     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSCopying,
+@@ -32,6 +32,7 @@ use crate::event::{
+ use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
+ use crate::platform::macos::OptionAsAlt;
+ use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme};
++use crate::platform_impl::macos_ime::{InputContextAction, LazyInputContext};
+ 
+ #[derive(Debug)]
+ struct CursorState {
+@@ -110,6 +111,7 @@ pub struct ViewState {
+     ///
+     /// Can be set using `set_ime_allowed`
+     ime_allowed: Cell<bool>,
++    input_context: Cell<LazyInputContext>,
+ 
+     marked_text: RefCell<Retained<NSMutableAttributedString>>,
+     accepts_first_mouse: bool,
+@@ -197,6 +199,25 @@ declare_class!(
+             true
+         }
+ 
++        // Rune: return `nil` until IME is allowed (or marked text is active) so AppKit does not
++        // eagerly instantiate `NSTextInputContext` / Writing Tools during window creation before
++        // any text field has focus.
++        #[method_id(inputContext)]
++        fn input_context(&self) -> Option<Retained<NSTextInputContext>> {
++            trace_scope!("inputContext");
++            let has_marked_text = self.ivars().marked_text.borrow().length() > 0;
++            if self
++                .ivars()
++                .input_context
++                .get()
++                .should_expose(self.ivars().ime_allowed.get(), has_marked_text)
++            {
++                self.super_input_context()
++            } else {
++                None
++            }
++        }
++
+         // This is necessary to prevent a beefy terminal error on MacBook Pros:
+         // IMKInputSession [0x7fc573576ff0 presentFunctionRowItemTextInputViewWithEndpoint:completionHandler:] : [self textInputContext]=0x7fc573558e10 *NO* NSRemoteViewController to client, NSError=Error Domain=NSCocoaErrorDomain Code=4099 "The connection from pid 0 was invalidated from this process." UserInfo={NSDebugDescription=The connection from pid 0 was invalidated from this process.}, com.apple.inputmethod.EmojiFunctionRowItem
+         // TODO: Add an API extension for using `NSTouchBar`
+@@ -334,8 +355,9 @@ declare_class!(
+             trace_scope!("unmarkText");
+             *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+ 
+-            let input_context = self.inputContext().expect("input context");
+-            input_context.discardMarkedText();
++            if let Some(input_context) = self.existing_input_context() {
++                input_context.discardMarkedText();
++            }
+ 
+             self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+             if !self.with_ime(MacosIme::unmark_text) {
+@@ -455,10 +477,10 @@ declare_class!(
+         #[method(keyDown:)]
+         fn key_down(&self, event: &NSEvent) {
+             trace_scope!("keyDown:");
+-            {
++            if self.is_ime_enabled() {
+                 let mut prev_input_source = self.ivars().input_source.borrow_mut();
+                 let current_input_source = self.current_input_source();
+-                if *prev_input_source != current_input_source && self.is_ime_enabled() {
++                if *prev_input_source != current_input_source {
+                     // Rune: keep active marked text enabled through `interpretKeyEvents:` so a
+                     // conversion commit is not dropped when the input source changes mid-preedit.
+                     let has_marked_text = unsafe { self.hasMarkedText() };
+@@ -844,6 +866,7 @@ impl WinitView {
+             ime: Default::default(),
+             input_source: Default::default(),
+             ime_allowed: Default::default(),
++            input_context: Default::default(),
+             marked_text: Default::default(),
+             accepts_first_mouse,
+             _ns_window: WeakId::new(&window.retain()),
+@@ -898,10 +921,42 @@ impl WinitView {
+         self.ivars().ime.get().is_enabled()
+     }
+ 
++    fn super_input_context(&self) -> Option<Retained<NSTextInputContext>> {
++        // SAFETY: `WinitView` inherits from `NSView`; calling `-[NSView inputContext]` on the
++        // main thread lazily creates and returns AppKit's `NSTextInputContext` (or `nil`).
++        let context: Option<Retained<NSTextInputContext>> =
++            unsafe { msg_send_id![super(self), inputContext] };
++        if context.is_some() {
++            let mut gate = self.ivars().input_context.get();
++            gate.mark_created();
++            self.ivars().input_context.set(gate);
++        }
++        context
++    }
++
++    fn existing_input_context(&self) -> Option<Retained<NSTextInputContext>> {
++        if !self.ivars().input_context.get().is_created() {
++            return None;
++        }
++        // SAFETY: `super_input_context` already created `NSView`'s cached `NSTextInputContext`.
++        unsafe { msg_send_id![super(self), inputContext] }
++    }
++
++    fn is_active_first_responder(&self) -> bool {
++        // Use the live hosting `NSWindow` (`NSView::window`) rather than `_ns_window` so both
++        // ordinary windows and adopted `NSPanel` overlays/launchers activate their context.
++        let Some(window) = NSView::window(self) else {
++            return false;
++        };
++        if !window.isKeyWindow() {
++            return false;
++        }
++        window.firstResponder().is_some_and(|responder| *responder == ***self)
++    }
++
+     fn current_input_source(&self) -> String {
+         self.inputContext()
+-            .expect("input context")
+-            .selectedKeyboardInputSource()
++            .and_then(|input_context| input_context.selectedKeyboardInputSource())
+             .map(|input_source| input_source.to_string())
+             .unwrap_or_default()
+     }
+@@ -933,7 +988,20 @@ impl WinitView {
+             return;
+         }
+         self.ivars().ime_allowed.set(ime_allowed);
+-        if self.ivars().ime_allowed.get() {
++        let action = self
++            .ivars()
++            .input_context
++            .get()
++            .on_ime_allowed_changed(ime_allowed, self.is_active_first_responder());
++        if ime_allowed {
++            if action == InputContextAction::Activate {
++                if let Some(input_context) = self.super_input_context() {
++                    // SAFETY: main thread (`WinitView` is `MainThreadOnly`); `self` is the key
++                    // window's active first responder, so activating its newly exposed context
++                    // installs it as `NSTextInputContext.currentInputContext`.
++                    unsafe { input_context.activate() };
++                }
++            }
+             return;
+         }
+ 
+@@ -943,13 +1011,26 @@ impl WinitView {
+         if self.with_ime(MacosIme::disable) {
+             self.queue_event(WindowEvent::Ime(Ime::Disabled));
+         }
++
++        if action == InputContextAction::DeactivateIfCurrent {
++            if let Some(input_context) = self.existing_input_context() {
++                let mtm = MainThreadMarker::from(self);
++                let is_current = unsafe { NSTextInputContext::currentInputContext(mtm) }
++                    .is_some_and(|current| current == input_context);
++                if is_current {
++                    // SAFETY: main thread; `input_context` is active and IME was disallowed.
++                    unsafe { input_context.deactivate() };
++                }
++            }
++        }
+     }
+ 
+     pub(super) fn set_ime_cursor_area(&self, position: NSPoint, size: NSSize) {
+         self.ivars().ime_position.set(position);
+         self.ivars().ime_size.set(size);
+-        let input_context = self.inputContext().expect("input context");
+-        input_context.invalidateCharacterCoordinates();
++        if let Some(input_context) = self.existing_input_context() {
++            input_context.invalidateCharacterCoordinates();
++        }
+     }
+ 
+     /// Reset modifiers and emit a synthetic ModifiersChanged event if deemed necessary.
+diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs
+index b7285c3b6..42cce8f32 100644
+--- a/src/platform_impl/macos_ime.rs
++++ b/src/platform_impl/macos_ime.rs
+@@ -48,6 +48,71 @@ pub(crate) enum InsertTextAction {
+     None,
+ }
+ 
++/// Lifecycle state of `WinitView`'s lazy `NSTextInputContext`.
++#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
++pub(crate) enum InputContextState {
++    /// `-[NSView inputContext]` (`super`) has not been called on this view yet.
++    #[default]
++    Uncreated,
++    /// `-[NSView inputContext]` (`super`) has instantiated and cached an `NSTextInputContext`.
++    Created,
++}
++
++/// Side effect for `WinitView::set_ime_allowed` to perform on its `NSTextInputContext`.
++#[derive(Debug, Eq, PartialEq, Clone, Copy)]
++pub(crate) enum InputContextAction {
++    /// Do not create, activate, or deactivate `NSTextInputContext`.
++    None,
++    /// Fetch `[super inputContext]` (creating it lazily if needed) and call `activate`.
++    Activate,
++    /// Fetch the already-created `[super inputContext]` and call `deactivate` if it is currently
++    /// `NSTextInputContext.currentInputContext`.
++    DeactivateIfCurrent,
++}
++
++/// Tracks whether `WinitView` has created AppKit's `NSTextInputContext` and decides when
++/// `-[WinitView inputContext]` exposes it and when `set_ime_allowed` activates or deactivates it.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct LazyInputContext {
++    state: InputContextState,
++}
++
++impl LazyInputContext {
++    pub(crate) fn is_created(&self) -> bool {
++        self.state == InputContextState::Created
++    }
++
++    pub(crate) fn mark_created(&mut self) {
++        self.state = InputContextState::Created;
++    }
++
++    /// Whether `-[WinitView inputContext]` should call `[super inputContext]` rather than
++    /// returning `nil` (matching Apple's `-[NSView inputContext]` contract and Chromium's
++    /// `BridgedContentView`).
++    pub(crate) fn should_expose(&self, ime_allowed: bool, has_marked_text: bool) -> bool {
++        ime_allowed || has_marked_text
++    }
++
++    /// Decides the `NSTextInputContext` transition when `ime_allowed` changes.
++    pub(crate) fn on_ime_allowed_changed(
++        &self,
++        ime_allowed: bool,
++        is_active_first_responder: bool,
++    ) -> InputContextAction {
++        if ime_allowed {
++            if is_active_first_responder {
++                InputContextAction::Activate
++            } else {
++                InputContextAction::None
++            }
++        } else if self.is_created() {
++            InputContextAction::DeactivateIfCurrent
++        } else {
++            InputContextAction::None
++        }
++    }
++}
++
+ /// Tracks macOS `WinitView` IME state across `setMarkedText:`, `unmarkText`,
+ /// `insertText:replacementRange:`, `doCommandBySelector:`, `keyDown:`, and `keyUp:`.
+ #[derive(Debug, Default, Clone, Copy)]
+@@ -215,7 +280,10 @@ impl MacosIme {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{ImeState, InsertTextAction, MacosIme};
++    use super::{
++        ImeState, InputContextAction, InputContextState, InsertTextAction, LazyInputContext,
++        MacosIme,
++    };
+ 
+     #[derive(Debug, Default)]
+     struct Harness {
+@@ -744,4 +812,49 @@ mod tests {
+         h.key_up("x");
+         assert_eq!(h.events, vec!["key_down:x", "key_up:x"]);
+     }
++
++    #[test]
++    fn lazy_input_context_stays_uncreated_until_ime_is_allowed_and_active() {
++        let mut ctx = LazyInputContext::default();
++        assert!(!ctx.is_created());
++        assert_eq!(ctx.state, InputContextState::Uncreated);
++
++        // At window creation (`makeKeyAndOrderFront:`), IME is disallowed and nothing is marked:
++        // `-[WinitView inputContext]` returns `nil` so AppKit does not start text input /
++        // Writing Tools before any text field has focus.
++        assert!(!ctx.should_expose(false, false));
++        // Disabling IME while uncreated does not materialize the context.
++        assert_eq!(ctx.on_ime_allowed_changed(false, true), InputContextAction::None);
++        assert_eq!(ctx.on_ime_allowed_changed(false, false), InputContextAction::None);
++
++        // Enabling IME on an unfocused or inactive window exposes `inputContext` when AppKit asks
++        // on activation, without eagerly creating or activating it while unfocused.
++        assert!(ctx.should_expose(true, false));
++        assert_eq!(ctx.on_ime_allowed_changed(true, false), InputContextAction::None);
++        assert!(!ctx.is_created());
++
++        // Enabling IME while this view is the key window's active first responder lazily creates
++        // and activates the context.
++        assert_eq!(ctx.on_ime_allowed_changed(true, true), InputContextAction::Activate);
++        ctx.mark_created();
++        assert!(ctx.is_created());
++
++        // Active marked text keeps `inputContext` exposed even if `ime_allowed` is cleared first,
++        // so `discardMarkedText` can still clean up composition.
++        assert!(ctx.should_expose(false, true));
++        assert!(!ctx.should_expose(false, false));
++
++        // Disabling IME after creation deactivates the context if it is still current.
++        assert_eq!(
++            ctx.on_ime_allowed_changed(false, true),
++            InputContextAction::DeactivateIfCurrent
++        );
++        assert_eq!(
++            ctx.on_ime_allowed_changed(false, false),
++            InputContextAction::DeactivateIfCurrent
++        );
++
++        // Re-enabling IME while active reuses the cached context and activates it again.
++        assert_eq!(ctx.on_ime_allowed_changed(true, true), InputContextAction::Activate);
++    }
+ }
+diff --git a/src/platform_impl/linux/x11/dnd.rs b/src/platform_impl/linux/x11/dnd.rs
+index 691e40af9..6ea55cc58 100644
+--- a/src/platform_impl/linux/x11/dnd.rs
++++ b/src/platform_impl/linux/x11/dnd.rs
+@@ -1,4 +1,3 @@
+-use std::io;
+ use std::os::raw::*;
+ use std::path::{Path, PathBuf};
+ use std::str::Utf8Error;
+@@ -11,7 +10,7 @@ use super::atoms::AtomName::None as DndNone;
+ use super::atoms::*;
+ use super::{util, CookieResultExt, X11Error, XConnection};
+ 
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum DndState {
+     Accepted,
+     Rejected,
+@@ -23,7 +22,6 @@ pub enum DndDataParseError {
+     InvalidUtf8(#[allow(dead_code)] Utf8Error),
+     HostnameSpecified(#[allow(dead_code)] String),
+     UnexpectedProtocol(#[allow(dead_code)] String),
+-    UnresolvablePath(#[allow(dead_code)] io::Error),
+ }
+ 
+ impl From<Utf8Error> for DndDataParseError {
+@@ -32,12 +30,6 @@ impl From<Utf8Error> for DndDataParseError {
+     }
+ }
+ 
+-impl From<io::Error> for DndDataParseError {
+-    fn from(e: io::Error) -> Self {
+-        DndDataParseError::UnresolvablePath(e)
+-    }
+-}
+-
+ pub struct Dnd {
+     xconn: Arc<XConnection>,
+     // Populated by XdndEnter event handler
+@@ -143,32 +135,227 @@ impl Dnd {
+         self.xconn.get_property(window, atoms[XdndSelection], atoms[TextUriList])
+     }
+ 
+-    pub fn parse_data(&self, data: &mut [c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
+-        if !data.is_empty() {
+-            let mut path_list = Vec::new();
+-            let decoded = percent_decode(data).decode_utf8()?.into_owned();
+-            for uri in decoded.split("\r\n").filter(|u| !u.is_empty()) {
+-                // The format is specified as protocol://host/path
+-                // However, it's typically simply protocol:///path
+-                let path_str = if uri.starts_with("file://") {
+-                    let path_str = uri.replace("file://", "");
+-                    if !path_str.starts_with('/') {
+-                        // A hostname is specified
+-                        // Supporting this case is beyond the scope of my mental health
+-                        return Err(DndDataParseError::HostnameSpecified(path_str));
+-                    }
+-                    path_str
++    /// Returns the `XdndStatus` acceptance state for the current drag payload.
++    ///
++    /// Before `SelectionNotify` populates `result`, we report `Accepted` so the source can
++    /// continue the drag after we requested `text/uri-list`. Once `result` is known, we accept
++    /// only if at least one local file path was parsed.
++    pub fn status_state(result: Option<&Result<Vec<PathBuf>, DndDataParseError>>) -> DndState {
++        match result {
++            None => DndState::Accepted,
++            Some(Ok(paths)) if !paths.is_empty() => DndState::Accepted,
++            _ => DndState::Rejected,
++        }
++    }
++
++    /// Returns the `XdndFinished` acceptance state for a completed drop.
++    ///
++    /// Reports `Accepted` only when at least one local file path was delivered; empty payloads,
++    /// parse errors, or drops whose selection data never arrived report `Rejected`.
++    pub fn finish_state(result: Option<&Result<Vec<PathBuf>, DndDataParseError>>) -> DndState {
++        match result {
++            Some(Ok(paths)) if !paths.is_empty() => DndState::Accepted,
++            _ => DndState::Rejected,
++        }
++    }
++
++    pub fn parse_data(data: &[c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
++        let mut trimmed = data;
++        while let Some(rest) = trimmed.strip_suffix(&[0]) {
++            trimmed = rest;
++        }
++        if trimmed.is_empty() {
++            return Err(DndDataParseError::EmptyData);
++        }
++
++        let mut path_list = Vec::new();
++        let mut first_err = None;
++        for raw_line in trimmed.split(|&b| b == b'\n') {
++            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
++            if line.is_empty() || line.starts_with(b"#") {
++                continue;
++            }
++
++            // The format is specified as protocol://host/path
++            // However, it's typically simply protocol:///path (or file://localhost/path).
++            let path_bytes = if line.len() >= 7 && line[..7].eq_ignore_ascii_case(b"file://") {
++                let after_scheme = &line[7..];
++                if after_scheme.starts_with(b"/") {
++                    after_scheme
++                } else if after_scheme.len() >= 10
++                    && after_scheme[..10].eq_ignore_ascii_case(b"localhost/")
++                {
++                    &after_scheme[9..]
+                 } else {
+-                    // Only the file protocol is supported
+-                    return Err(DndDataParseError::UnexpectedProtocol(uri.to_owned()));
+-                };
++                    // A non-local hostname is specified
++                    first_err.get_or_insert_with(|| match percent_decode(after_scheme).decode_utf8()
++                    {
++                        Ok(host) => DndDataParseError::HostnameSpecified(host.into_owned()),
++                        Err(e) => DndDataParseError::InvalidUtf8(e),
++                    });
++                    continue;
++                }
++            } else {
++                // Only the file protocol is supported
++                first_err.get_or_insert_with(|| match percent_decode(line).decode_utf8() {
++                    Ok(uri) => DndDataParseError::UnexpectedProtocol(uri.into_owned()),
++                    Err(e) => DndDataParseError::InvalidUtf8(e),
++                });
++                continue;
++            };
+ 
+-                let path = Path::new(&path_str).canonicalize()?;
+-                path_list.push(path);
++            let path_str = match percent_decode(path_bytes).decode_utf8() {
++                Ok(decoded) => decoded,
++                Err(e) => {
++                    first_err.get_or_insert(DndDataParseError::InvalidUtf8(e));
++                    continue;
++                }
++            };
++            if path_str.contains('\0') {
++                continue;
+             }
++
++            // Canonicalize when possible, but fall back to the decoded path so a missing file,
++            // broken symlink, or inaccessible entry does not discard itself or sibling paths.
++            let path = Path::new(path_str.as_ref())
++                .canonicalize()
++                .unwrap_or_else(|_| PathBuf::from(path_str.as_ref()));
++            path_list.push(path);
++        }
++
++        if !path_list.is_empty() {
+             Ok(path_list)
+         } else {
+-            Err(DndDataParseError::EmptyData)
++            Err(first_err.unwrap_or(DndDataParseError::EmptyData))
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::fs;
++    use std::os::unix::fs::symlink;
++    use std::path::PathBuf;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    use super::{Dnd, DndDataParseError, DndState};
++
++    fn unique_temp_dir(label: &str) -> PathBuf {
++        static COUNTER: AtomicUsize = AtomicUsize::new(0);
++        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
++        let dir = std::env::temp_dir().join(format!(
++            "winit-x11-dnd-{label}-{}-{id}",
++            std::process::id()
++        ));
++        let _ = fs::remove_dir_all(&dir);
++        fs::create_dir_all(&dir).expect("create temp test dir");
++        dir
++    }
++
++    #[test]
++    fn parse_data_keeps_existing_and_unresolvable_paths_together() {
++        let dir = unique_temp_dir("mixed");
++        let existing = dir.join("a.txt");
++        fs::write(&existing, b"hello").expect("write existing file");
++        let missing = dir.join("missing.txt");
++        let broken_link = dir.join("dangling.txt");
++        symlink(dir.join("nowhere.txt"), &broken_link).expect("create dangling symlink");
++
++        let payload = format!(
++            "file://{}\r\nfile://{}\r\nfile://{}\r\n",
++            existing.display(),
++            missing.display(),
++            broken_link.display(),
++        );
++        let parsed = Dnd::parse_data(payload.as_bytes()).expect("mixed batch must succeed");
++        let expected_existing = existing.canonicalize().expect("canonicalize existing");
++        assert_eq!(parsed, vec![expected_existing, missing, broken_link]);
++        assert_eq!(Dnd::finish_state(Some(&Ok(parsed))), DndState::Accepted);
++
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn parse_data_delivers_unresolvable_only_file_uri_and_accepts_finish() {
++        let missing = PathBuf::from("/nonexistent/winit-x11-dnd-only-missing/a.txt");
++        let payload = format!("file://{}\r\n", missing.display());
++        let parsed = Dnd::parse_data(payload.as_bytes()).expect("unresolvable file URI succeeds");
++        assert_eq!(parsed, vec![missing]);
++        assert_eq!(Dnd::finish_state(Some(&Ok(parsed))), DndState::Accepted);
++    }
++
++    #[test]
++    fn parse_data_supports_localhost_comments_lf_nuls_and_percent_encoding() {
++        let payload = b"# RFC 2483 comment\r\nfile://localhost/nonexistent/winit-x11-dnd/with%20space.txt\nfile:///nonexistent/winit-x11-dnd/line%0D%0Abreak.txt\r\n\0";
++        let parsed = Dnd::parse_data(payload).expect("valid URIs must parse");
++        assert_eq!(
++            parsed,
++            vec![
++                PathBuf::from("/nonexistent/winit-x11-dnd/with space.txt"),
++                PathBuf::from("/nonexistent/winit-x11-dnd/line\r\nbreak.txt"),
++            ]
++        );
++    }
++
++    #[test]
++    fn parse_data_keeps_valid_file_uri_alongside_non_file_or_foreign_host() {
++        let payload = b"https://example.com/a.txt\r\nfile://remote/b.txt\r\nfile:///nonexistent/winit-x11-dnd/valid.txt\r\n";
++        let parsed = Dnd::parse_data(payload).expect("valid file URI must survive sibling non-file URIs");
++        assert_eq!(parsed, vec![PathBuf::from("/nonexistent/winit-x11-dnd/valid.txt")]);
++    }
++
++    #[test]
++    fn parse_data_rejects_empty_non_file_foreign_host_and_invalid_utf8() {
++        assert!(matches!(Dnd::parse_data(b""), Err(DndDataParseError::EmptyData)));
++        assert!(matches!(Dnd::parse_data(b"\r\n\0"), Err(DndDataParseError::EmptyData)));
++        assert!(matches!(Dnd::parse_data(b"# only comment\r\n"), Err(DndDataParseError::EmptyData)));
++        assert!(matches!(
++            Dnd::parse_data(b"https://example.com/a.txt\r\n"),
++            Err(DndDataParseError::UnexpectedProtocol(_))
++        ));
++        assert!(matches!(
++            Dnd::parse_data(b"file://remote/a.txt\r\n"),
++            Err(DndDataParseError::HostnameSpecified(_))
++        ));
++        assert!(matches!(
++            Dnd::parse_data(&[0xff, 0xfe]),
++            Err(DndDataParseError::InvalidUtf8(_))
++        ));
++        assert!(matches!(
++            Dnd::parse_data(b"file:///tmp/%FF%FE\r\n"),
++            Err(DndDataParseError::InvalidUtf8(_))
++        ));
++    }
++
++    #[test]
++    fn finish_and_status_states_reject_empty_errors_and_missing_data() {
++        assert_eq!(Dnd::finish_state(None), DndState::Rejected);
++        assert_eq!(Dnd::finish_state(Some(&Ok(Vec::new()))), DndState::Rejected);
++        assert_eq!(
++            Dnd::finish_state(Some(&Err(DndDataParseError::EmptyData))),
++            DndState::Rejected
++        );
++        assert_eq!(
++            Dnd::finish_state(Some(&Err(DndDataParseError::UnexpectedProtocol(
++                "https://example.com".into()
++            )))),
++            DndState::Rejected
++        );
++        assert_eq!(
++            Dnd::finish_state(Some(&Ok(vec![PathBuf::from("/tmp/a.txt")]))),
++            DndState::Accepted
++        );
++
++        // Status stays Accepted while selection data is still in flight, then mirrors delivery.
++        assert_eq!(Dnd::status_state(None), DndState::Accepted);
++        assert_eq!(
++            Dnd::status_state(Some(&Ok(vec![PathBuf::from("/tmp/a.txt")]))),
++            DndState::Accepted
++        );
++        assert_eq!(Dnd::status_state(Some(&Ok(Vec::new()))), DndState::Rejected);
++        assert_eq!(
++            Dnd::status_state(Some(&Err(DndDataParseError::EmptyData))),
++            DndState::Rejected
++        );
++    }
++}
+diff --git a/src/platform_impl/linux/x11/event_processor.rs b/src/platform_impl/linux/x11/event_processor.rs
+index 16be23e6b..fa8dd3ddd 100644
+--- a/src/platform_impl/linux/x11/event_processor.rs
++++ b/src/platform_impl/linux/x11/event_processor.rs
+@@ -488,6 +488,7 @@ impl EventProcessor {
+         }
+ 
+         if xev.message_type == atoms[XdndEnter] as c_ulong {
++            self.dnd.reset();
+             let source_window = xev.data.get_long(0) as xproto::Window;
+             let flags = xev.data.get_long(1);
+             let version = flags >> 24;
+@@ -566,9 +567,10 @@ impl EventProcessor {
+                 }
+             }
+ 
++            let status = Dnd::status_state(self.dnd.result.as_ref());
+             unsafe {
+                 self.dnd
+-                    .send_status(window, source_window, DndState::Accepted)
++                    .send_status(window, source_window, status)
+                     .expect("Failed to send `XdndStatus` message.");
+             }
+             return;
+@@ -576,6 +578,7 @@ impl EventProcessor {
+ 
+         if xev.message_type == atoms[XdndDrop] as c_ulong {
+             let (source_window, state) = if let Some(source_window) = self.dnd.source_window {
++                let state = Dnd::finish_state(self.dnd.result.as_ref());
+                 if let Some(Ok(ref path_list)) = self.dnd.result {
+                     for path in path_list {
+                         let event = Event::WindowEvent {
+@@ -585,7 +588,7 @@ impl EventProcessor {
+                         callback(&self.target, event);
+                     }
+                 }
+-                (source_window, DndState::Accepted)
++                (source_window, state)
+             } else {
+                 // `source_window` won't be part of our DND state if we already rejected the drop in
+                 // our `XdndPosition` handler.
+@@ -629,8 +632,8 @@ impl EventProcessor {
+ 
+         // This is where we receive data from drag and drop
+         self.dnd.result = None;
+-        if let Ok(mut data) = unsafe { self.dnd.read_data(window) } {
+-            let parse_result = self.dnd.parse_data(&mut data);
++        if let Ok(data) = unsafe { self.dnd.read_data(window) } {
++            let parse_result = Dnd::parse_data(&data);
+             if let Ok(ref path_list) = parse_result {
+                 for path in path_list {
+                     let event = Event::WindowEvent {
+diff --git a/Cargo.toml b/Cargo.toml
+index 4bfded8a0..b3eb69b06 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -303,6 +303,7 @@ features = [
+     "dl-libxcb",
+     "randr",
+     "resource_manager",
++    "sync",
+     "xinput",
+     "xkb",
+ ]
+diff --git a/src/platform/x11.rs b/src/platform/x11.rs
+index 416c6dc20..3e301d82b 100644
+--- a/src/platform/x11.rs
++++ b/src/platform/x11.rs
+@@ -142,6 +142,12 @@ pub trait WindowExtX11 {
+     /// `_NET_WM_ALLOWED_ACTIONS`, `_GTK_EDGE_CONSTRAINTS`, or `_NET_FRAME_EXTENTS`) changed on
+     /// this window since the last call. Always `false` on Wayland.
+     fn take_wm_state_changed(&self) -> bool;
++
++    /// Rune: acknowledges a configured EWMH `_NET_WM_SYNC_REQUEST` by updating
++    /// `_NET_WM_SYNC_REQUEST_COUNTER` and flushing the XCB connection. Call right after
++    /// presenting a resized frame. Returns `true` if a pending sync request was acknowledged.
++    /// Always `false` on Wayland or when XSync is unavailable.
++    fn ack_sync_request(&self) -> bool;
+ }
+ 
+ impl WindowExtX11 for Window {
+@@ -155,6 +161,17 @@ impl WindowExtX11 for Window {
+             crate::platform_impl::Window::Wayland(_) => false,
+         }
+     }
++
++    #[inline]
++    fn ack_sync_request(&self) -> bool {
++        #[allow(clippy::single_match)]
++        match &self.window {
++            #[cfg(x11_platform)]
++            crate::platform_impl::Window::X(window) => window.ack_sync_request(),
++            #[cfg(wayland_platform)]
++            crate::platform_impl::Window::Wayland(_) => false,
++        }
++    }
+ }
+ 
+ /// Additional methods on [`WindowAttributes`] that are specific to X11.
+diff --git a/src/platform_impl/linux/x11/atoms.rs b/src/platform_impl/linux/x11/atoms.rs
+index cc6248e75..db81482e3 100644
+--- a/src/platform_impl/linux/x11/atoms.rs
++++ b/src/platform_impl/linux/x11/atoms.rs
+@@ -55,6 +55,8 @@ atom_manager! {
+     _NET_WM_STATE_HIDDEN,
+     _NET_WM_STATE_MAXIMIZED_HORZ,
+     _NET_WM_STATE_MAXIMIZED_VERT,
++    _NET_WM_SYNC_REQUEST,
++    _NET_WM_SYNC_REQUEST_COUNTER,
+     _NET_WM_WINDOW_TYPE,
+ 
+     // Activation atoms.
+diff --git a/src/platform_impl/linux/x11/event_processor.rs b/src/platform_impl/linux/x11/event_processor.rs
+index fa8dd3ddd..f0608830e 100644
+--- a/src/platform_impl/linux/x11/event_processor.rs
++++ b/src/platform_impl/linux/x11/event_processor.rs
+@@ -487,6 +487,24 @@ impl EventProcessor {
+             return;
+         }
+ 
++        if xev.message_type == atoms[WM_PROTOCOLS] as c_ulong
++            && xev.format == 32
++            && xev.data.get_long(0) as xproto::Atom == wt.net_wm_sync_request
++        {
++            let timestamp = xev.data.get_long(1) as xproto::Timestamp;
++            if timestamp != 0 {
++                wt.xconn.set_timestamp(timestamp);
++            }
++            let lo = xev.data.get_long(2) as u32;
++            let hi = xev.data.get_long(3) as i32;
++            if hi != 0 || lo != 0 {
++                self.with_window(window, |window| {
++                    window.note_sync_request(x11rb::protocol::sync::Int64 { hi, lo });
++                });
++            }
++            return;
++        }
++
+         if xev.message_type == atoms[XdndEnter] as c_ulong {
+             self.dnd.reset();
+             let source_window = xev.data.get_long(0) as xproto::Window;
+@@ -819,6 +837,10 @@ impl EventProcessor {
+             let _ = window.set_cursor_hittest(true);
+         }
+ 
++        // Pair any pending `_NET_WM_SYNC_REQUEST` with this `ConfigureNotify` before
++        // emitting `Resized` so post-present or end-of-turn ack can update the counter.
++        window.note_sync_configure();
++
+         if resized {
+             callback(&self.target, Event::WindowEvent {
+                 window_id,
+diff --git a/src/platform_impl/linux/x11/mod.rs b/src/platform_impl/linux/x11/mod.rs
+index d52539a48..b0658e0ba 100644
+--- a/src/platform_impl/linux/x11/mod.rs
++++ b/src/platform_impl/linux/x11/mod.rs
+@@ -129,6 +129,7 @@ pub struct ActiveEventLoop {
+     xconn: Arc<XConnection>,
+     wm_delete_window: xproto::Atom,
+     net_wm_ping: xproto::Atom,
++    net_wm_sync_request: xproto::Atom,
+     ime_sender: ImeSender,
+     control_flow: Cell<ControlFlow>,
+     exit: Cell<Option<i32>>,
+@@ -178,6 +179,7 @@ impl<T: 'static> EventLoop<T> {
+ 
+         let wm_delete_window = atoms[WM_DELETE_WINDOW];
+         let net_wm_ping = atoms[_NET_WM_PING];
++        let net_wm_sync_request = atoms[_NET_WM_SYNC_REQUEST];
+ 
+         let dnd = Dnd::new(Arc::clone(&xconn))
+             .expect("Failed to call XInternAtoms when initializing drag and drop");
+@@ -294,6 +296,7 @@ impl<T: 'static> EventLoop<T> {
+             xconn,
+             wm_delete_window,
+             net_wm_ping,
++            net_wm_sync_request,
+             redraw_sender: WakeSender {
+                 sender: redraw_sender, // not used again so no clone
+                 waker: waker.clone(),
+@@ -573,6 +576,11 @@ impl<T: 'static> EventLoop<T> {
+             }
+         }
+ 
++        // Acknowledge any configured `_NET_WM_SYNC_REQUEST` that was not already acknowledged
++        // right after presenting (e.g. same-size configure, minimized/occluded skip, or no redraw
++        // queued), and age `PendingConfigure` requests by one turn so a WM never stalls.
++        self.finish_sync_turn();
++
+         // Apply IME requests queued during UserEvent / RedrawRequested immediately so the
+         // replacement XIC is created, focused, and flushed before the loop sleeps in poll.
+         self.drain_ime(callback);
+@@ -587,6 +595,13 @@ impl<T: 'static> EventLoop<T> {
+         self.event_processor.process_ime_requests();
+     }
+ 
++    fn finish_sync_turn(&self) {
++        let wt = EventProcessor::window_target(&self.event_processor.target);
++        for window in wt.windows.borrow().values().filter_map(Weak::upgrade) {
++            window.finish_sync_turn();
++        }
++    }
++
+     fn drain_ime<F>(&mut self, callback: &mut F)
+     where
+         F: FnMut(Event<T>, &RootAEL),
+@@ -826,6 +841,8 @@ impl Drop for Window {
+         let window = self.deref();
+         let xconn = &window.xconn;
+ 
++        window.destroy_sync_counter();
++
+         if let Ok(c) = xconn.xcb_connection().destroy_window(window.id().0 as xproto::Window) {
+             c.ignore_error();
+         }
+diff --git a/src/platform_impl/linux/x11/window.rs b/src/platform_impl/linux/x11/window.rs
+index 3cdcecfd3..a4b6b9808 100644
+--- a/src/platform_impl/linux/x11/window.rs
++++ b/src/platform_impl/linux/x11/window.rs
+@@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
+ use x11rb::connection::Connection;
+ use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
+ use x11rb::protocol::shape::{ConnectionExt as ShapeExt, SK, SO};
++use x11rb::protocol::sync::{self, ConnectionExt as _};
+ use x11rb::protocol::xproto::{self, ClipOrdering, ConnectionExt as _, Rectangle};
+ use x11rb::protocol::{randr, xinput};
+ 
+@@ -66,6 +67,25 @@ pub struct SharedState {
+     pub cursor_hittest: Option<bool>,
+ }
+ 
++#[derive(Copy, Clone, Debug, Default)]
++enum SyncRequestState {
++    #[default]
++    Idle,
++    /// `_NET_WM_SYNC_REQUEST` arrived; waiting for its paired `ConfigureNotify`.
++    PendingConfigure {
++        value: sync::Int64,
++        waited_turn: bool,
++    },
++    /// `ConfigureNotify` arrived; waiting for post-present ack or end of the redraw turn.
++    ReadyToAck(sync::Int64),
++}
++
++#[derive(Debug)]
++struct SyncCounter {
++    counter: sync::Counter,
++    state: SyncRequestState,
++}
++
+ #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+ pub enum Visibility {
+     No,
+@@ -126,6 +146,7 @@ pub struct UnownedWindow {
+     redraw_sender: WakeSender<WindowId>,
+     activation_sender: WakeSender<super::ActivationToken>,
+     wm_state_changed: AtomicBool,
++    sync_counter: Mutex<Option<SyncCounter>>,
+ }
+ 
+ macro_rules! leap {
+@@ -354,6 +375,7 @@ impl UnownedWindow {
+             redraw_sender: event_loop.redraw_sender.clone(),
+             activation_sender: event_loop.activation_sender.clone(),
+             wm_state_changed: AtomicBool::new(false),
++            sync_counter: Mutex::new(None),
+         };
+ 
+         // Title must be set before mapping. Some tiling window managers (i.e. i3) use the window
+@@ -477,18 +499,71 @@ impl UnownedWindow {
+                 leap!(window.set_icon_inner(icon.inner)).ignore_error();
+             }
+ 
+-            // Opt into handling window close
++            // Create an XSync counter for EWMH §6.2 `_NET_WM_SYNC_REQUEST` before mapping when
++            // XSync >= 3.0 is available; otherwise omit the property and protocol atom.
++            let sync_counter = if xconn.sync_supported() {
++                match xconn.xcb_connection().generate_id() {
++                    Ok(counter) => match xconn
++                        .xcb_connection()
++                        .sync_create_counter(counter, sync::Int64 { hi: 0, lo: 0 })
++                    {
++                        Ok(cookie) => {
++                            cookie.ignore_error();
++                            match xconn.xcb_connection().change_property(
++                                xproto::PropMode::REPLACE,
++                                window.xwindow,
++                                atoms[_NET_WM_SYNC_REQUEST_COUNTER],
++                                xproto::AtomEnum::CARDINAL,
++                                32,
++                                1,
++                                bytemuck::cast_slice::<sync::Counter, u8>(&[counter]),
++                            ) {
++                                Ok(prop_cookie) => {
++                                    prop_cookie.ignore_error();
++                                    Some(SyncCounter { counter, state: SyncRequestState::Idle })
++                                },
++                                Err(err) => {
++                                    warn!("Failed to set _NET_WM_SYNC_REQUEST_COUNTER: {err}");
++                                    if let Ok(c) =
++                                        xconn.xcb_connection().sync_destroy_counter(counter)
++                                    {
++                                        c.ignore_error();
++                                    }
++                                    None
++                                },
++                            }
++                        },
++                        Err(err) => {
++                            warn!("Failed to create XSync counter: {err}");
++                            None
++                        },
++                    },
++                    Err(err) => {
++                        warn!("Failed to allocate XSync counter XID: {err}");
++                        None
++                    },
++                }
++            } else {
++                None
++            };
++            let has_sync = sync_counter.is_some();
++            *window.sync_counter.get_mut().unwrap() = sync_counter;
++
++            // Opt into handling window close, ping, and (when available) resize sync.
++            let mut protocols = Vec::with_capacity(3);
++            protocols.push(atoms[WM_DELETE_WINDOW]);
++            protocols.push(atoms[_NET_WM_PING]);
++            if has_sync {
++                protocols.push(atoms[_NET_WM_SYNC_REQUEST]);
++            }
+             let result = xconn.xcb_connection().change_property(
+                 xproto::PropMode::REPLACE,
+                 window.xwindow,
+                 atoms[WM_PROTOCOLS],
+                 xproto::AtomEnum::ATOM,
+                 32,
+-                2,
+-                bytemuck::cast_slice::<xproto::Atom, u8>(&[
+-                    atoms[WM_DELETE_WINDOW],
+-                    atoms[_NET_WM_PING],
+-                ]),
++                protocols.len() as u32,
++                bytemuck::cast_slice::<xproto::Atom, u8>(&protocols),
+             );
+             leap!(result).ignore_error();
+ 
+@@ -842,6 +917,97 @@ impl UnownedWindow {
+         self.wm_state_changed.swap(false, Ordering::AcqRel)
+     }
+ 
++    /// Rune: records a `_NET_WM_SYNC_REQUEST` value received from the window manager.
++    pub(crate) fn note_sync_request(&self, value: sync::Int64) {
++        if let Some(sync) = self.sync_counter.lock().unwrap().as_mut() {
++            sync.state = SyncRequestState::PendingConfigure { value, waited_turn: false };
++        }
++    }
++
++    /// Rune: marks a pending `_NET_WM_SYNC_REQUEST` ready to acknowledge once its paired
++    /// `ConfigureNotify` has been received.
++    pub(crate) fn note_sync_configure(&self) {
++        let mut guard = self.sync_counter.lock().unwrap();
++        let Some(sync) = guard.as_mut() else {
++            return;
++        };
++        if let SyncRequestState::PendingConfigure { value, .. } = sync.state {
++            sync.state = SyncRequestState::ReadyToAck(value);
++        }
++    }
++
++    /// Rune: acknowledges a configured `_NET_WM_SYNC_REQUEST` immediately after presenting
++    /// the resized frame (`WindowExtX11::ack_sync_request`).
++    pub fn ack_sync_request(&self) -> bool {
++        let ack = {
++            let mut guard = self.sync_counter.lock().unwrap();
++            match guard.as_mut() {
++                Some(sync) => match sync.state {
++                    SyncRequestState::ReadyToAck(value) => {
++                        sync.state = SyncRequestState::Idle;
++                        Some((sync.counter, value))
++                    },
++                    SyncRequestState::Idle | SyncRequestState::PendingConfigure { .. } => None,
++                },
++                None => None,
++            }
++        };
++        match ack {
++            Some((counter, value)) => {
++                self.send_sync_counter(counter, value);
++                true
++            },
++            None => false,
++        }
++    }
++
++    /// Rune: safety net at the end of an event-loop redraw turn so same-size configures,
++    /// skipped/occluded frames, or non-compliant WMs never leave the counter unacknowledged.
++    pub(crate) fn finish_sync_turn(&self) {
++        let ack = {
++            let mut guard = self.sync_counter.lock().unwrap();
++            match guard.as_mut() {
++                Some(sync) => match sync.state {
++                    SyncRequestState::ReadyToAck(value) => {
++                        sync.state = SyncRequestState::Idle;
++                        Some((sync.counter, value))
++                    },
++                    SyncRequestState::PendingConfigure { value, waited_turn: true } => {
++                        sync.state = SyncRequestState::Idle;
++                        Some((sync.counter, value))
++                    },
++                    SyncRequestState::PendingConfigure { value, waited_turn: false } => {
++                        sync.state = SyncRequestState::PendingConfigure { value, waited_turn: true };
++                        None
++                    },
++                    SyncRequestState::Idle => None,
++                },
++                None => None,
++            }
++        };
++        if let Some((counter, value)) = ack {
++            self.send_sync_counter(counter, value);
++        }
++    }
++
++    fn send_sync_counter(&self, counter: sync::Counter, value: sync::Int64) {
++        let xcb = self.xconn.xcb_connection();
++        if let Ok(cookie) = xcb.sync_set_counter(counter, value) {
++            cookie.ignore_error();
++            let _ = xcb.flush();
++        }
++    }
++
++    /// Rune: destroys the window's XSync counter on window teardown.
++    pub(crate) fn destroy_sync_counter(&self) {
++        let Some(counter) = self.sync_counter.lock().unwrap().take().map(|sync| sync.counter) else {
++            return;
++        };
++        if let Ok(cookie) = self.xconn.xcb_connection().sync_destroy_counter(counter) {
++            cookie.ignore_error();
++        }
++    }
++
+     // Called by EventProcessor when a VisibilityNotify event is received
+     pub(crate) fn visibility_notify(&self) {
+         let mut shared_state = self.shared_state_lock();
+diff --git a/src/platform_impl/linux/x11/xdisplay.rs b/src/platform_impl/linux/x11/xdisplay.rs
+index 79da0d1fa..0866c2ab3 100644
+--- a/src/platform_impl/linux/x11/xdisplay.rs
++++ b/src/platform_impl/linux/x11/xdisplay.rs
+@@ -9,8 +9,9 @@ use crate::window::CursorIcon;
+ use super::atoms::Atoms;
+ use super::ffi;
+ use super::monitor::MonitorHandle;
+-use x11rb::connection::Connection;
++use x11rb::connection::{Connection, RequestConnection};
+ use x11rb::protocol::randr::ConnectionExt as _;
++use x11rb::protocol::sync::{self, ConnectionExt as _};
+ use x11rb::protocol::xproto::{self, ConnectionExt};
+ use x11rb::resource_manager;
+ use x11rb::xcb_ffi::XCBConnection;
+@@ -52,6 +53,9 @@ pub struct XConnection {
+     /// RandR version.
+     randr_version: (u32, u32),
+ 
++    /// Whether XSync >= 3.0 is available for `_NET_WM_SYNC_REQUEST`.
++    sync_supported: bool,
++
+     /// Atom for the XSettings screen.
+     xsettings_screen: Option<xproto::Atom>,
+ 
+@@ -113,6 +117,22 @@ impl XConnection {
+             .reply()
+             .expect("failed to query XRandR version");
+ 
++        // Probe XSync >= 3.0 gracefully for EWMH `_NET_WM_SYNC_REQUEST`; fall back to unsynced
++        // resizing when the X server lacks the SYNC extension.
++        let sync_supported = xcb
++            .extension_information(sync::X11_EXTENSION_NAME)
++            .ok()
++            .flatten()
++            .is_some()
++            && xcb
++                .sync_initialize(3, 1)
++                .ok()
++                .and_then(|cookie| cookie.reply().ok())
++                .is_some_and(|reply| reply.major_version >= 3);
++        if !sync_supported {
++            tracing::debug!("XSync >= 3.0 unavailable; disabling _NET_WM_SYNC_REQUEST resize sync");
++        }
++
+         let xsettings_screen = Self::new_xsettings_screen(&xcb, default_screen);
+         if xsettings_screen.is_none() {
+             tracing::warn!("error setting XSETTINGS; Xft options won't reload automatically")
+@@ -138,6 +158,7 @@ impl XConnection {
+             database: RwLock::new(database),
+             cursor_cache: Default::default(),
+             randr_version: (randr_version.major_version, randr_version.minor_version),
++            sync_supported,
+             xsettings_screen,
+         })
+     }
+@@ -184,6 +205,12 @@ impl XConnection {
+         self.randr_version
+     }
+ 
++    /// Whether the X server supports XSync >= 3.0 counters for `_NET_WM_SYNC_REQUEST`.
++    #[inline]
++    pub fn sync_supported(&self) -> bool {
++        self.sync_supported
++    }
++
+     /// Get the underlying XCB connection.
+     #[inline]
+     pub fn xcb_connection(&self) -> &XCBConnection {

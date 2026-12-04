@@ -51,9 +51,10 @@ impl<S: 'static> Runtime<S> {
     /// Measures `view` at `size` (points) with this window's text system and scratch everything
     /// else, then drops it. Returns the layouts it added.
     pub(crate) fn prepare_text(&mut self, view: fn(&S, &mut Cx<S>) -> El, size: (f32, f32)) -> usize {
-        let (core, app) = self.split_mut();
-        let prepare = PrepareView { state: &*app.state, view };
-        core.prepare_text_with(&prepare, size)
+        self.with_scoped_driver(|core, app| {
+            let prepare = PrepareView { state: &*app.state, view };
+            core.prepare_text_with(&prepare, size)
+        })
     }
 }
 
@@ -66,6 +67,7 @@ impl RuntimeCore {
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
         let mut virtual_items = virtual_items::VirtualItemsState::default();
         let scroll_requests = scroll::requests::Requests::default();
+        let mut touch_scroll = None;
         let (mut virtual_culled, mut virtual_inputs, mut stats, mut key_warnings) = (HashSet::default(), HashMap::default(), FrameStats::default(), None);
         let mut panic = panic_recovery::PanicRecovery::default();
         panic.set_enabled(self.commit.panic.enabled());
@@ -98,6 +100,7 @@ impl RuntimeCore {
             next_id: &mut next_id,
             scrolls: &mut scrolls,
             scroll_requests: &scroll_requests,
+            touch_scroll: &mut touch_scroll,
             virtuals: &mut virtuals,
             virtual_items: &mut virtual_items,
             virtual_culled: &mut virtual_culled,

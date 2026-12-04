@@ -125,6 +125,9 @@ impl RuntimeCore {
     pub(in crate::runtime) fn measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, committing: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let hold_windows = self.checking_live_only();
         self.tree.nodes_changed();
+        // Read the drag state before `touch_scroll_mut` takes its long mutable borrow of the pointer.
+        let active_drag = self.pointer.dnd.active();
+        let dnd_preview = self.pointer.dnd.preview_el(app.states_ref());
         let m = measurement!(self, {
             app,
             viewport: self.viewport,
@@ -155,6 +158,7 @@ impl RuntimeCore {
             next_id: &mut self.tree.next_id,
             scrolls: &mut self.scroll.scrolls,
             scroll_requests: &self.scroll.requests,
+            touch_scroll: self.pointer.touch_scroll_mut(),
             virtuals: &mut self.commit.virtuals,
             virtual_items: &mut self.commit.virtual_items,
             virtual_culled: &mut self.commit.virtual_culled,
@@ -168,8 +172,8 @@ impl RuntimeCore {
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
             panic: &mut self.commit.panic,
-            active_drag: self.pointer.dnd.active(),
-            dnd_preview: self.pointer.dnd.preview_el(app.states_ref()),
+            active_drag,
+            dnd_preview,
         });
         (m, &mut self.text)
     }

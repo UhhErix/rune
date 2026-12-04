@@ -266,6 +266,9 @@ pub use frame::profile::PHASES;
 pub use frame::profile::ThreadCpuMark;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
+pub use frame::profile::take_frame_allocations;
+#[cfg(feature = "frame-profile")]
+#[doc(hidden)]
 pub use frame::profile::take_frame_phases;
 pub use frame::profile::thread_cpu_mark;
 #[cfg(feature = "frame-profile")]
@@ -507,6 +510,7 @@ pub use render::gpu_events::on_gpu;
 pub use render::prewarm_gpu;
 pub use render::prewarm_gpu_on;
 pub use render::prewarm_gpu_with;
+pub use render::set_gpu_limits;
 pub use render::set_gpu_memory_policy;
 pub use render::shutdown_gpu;
 pub use render::warm_gpu;
