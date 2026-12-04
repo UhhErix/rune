@@ -221,7 +221,9 @@ fn vendored_winit_macos_view_defers_input_context_and_patch_is_synced() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../vendor/winit/src/platform_impl/macos/view.rs"
     ))
-    .expect("read vendor/winit macOS view.rs");
+    .expect("read vendor/winit macOS view.rs")
+    // A checkout with core.autocrlf=true (Windows) reads CRLF; the needles below are LF source text.
+    .replace("\r\n", "\n");
 
     assert!(
         view.contains("#[method_id(inputContext)]"),
@@ -255,7 +257,8 @@ fn vendored_winit_macos_view_defers_input_context_and_patch_is_synced() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../vendor/winit.patch"
     ))
-    .expect("read vendor/winit.patch");
+    .expect("read vendor/winit.patch")
+    .replace("\r\n", "\n");
     for needle in [
         "+        #[method_id(inputContext)]",
         "+            if self.is_ime_enabled() {",
