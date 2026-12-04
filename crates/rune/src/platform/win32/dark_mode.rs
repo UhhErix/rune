@@ -8,7 +8,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 #[cfg(feature = "windows-system-material")]
@@ -58,21 +58,13 @@ pub(crate) const fn menu_theme_for_window(
     backdrop_dark: Option<bool>,
     system_dark: bool,
 ) -> MenuTheme {
-    match effective_scheme {
-        crate::ColorScheme::System => match backdrop_dark {
-            Some(dark) if dark != system_dark => {
-                if dark { MenuTheme::Dark } else { MenuTheme::Light }
-            }
-            _ => MenuTheme::System,
-        },
-        crate::ColorScheme::Dark => match backdrop_dark {
-            Some(false) => MenuTheme::Light,
-            _ => MenuTheme::Dark,
-        },
-        crate::ColorScheme::Light => match backdrop_dark {
-            Some(true) => MenuTheme::Dark,
-            _ => MenuTheme::Light,
-        },
+    let dark = effective_scheme.surface_dark(backdrop_dark, system_dark);
+    if matches!(effective_scheme, crate::ColorScheme::System) && dark == system_dark {
+        MenuTheme::System
+    } else if dark {
+        MenuTheme::Dark
+    } else {
+        MenuTheme::Light
     }
 }
 
@@ -295,7 +287,6 @@ fn uxtheme() -> Option<&'static Uxtheme> {
             let set = GetProcAddress(module, 135 as *const u8);
             let flush = GetProcAddress(module, 136 as *const u8);
             let (Some(set), Some(flush)) = (set, flush) else {
-                FreeLibrary(module);
                 return None;
             };
             Some(Uxtheme {
@@ -400,7 +391,6 @@ fn refresh_fn() -> Option<unsafe extern "system" fn()> {
             let module = super::load_system_dll("uxtheme.dll");
             if module.is_null() { return None; }
             let Some(f) = GetProcAddress(module, 104 as *const u8) else {
-                FreeLibrary(module);
                 return None;
             };
             Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(f))

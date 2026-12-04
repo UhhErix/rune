@@ -135,23 +135,8 @@ fn soft_breaks_in_every_inline_context_match_hard_breaks_and_default_stays_commo
             blk,
             |b: &Block, _: &mut Cx<Block>| {
                 let style = MarkdownStyle::neutral(true);
-                let r = Renderer {
-                    s: style, highlights: Vec::new(), reveal: -1.0, streaming: false,
-                    on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true,
-                    link_look: None, link_help: None, link_ring: None, code_link: None,
-                    on_task: None, tasks_read_only: false, selectable: false, scroll_wide: false,
-                    wrap_anywhere: false, hard_breaks: true, tentative: None,
-                    highlighter: Highlighter::builtin(), sources: Rc::from([]),
-                    next_source: Cell::new(0), next_diff: Cell::new(0),
-                    tasks: Rc::from([]), next_task: Cell::new(0),
-                    current_block_key: RefCell::new("b0".into()),
-                    #[cfg(feature = "mermaid")]
-                    diagram_frame: None,
-                    #[cfg(feature = "mermaid")]
-                    diagram_frame_key: None,
-                    code_frame: None, diff_frame: None, quote_frame: None, link_favicon: None,
-                    emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: RefCell::new(None), flow: Cell::default(),
-                };
+                let cfg = Markdown::new("").hard_breaks(true);
+                let r = test_renderer(&cfg, &style, Rc::from([]), Rc::from([]));
                 let blocks = std::slice::from_ref(b);
                 let dirs = bidi::Dirs::new(blocks);
                 col().w(400.0).child(r.blocks_with_dirs(blocks, None, &[BlockMap::None], &[], true, &dirs).key("md"))
@@ -214,8 +199,8 @@ fn parse_cache_and_memo_keep_both_modes_separate_and_invalidate_on_toggle() {
     assert_eq!(el_on.text.as_deref(), Some("Unique cache key line 1\nUnique cache key line 2"));
     assert!(el_on.rect[3] > el_off.rect[3] * 1.5, "hard_breaks(true) lays out two lines: off={:?} on={:?}", el_off.rect, el_on.rect);
     CACHE.with_borrow(|c| {
-        assert!(c.peek(src, false).is_some(), "off mode cached");
-        assert!(c.peek(src, true).is_some(), "on mode cached");
+        assert!(c.peek(src, true, false).is_some(), "off mode cached");
+        assert!(c.peek(src, true, true).is_some(), "on mode cached");
     });
 
     // Toggling hard_breaks on a live non-streaming Runtime invalidates whole-doc memo (RENDERS).
@@ -245,7 +230,7 @@ fn parse_cache_and_memo_keep_both_modes_separate_and_invalidate_on_toggle() {
     assert!(RENDERS.with(Cell::get) > r0, "toggling hard_breaks must miss whole-doc memo");
     assert_eq!(find_by_suffix(&rt, "md/b0").text.as_deref(), Some("Toggle line 1\nToggle line 2"));
 
-    // autolink(false) + hard_breaks(true) takes the uncached parse path and still renders breaks.
+    // autolink(false) + hard_breaks(true) uses the cached parse path and still renders breaks.
     rt.update(|s, tx| {
         tx.instant();
         s.autolink = false;
@@ -265,7 +250,7 @@ fn streaming_cache_reparses_same_blocks_on_append_and_fresh_parses_on_toggle() {
     let doc = "Intro **bold\nacross lines** and `code`.\n\n- item one\n  continued\n- item two\n\n> quoted\n> line\n\nlast *words\nstill open";
     for end in (1..=doc.len()).filter(|&i| doc.is_char_boundary(i)) {
         let src = &doc[..end];
-        let ((blocks, sources, tasks, starts, maps), _) = stream_cached_with_meta(src, true);
+        let ((blocks, sources, tasks, starts, maps), _) = stream_cached_with_meta(src, true, true);
         let (want, want_sources, want_tasks, _, want_starts, want_maps) = parse_streaming_with(src, true, true);
         assert_eq!(*blocks, want, "streaming hard_breaks(true) blocks for {src:?}");
         assert_eq!(
@@ -369,6 +354,6 @@ fn streaming_cache_reparses_same_blocks_on_append_and_fresh_parses_on_toggle() {
     assert_eq!(find_by_suffix(&live, "md/b1").text.as_deref(), Some("Live tail line 1\nLive tail line 2"));
 
     STREAMS.with_borrow(|c| {
-        assert!(c.peek("Live para one\nline two.\n\nLive tail line 1\nLive tail line 2\n", true).is_some());
+        assert!(c.peek("Live para one\nline two.\n\nLive tail line 1\nLive tail line 2\n", true, true).is_some());
     });
 }

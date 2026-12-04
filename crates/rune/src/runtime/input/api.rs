@@ -517,6 +517,9 @@ impl<S: 'static> Runtime<S> {
     pub fn dnd_rejected_hovered(&self) -> Option<String> { self.core().dnd_rejected_hovered() }
     #[inline(always)]
     pub fn dnd_preview_rect(&self) -> Option<[f32; 4]> { self.core().dnd_preview_rect() }
+    /// Logical rect `[x, y, w, h]` of the in-app drag preview drawn on the last frame, if any.
+    #[inline(always)]
+    pub fn app_drag_preview_rect(&self) -> Option<[f32; 4]> { self.core().app_drag_preview_rect() }
 
     #[inline(always)]
     pub(crate) fn take_drag_out(&mut self) -> Option<crate::drag_out::DragOutStart> { self.core_mut().take_drag_out() }
@@ -641,7 +644,9 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), PopupMenuError> {
         let (core, mut app) = self.split_mut();
-        core.resolve_popup(&mut app, picked)
+        let out = core.resolve_popup(&mut app, picked);
+        self.drain_headless_shared_windows();
+        out
     }
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]

@@ -231,8 +231,12 @@ impl Host {
         self.resize_anchor = anchor;
         self.app.rt_mut().host.set_resize_anchor(anchor);
         #[cfg(target_os = "macos")]
-        if let Some(surface) = self.win.as_ref().and_then(|w| w.surface.as_ref()) {
-            crate::platform::macos::set_contents_gravity(surface, anchor);
+        if let Some(w) = self.win.as_mut() {
+            if let Some(surface) = w.surface.as_ref() {
+                crate::platform::macos::set_contents_gravity(surface, anchor);
+            } else if let Some(cpu) = w.native.mode.cpu() {
+                cpu.frames.set_anchor(anchor);
+            }
         }
     }
 
@@ -411,7 +415,7 @@ impl Host {
         let captured = self.frame_capture.receive_core(self.app.rt_mut());
         let answered = self.app.popup_answer(&mut self.popup) | self.file_dialog.answer_core(self.app.rt_mut());
         let (requests, had_updates, updated) = self.app.drain_window(&self.shortcuts, &mut self.menus);
-        let changed = clipboard || captured || answered || updated || self.app.rt().drag_ends_pending() || self.app.rt().has_pending_frame_captures();
+        let changed = clipboard || captured || answered || updated || self.app.rt().drag_ends_pending() || self.app.rt().has_pending_frame_captures() || self.app.rt().has_pending_after_presented();
         // Only updates that changed nothing (`AppHandle::update_if`), or an empty startup drain
         // after `try_create` already drew the first frame, ran: no poll, no frame.
         let quiet = (had_updates || (!wake && !stale_before)) && !changed && requests.only_updates()
@@ -697,7 +701,7 @@ impl Host {
         sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
         // A window opened while the displays slept has no display link yet.
         #[cfg(target_os = "macos")]
-        if l.native.pacing.is_none() {
+        if l.native.pacing.is_none() && !l.native.mode.cpu_draws() {
             l.native.pacing = crate::platform::display_link::DisplayLink::new(&l.window, self.frame_wake.clone())
                 .map(|p| self.pacing_config.apply(p));
         }

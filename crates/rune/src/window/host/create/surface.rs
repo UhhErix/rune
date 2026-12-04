@@ -114,6 +114,7 @@ impl Host {
                 message: format_window_setup_error(e),
             })?,
         };
+        self.meter.configured();
         let gpu = Arc::new(gpu);
         // A surface that fell back to opaque draws an opaque window, as the first one did.
         self.app.rt_mut().transparent = transparent && config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
@@ -154,6 +155,7 @@ impl Host {
         {
             w.native.present = present;
             w.native.prime.stop();
+            w.reset_launch_display();
             w.note_surface_configured();
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
@@ -198,6 +200,7 @@ impl Host {
         let mut config = w.config.clone();
         config.alpha_mode = alpha;
         configure(&surface, gpu, &config)?;
+        self.meter.configured();
         w.surface = Some(surface);
         w.config = config;
         w.surface_ok = true;

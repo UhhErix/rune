@@ -3,7 +3,7 @@ pub(crate) mod accent;
 pub(crate) mod activation;
 pub(crate) mod app_icon;
 pub(crate) mod caret_blink;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, not(target_arch = "wasm32"))))]
 pub(crate) mod cpu_frames;
 pub(crate) mod desktop_settings;
 #[cfg(target_os = "macos")]
@@ -52,6 +52,7 @@ pub(crate) mod scroll_bars;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) mod session_lock;
 pub(crate) mod session_lock_machine;
+pub(crate) mod text_offsets;
 pub(crate) mod text_scale;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) mod wayland;

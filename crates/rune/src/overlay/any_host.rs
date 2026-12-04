@@ -34,6 +34,7 @@ impl AnyHost for OverlayHost {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if self.core.closed || self.core.poll_terminal_gpu_loss(&mut *self.app) { return; }
         self.core.after_hidden_new_turn(&mut *self.app);
+        self.core.after_presented_new_turn();
         self.core.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         self.core.turn_frame.step(frame::TurnEvent::NewEvents);
         #[cfg(target_os = "macos")]
@@ -57,8 +58,20 @@ impl AnyHost for OverlayHost {
         self.core.sync_poll_pace(self.app.rt(), now);
     }
 
+    fn prepare_session_lock_app_wake(&mut self) -> bool {
+        if self.core.wayland_surface != crate::WaylandSurface::SessionLock {
+            return false;
+        }
+        self.core.clear_app_wake();
+        self.staged_requests = Some(std::mem::take(
+            &mut *crate::sync::lock_unpoisoned(&self.core.shared.requests),
+        ));
+        true
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.core.sync(&mut *self.app, event_loop);
+        let staged = self.staged_requests.take();
+        self.core.sync_with_requests(&mut *self.app, event_loop, staged);
     }
 
     fn vanish(&mut self) {
@@ -81,6 +94,7 @@ impl AnyHost for OverlayHost {
         self.core.close_tokens();
         self.app.close_updates();
         self.core.close_after_hidden(&mut *self.app);
+        self.core.close_after_presented(&mut *self.app);
     }
 
     #[cfg(target_os = "macos")]
@@ -120,7 +134,8 @@ impl AnyHost for OverlayHost {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
-        if matches!(event, WakeEvent::App(_)) {
+        let staged = self.staged_requests.take();
+        if matches!(event, WakeEvent::App(_)) && staged.is_none() {
             self.core.clear_app_wake();
         }
         if self.core.shared.is_closed() {
@@ -130,6 +145,7 @@ impl AnyHost for OverlayHost {
         if self.core.poll_terminal_gpu_loss(&mut *self.app) {
             self.core.close_tokens();
             self.core.close_after_hidden(&mut *self.app);
+            self.core.close_after_presented(&mut *self.app);
             return;
         }
         self.core.meter.waited();
@@ -152,7 +168,7 @@ impl AnyHost for OverlayHost {
             }
         }
         if let WakeEvent::App(_) = event {
-            self.core.sync(&mut *self.app, event_loop);
+            self.core.sync_with_requests(&mut *self.app, event_loop, staged);
         }
     }
 
@@ -524,6 +540,7 @@ impl AnyHost for OverlayHost {
         core.drag_ends_due(app);
         // A fading-out overlay takes no input; it only draws its exit.
         if !core.presence.shown() {
+            core.poll_after_presented(app);
             core.hidden_input(app);
             #[cfg(target_os = "windows")]
             let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
@@ -563,6 +580,7 @@ impl AnyHost for OverlayHost {
             }
         }
         core.flush_files(app);
+        core.poll_after_presented(app);
         #[cfg(target_os = "windows")]
         let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
         #[cfg(not(target_os = "windows"))]
@@ -573,7 +591,10 @@ impl AnyHost for OverlayHost {
         }
         core.poll_activation_tokens(crate::time::now());
         core.apply_cursor(app.rt());
-        core.a11y_turn(app.rt_mut()) || more
+        let a11y = core.a11y_turn(app.rt_mut());
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        core.sync_layer_secure_focus(app.rt());
+        a11y || more
     }
 
     fn has_live_wayland_layer(&self) -> bool {
@@ -582,7 +603,8 @@ impl AnyHost for OverlayHost {
             || self.core.has_live_pending_layer()
             || self.core.has_live_wayland_backdrop_watch()
             || self.core.has_live_wayland_hide_sync()
-            || self.core.has_live_wayland_activation_tokens();
+            || self.core.has_live_wayland_activation_tokens()
+            || self.core.has_live_wayland_present();
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
     }
@@ -593,7 +615,8 @@ impl AnyHost for OverlayHost {
             || self.core.has_pending_layer_events()
             || self.core.has_pending_wayland_backdrop_events()
             || self.core.has_pending_wayland_hide_sync_events()
-            || self.core.has_pending_wayland_activation_token_events();
+            || self.core.has_pending_wayland_activation_token_events()
+            || self.core.has_pending_wayland_present_events();
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
     }
@@ -644,6 +667,9 @@ impl PendingOverlay for OverlayHost {
     fn inherit_trackpad_momentum(&mut self, on: bool) {
         OverlayHost::inherit_trackpad_momentum(self, on);
     }
+    fn inherit_in_window_popup_menus(&mut self, enabled: bool) {
+        OverlayHost::inherit_in_window_popup_menus(self, enabled);
+    }
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects) {
         OverlayHost::set_prewarm_effects(self, effects);
     }
@@ -669,6 +695,10 @@ impl PendingOverlay for OverlayHost {
     #[cfg(test)]
     fn trackpad_momentum(&self) -> bool {
         self.app.rt().trackpad_momentum()
+    }
+    #[cfg(test)]
+    fn in_window_popup_menus(&self) -> bool {
+        self.app.rt().in_window_popup_menus()
     }
     #[cfg(test)]
     fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>> {

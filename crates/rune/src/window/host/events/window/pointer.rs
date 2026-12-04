@@ -331,7 +331,13 @@ impl Host {
         }
         let win = self.win.as_ref()?;
         let click_through = self.native_handle.native.click_through.load(std::sync::atomic::Ordering::Acquire);
-        let visible = self.life.shown() && !win.is_minimized_native() && !click_through;
+        let concealed = self.native_handle.native.concealed.load(std::sync::atomic::Ordering::Acquire);
+        let visible = crate::window::app_drag::drag_target_visible(
+            self.life.shown(),
+            win.is_minimized_native(),
+            click_through,
+            concealed,
+        );
         let contains_point = visible && self.app.rt().window_point_from_screen(sx, sy).is_some();
         Some(crate::window::app_drag::DragTargetCandidate {
             slot,
@@ -349,7 +355,13 @@ impl Host {
         release: bool,
     ) -> bool {
         let click_through = self.native_handle.native.click_through.load(std::sync::atomic::Ordering::Acquire);
-        if !self.life.shown() || click_through || self.win.as_ref().is_none_or(Win::is_minimized_native) {
+        let concealed = self.native_handle.native.concealed.load(std::sync::atomic::Ordering::Acquire);
+        if !crate::window::app_drag::drag_target_visible(
+            self.life.shown(),
+            self.win.as_ref().is_none_or(Win::is_minimized_native),
+            click_through,
+            concealed,
+        ) {
             return false;
         }
         if let Some((ox, oy)) = self.app.rt().window_point_from_screen(sx, sy) {
@@ -365,7 +377,7 @@ impl Host {
     }
 
     pub(in crate::window) fn host_clear_cross_window_app_drag_hover(&mut self) {
-        if self.app.rt().has_app_drag_hover() {
+        if self.app.rt().has_app_drag_hover() || self.app.rt().drag_edge_scroll_active() {
             self.app.rt_mut().pointer_leave();
             if let Some(w) = self.shown_win() { w.request_redraw(); }
         }

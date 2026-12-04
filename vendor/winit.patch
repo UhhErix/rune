@@ -5170,11 +5170,13 @@ index 67aac5c..500b896 100644
          keysyms::Alt_L => NamedKey::Alt,
          keysyms::Alt_R => NamedKey::Alt,
          keysyms::Super_L => NamedKey::Super,
+warning: in the working copy of 'a/src/platform_impl/linux/common/xkb/state.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'b/src/platform_impl/linux/common/xkb/state.rs', LF will be replaced by CRLF the next time Git touches it
 diff --git a/src/platform_impl/linux/common/xkb/state.rs b/src/platform_impl/linux/common/xkb/state.rs
-index 27c055a..b1704f2 100644
+index 27c055a..0927eb6 100644
 --- a/src/platform_impl/linux/common/xkb/state.rs
 +++ b/src/platform_impl/linux/common/xkb/state.rs
-@@ -15,17 +15,102 @@ use crate::platform_impl::common::xkb::keymap::XkbKeymap;
+@@ -15,17 +15,108 @@ use crate::platform_impl::common::xkb::keymap::XkbKeymap;
  use crate::platform_impl::common::xkb::XKBXH;
  use crate::platform_impl::common::xkb::{make_string_with, XKBH};
  
@@ -5184,12 +5186,14 @@ index 27c055a..b1704f2 100644
 +    super_mod: xkb::xkb_mod_mask_t,
 +    hyper: xkb::xkb_mod_mask_t,
 +    meta: xkb::xkb_mod_mask_t,
++    alt_graph: xkb::xkb_mod_mask_t,
++    scroll_lock: xkb::xkb_mod_mask_t,
 +}
 +
 +impl ResolvedModMasks {
 +    fn from_keymap(keymap: &XkbKeymap) -> Self {
 +        let probe = unsafe { (XKBH.xkb_state_new)(keymap.as_ptr()) };
-+        let mut mask_for = |name: &[u8]| -> Option<xkb::xkb_mod_mask_t> {
++        let mask_for = |name: &[u8]| -> Option<xkb::xkb_mod_mask_t> {
 +            let idx =
 +                unsafe { (XKBH.xkb_keymap_mod_get_index)(keymap.as_ptr(), name.as_ptr() as *const c_char) };
 +            if idx == xkb::XKB_MOD_INVALID {
@@ -5201,37 +5205,30 @@ index 27c055a..b1704f2 100644
 +            if probe.is_null() {
 +                return None;
 +            }
-+            let active_with = |depressed: u32| -> bool {
-+                unsafe {
-+                    (XKBH.xkb_state_update_mask)(probe, depressed, 0, 0, 0, 0, 0);
-+                    (XKBH.xkb_state_mod_index_is_active)(
-+                        probe,
-+                        idx,
-+                        xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
-+                    ) > 0
-+                }
++            let Some(vmod_bit) = 1u32.checked_shl(idx) else {
++                return Some(0);
 +            };
-+            let mut mask = 0u32;
-+            for bit in 0..8u32 {
-+                if active_with(1u32 << bit) {
-+                    mask |= 1u32 << bit;
-+                }
-+            }
-+            if mask == 0 && active_with(0xff) {
-+                for bit in 0..8u32 {
-+                    if !active_with(0xff & !(1u32 << bit)) {
-+                        mask |= 1u32 << bit;
-+                    }
-+                }
-+            }
-+            Some(mask)
++            // Probe forward: depress the virtual modifier's own bit and read back its
++            // effective real-modifier mask. Works on every libxkbcommon release (1.5–1.7
++            // return 0 from xkb_state_mod_index_is_active for every virtual modifier).
++            let effective = unsafe {
++                (XKBH.xkb_state_update_mask)(probe, vmod_bit, 0, 0, 0, 0, 0);
++                (XKBH.xkb_state_serialize_mods)(
++                    probe,
++                    xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
++                )
++            };
++            Some(effective & 0xff)
 +        };
 +        let raw_alt = mask_for(b"Alt\0");
 +        let raw_super = mask_for(b"Super\0");
 +        let raw_hyper = mask_for(b"Hyper\0");
 +        let raw_meta = mask_for(b"Meta\0");
++        let raw_level3 = mask_for(b"LevelThree\0");
++        let raw_scroll_lock = mask_for(b"ScrollLock\0");
 +        let mod1 = mask_for(xkb::XKB_MOD_NAME_ALT).unwrap_or(0);
 +        let mod4 = mask_for(xkb::XKB_MOD_NAME_LOGO).unwrap_or(0);
++        let mod5 = mask_for(b"Mod5\0").unwrap_or(0);
 +        if !probe.is_null() {
 +            unsafe { (XKBH.xkb_state_unref)(probe) };
 +        }
@@ -5253,7 +5250,18 @@ index 27c055a..b1704f2 100644
 +        };
 +        let hyper = raw_hyper.unwrap_or(0) & !super_mod & !alt;
 +        let meta = raw_meta.unwrap_or(0) & !alt & !super_mod & !hyper;
-+        Self { alt, super_mod, hyper, meta }
++        let alt_graph = match raw_level3 {
++            Some(m) => m,
++            None => {
++                if mod5 != 0 && (raw_hyper == Some(mod5) || raw_meta == Some(mod5)) {
++                    0
++                } else {
++                    mod5
++                }
++            }
++        };
++        let scroll_lock = raw_scroll_lock.unwrap_or(0);
++        Self { alt, super_mod, hyper, meta, alt_graph, scroll_lock }
 +    }
 +
 +    #[inline]
@@ -5278,7 +5286,7 @@ index 27c055a..b1704f2 100644
      }
  
      #[cfg(x11_platform)]
-@@ -34,12 +119,13 @@ impl XkbState {
+@@ -34,12 +125,13 @@ impl XkbState {
              (XKBXH.xkb_x11_state_new_from_device)(keymap.as_ptr(), xcb, keymap._core_keyboard_id)
          };
          let state = NonNull::new(state)?;
@@ -5295,7 +5303,7 @@ index 27c055a..b1704f2 100644
          this.reload_modifiers();
          this
      }
-@@ -125,23 +211,42 @@ impl XkbState {
+@@ -125,12 +217,22 @@ impl XkbState {
  
      /// Reload the modifiers.
      fn reload_modifiers(&mut self) {
@@ -5315,35 +5323,12 @@ index 27c055a..b1704f2 100644
 +        self.modifiers.hyper = ResolvedModMasks::active(self.mod_masks.hyper, effective);
 +        self.modifiers.meta = ResolvedModMasks::active(self.mod_masks.meta, effective);
          self.modifiers.num_lock = self.mod_name_is_active(xkb::XKB_MOD_NAME_NUM);
-+        self.modifiers.scroll_lock = self.mod_name_is_active(b"ScrollLock\0");
-+        self.modifiers.alt_graph = self
-+            .mod_name_active_state(b"LevelThree\0")
-+            .unwrap_or_else(|| self.mod_name_is_active(b"Mod5\0"));
++        self.modifiers.scroll_lock = ResolvedModMasks::active(self.mod_masks.scroll_lock, effective);
++        self.modifiers.alt_graph = ResolvedModMasks::active(self.mod_masks.alt_graph, effective);
      }
  
      /// Check if the modifier is active within xkb.
-     fn mod_name_is_active(&mut self, name: &[u8]) -> bool {
--        unsafe {
-+        self.mod_name_active_state(name).unwrap_or(false)
-+    }
-+
-+    /// Check if the modifier is active within xkb, returning `None` if the keymap does not
-+    /// define `name`.
-+    fn mod_name_active_state(&mut self, name: &[u8]) -> Option<bool> {
-+        let active = unsafe {
-             (XKBH.xkb_state_mod_name_is_active)(
-                 self.state.as_ptr(),
-                 name.as_ptr() as *const c_char,
-                 xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
--            ) > 0
--        }
-+            )
-+        };
-+        if active < 0 { None } else { Some(active > 0) }
-     }
- }
- 
-@@ -175,6 +280,14 @@ pub struct ModifiersState {
+@@ -175,6 +277,14 @@ pub struct ModifiersState {
      pub logo: bool,
      /// The "Num lock" key
      pub num_lock: bool,
@@ -5358,7 +5343,7 @@ index 27c055a..b1704f2 100644
  }
  
  impl From<ModifiersState> for crate::keyboard::ModifiersState {
-@@ -184,6 +297,12 @@ impl From<ModifiersState> for crate::keyboard::ModifiersState {
+@@ -184,6 +294,12 @@ impl From<ModifiersState> for crate::keyboard::ModifiersState {
          to_mods.set(crate::keyboard::ModifiersState::CONTROL, mods.ctrl);
          to_mods.set(crate::keyboard::ModifiersState::ALT, mods.alt);
          to_mods.set(crate::keyboard::ModifiersState::SUPER, mods.logo);
@@ -5865,3 +5850,314 @@ index 0000000..dcb6330
 +        assert_eq!(swipe_button(-0.8, 0.2, PHASE_NONE), Some(MouseButton::Forward));
 +    }
 +}
+diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
+index 0450f5e2f..0aefd4de5 100644
+--- a/src/platform_impl/macos/view.rs
++++ b/src/platform_impl/macos/view.rs
+@@ -395,8 +395,7 @@ declare_class!(
+         }
+ 
+         #[method(insertText:replacementRange:)]
+-        fn insert_text(&self, string: &NSObject, _replacement_range: NSRange) {
+-            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
++        fn insert_text(&self, string: &NSObject, replacement_range: NSRange) {
+             trace_scope!("insertText:replacementRange:");
+ 
+             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
+@@ -411,15 +410,34 @@ declare_class!(
+             };
+ 
+             // Rune: clear marked text immediately on commit as required by `NSTextInputClient`,
+-            // and let `MacosIme` forward a follow-up `insertText:` (e.g. Space ending a Telex word
+-            // or punctuation after a Korean syllable) in the same `keyDown:`.
++            // commit direct inserts outside `keyDown:` (Emoji & Symbols picker, dictation),
++            // honor `replacement_range` when committing, and let `MacosIme` forward a follow-up
++            // `insertText:` (e.g. Space ending a Telex word or punctuation after a Korean syllable)
++            // in the same `keyDown:`.
+             let has_marked_text = unsafe { self.hasMarkedText() };
+-            if self.with_ime(|ime| ime.insert_text(has_marked_text, &string))
+-                == InsertTextAction::CommitMarked
++            let action = self.with_ime(|ime| ime.insert_text(has_marked_text, &string));
++            if matches!(action, InsertTextAction::CommitMarked | InsertTextAction::CommitDirect)
++                && replacement_range.location != NSNotFound as NSUInteger
+             {
+-                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+-                self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+-                self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
++                super::ime_text::TEXT.with_borrow(|t| if let Some((text, _)) = t {
++                    let a = super::ime_text::byte_of(text, replacement_range.location);
++                    let b = super::ime_text::byte_of(
++                        text,
++                        replacement_range.location.saturating_add(replacement_range.length),
++                    );
++                    super::ime_text::REPLACEMENT.with_borrow_mut(|r| *r = Some(a..b));
++                });
++            }
++            match action {
++                InsertTextAction::CommitMarked => {
++                    *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
++                    self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
++                    self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
++                },
++                InsertTextAction::CommitDirect => {
++                    self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
++                },
++                InsertTextAction::None => {},
+             }
+         }
+ 
+diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs
+index 9a339d990..b7285c3b6 100644
+--- a/src/platform_impl/macos_ime.rs
++++ b/src/platform_impl/macos_ime.rs
+@@ -22,9 +22,14 @@ pub(crate) enum ImeState {
+ /// Phase within a single `keyDown:` -> `interpretKeyEvents:` call.
+ #[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+ enum KeyDownPhase {
++    /// Outside `keyDown:` (e.g. Emoji & Symbols picker, dictation, press-and-hold popover click,
++    /// or another external `NSTextInputClient` insert).
+     #[default]
+     Idle,
+ 
++    /// Inside `keyDown:` -> `interpretKeyEvents:`, before any marked-text commit.
++    Active,
++
+     /// Marked text was committed via `insertText:replacementRange:` during this `keyDown:`.
+     /// Stays set even if `unmarkText` or empty `setMarkedText:` subsequently transitions
+     /// `ImeState` to `Ground` within the same `interpretKeyEvents:` call.
+@@ -36,6 +41,9 @@ enum KeyDownPhase {
+ pub(crate) enum InsertTextAction {
+     /// Commit the marked text: clear `marked_text`, emit empty `Ime::Preedit`, emit `Ime::Commit`.
+     CommitMarked,
++    /// Commit directly inserted text outside `keyDown:` with no marked text (for example from
++    /// the Emoji & Symbols picker or dictation): emit `Ime::Commit` without changing IME state.
++    CommitDirect,
+     /// Do not emit an IME event; any follow-up key forwarding is recorded on the state machine.
+     None,
+ }
+@@ -85,7 +93,7 @@ impl MacosIme {
+     /// Called at the start of `keyDown:` before `interpretKeyEvents:`.
+     /// Returns the `ImeState` prior to `interpretKeyEvents:`.
+     pub(crate) fn begin_key_down(&mut self) -> ImeState {
+-        self.key_down_phase = KeyDownPhase::Idle;
++        self.key_down_phase = KeyDownPhase::Active;
+         self.forward_key_to_app = false;
+         self.state
+     }
+@@ -120,19 +128,40 @@ impl MacosIme {
+ 
+     /// Called from `insertText:replacementRange:` before clearing `marked_text`.
+     pub(crate) fn insert_text(&mut self, has_marked_text: bool, text: &str) -> InsertTextAction {
+-        let is_control = text.chars().next().is_some_and(|c| c.is_control());
++        let has_control = text.chars().any(char::is_control);
+ 
+-        if has_marked_text && self.is_enabled() && !is_control {
+-            self.state = ImeState::Committed;
+-            self.key_down_phase = KeyDownPhase::Committed;
++        if has_marked_text && self.is_enabled() && !has_control {
++            if self.key_down_phase == KeyDownPhase::Idle {
++                // External commit outside `keyDown:` (for example clicking a candidate or picking
++                // an emoji while marked text is active): return directly to `Ground` so the next
++                // `keyDown:` is not treated as part of this commit and swallowed.
++                self.state = ImeState::Ground;
++            } else {
++                self.state = ImeState::Committed;
++                self.key_down_phase = KeyDownPhase::Committed;
++            }
+             return InsertTextAction::CommitMarked;
+         }
+ 
++        // Outside `keyDown:` with no marked text (Emoji & Symbols picker, dictation,
++        // press-and-hold popover click, text services): commit non-empty, non-control text
++        // directly without perturbing IME state or the next keypress.
++        if self.key_down_phase == KeyDownPhase::Idle
++            && !has_marked_text
++            && !text.is_empty()
++            && !has_control
++        {
++            if self.state == ImeState::Committed {
++                self.state = ImeState::Ground;
++            }
++            return InsertTextAction::CommitDirect;
++        }
++
+         // After committing marked text in the same `keyDown:`, a follow-up `insertText:` with
+         // non-empty, non-control text (such as Space ending a Vietnamese Telex word, or ASCII
+         // punctuation/digits after a Korean syllable) means the input method committed the
+         // preedit and let AppKit deliver the triggering key. Forward it as `KeyboardInput`.
+-        if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !is_control {
++        if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !has_control {
+             self.forward_key_to_app = true;
+         }
+ 
+@@ -145,7 +174,9 @@ impl MacosIme {
+             return;
+         }
+ 
+-        self.forward_key_to_app = true;
++        if self.key_down_phase != KeyDownPhase::Idle {
++            self.forward_key_to_app = true;
++        }
+ 
+         if has_marked_text && self.state == ImeState::Preedit {
+             // Leave preedit so that we also report the key-up for this key.
+@@ -220,11 +251,16 @@ mod tests {
+         }
+ 
+         fn insert_text(&mut self, text: &str) {
+-            let action = self.ime.insert_text(self.has_marked(), text);
+-            if action == InsertTextAction::CommitMarked {
+-                self.marked.clear();
+-                self.events.push("preedit:".to_owned());
+-                self.events.push(format!("commit:{text}"));
++            match self.ime.insert_text(self.has_marked(), text) {
++                InsertTextAction::CommitMarked => {
++                    self.marked.clear();
++                    self.events.push("preedit:".to_owned());
++                    self.events.push(format!("commit:{text}"));
++                },
++                InsertTextAction::CommitDirect => {
++                    self.events.push(format!("commit:{text}"));
++                },
++                InsertTextAction::None => {},
+             }
+         }
+ 
+@@ -582,14 +618,15 @@ mod tests {
+         h.key_down("x", |h| h.insert_text("x"));
+         assert_eq!(h.events, vec!["disabled", "key_down:x"]);
+ 
+-        // External insertText: commit outside keyDown: clears marked text; next key disables IME.
++        // External insertText: commit outside keyDown: clears marked text and returns to Ground;
++        // next key disables IME.
+         h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+         h.key_down("k", |h| h.set_marked_text("か"));
+         h.events.clear();
+         h.set_input_source("com.apple.keylayout.ABC");
+         h.insert_text("蚊");
+         assert_eq!(h.events, vec!["preedit:", "commit:蚊"]);
+-        assert_eq!(h.ime.state(), ImeState::Committed);
++        assert_eq!(h.ime.state(), ImeState::Ground);
+         assert!(!h.has_marked());
+         h.events.clear();
+ 
+@@ -629,4 +666,82 @@ mod tests {
+         h.key_down("z", |h| h.insert_text("z"));
+         assert_eq!(h.events, vec!["disabled", "key_down:z"]);
+     }
++
++    #[test]
++    fn external_insert_without_marked_text_commits_emoji_and_keeps_next_key_normal() {
++        let mut h = Harness::default();
++        assert_eq!(h.ime.state(), ImeState::Disabled);
++
++        // Emoji & Symbols picker calls insertText: outside keyDown: with no marked text.
++        // Cover single-scalar emoji, skin-tone modifier, VS16 sequence, ZWJ family, flag tags,
++        // and non-emoji symbols.
++        for sample in ["👍", "👍🏽", "❤️", "👨‍👩‍👧", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "⌘", "→"] {
++            h.events.clear();
++            h.insert_text(sample);
++            assert_eq!(h.events, vec![format!("commit:{sample}")], "sample {sample:?}");
++            assert_eq!(h.ime.state(), ImeState::Disabled);
++        }
++
++        // Empty and control strings outside keyDown: are ignored and emit nothing.
++        h.events.clear();
++        for ignored in ["", "\r", "\n", "\t", "\u{1b}", "\u{7f}", "\0", "👍\n"] {
++            assert_eq!(h.ime.insert_text(false, ignored), InsertTextAction::None, "{ignored:?}");
++        }
++        assert!(h.events.is_empty());
++
++        // Plain typing immediately after a picker insert still arrives once as KeyboardInput
++        // (never double-committed and never swallowed), with its matching keyUp.
++        h.key_down("a", |h| h.insert_text("a"));
++        h.key_up("a");
++        assert_eq!(h.events, vec!["key_down:a", "key_up:a"]);
++        assert_eq!(h.ime.state(), ImeState::Disabled);
++
++        // Dead keys and CJK composition still work normally after picker inserts, and picking
++        // another emoji in Ground leaves Ground intact without disturbing the next key.
++        h.events.clear();
++        h.key_down("Opt+E", |h| h.set_marked_text("´"));
++        h.key_down("e", |h| h.insert_text("é"));
++        h.key_up("e");
++        assert_eq!(h.events, vec!["enabled", "preedit:´", "preedit:", "commit:é", "key_up:e"]);
++        assert_eq!(h.ime.state(), ImeState::Ground);
++
++        h.events.clear();
++        h.insert_text("👍");
++        assert_eq!(h.events, vec!["commit:👍"]);
++        assert_eq!(h.ime.state(), ImeState::Ground);
++
++        h.events.clear();
++        h.key_down("b", |h| h.insert_text("b"));
++        h.key_up("b");
++        assert_eq!(h.events, vec!["key_down:b", "key_up:b"]);
++    }
++
++    #[test]
++    fn external_commit_with_marked_text_and_in_key_down_insert_behave_cleanly() {
++        let mut h = Harness::default();
++
++        // Inside keyDown:, insertText: without marked text must never direct-commit (otherwise
++        // normal keys would commit twice: once via Ime::Commit and once via KeyboardInput).
++        h.key_down("a", |h| {
++            assert_eq!(h.ime.insert_text(false, "a"), InsertTextAction::None);
++            assert_eq!(h.ime.insert_text(false, "👍"), InsertTextAction::None);
++        });
++        assert_eq!(h.events, vec!["key_down:a"]);
++
++        // External insertText: while marked text is active (e.g. clicking an emoji or candidate
++        // without changing input source) commits marked text, returns to Ground, and must not
++        // swallow the very next keyDown:.
++        h.events.clear();
++        h.key_down("Opt+E", |h| h.set_marked_text("´"));
++        h.events.clear();
++        h.insert_text("👍");
++        assert_eq!(h.events, vec!["preedit:", "commit:👍"]);
++        assert!(!h.has_marked());
++        assert_eq!(h.ime.state(), ImeState::Ground);
++
++        h.events.clear();
++        h.key_down("x", |h| h.insert_text("x"));
++        h.key_up("x");
++        assert_eq!(h.events, vec!["key_down:x", "key_up:x"]);
++    }
+ }
+diff --git a/src/platform/macos.rs b/src/platform/macos.rs
+index b34708fbd..a67043572 100644
+--- a/src/platform/macos.rs
++++ b/src/platform/macos.rs
+@@ -428,10 +428,11 @@ pub trait EventLoopBuilderExtMacOS {
+     /// ```
+     fn with_default_menu(&mut self, enable: bool) -> &mut Self;
+ 
+-    /// Used to prevent the application from automatically activating when launched if
+-    /// another application is already active.
++    /// Used to prevent the application from automatically activating when launched.
+     ///
+     /// The default behavior is to ignore other applications and activate when launched.
++    /// When set to `false`, `applicationDidFinishLaunching:` skips both
++    /// `window_activation_hack` and `activateIgnoringOtherApps:`.
+     fn with_activate_ignoring_other_apps(&mut self, ignore: bool) -> &mut Self;
+ 
+     /// Whether a bundled app with no activation policy of its own gets `NewEvents(Init)` and
+diff --git a/src/platform_impl/macos/app_state.rs b/src/platform_impl/macos/app_state.rs
+index b65f38187..628959d6e 100644
+--- a/src/platform_impl/macos/app_state.rs
++++ b/src/platform_impl/macos/app_state.rs
+@@ -172,9 +172,11 @@ impl ApplicationDelegate {
+             }
+         }
+ 
+-        window_activation_hack(&app);
+-        #[allow(deprecated)]
+-        app.activateIgnoringOtherApps(self.ivars().activate_ignoring_other_apps);
++        if self.ivars().activate_ignoring_other_apps {
++            window_activation_hack(&app);
++            #[allow(deprecated)]
++            app.activateIgnoringOtherApps(true);
++        }
+ 
+         // `will_finish_launching` did the rest already.
+         if !self.ivars().init_dispatched.get() {

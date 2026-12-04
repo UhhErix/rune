@@ -271,6 +271,7 @@ impl RuntimeCore {
         self.fire_hover_delays();
         self.fire_press_repeat();
         self.fire_edge_scroll();
+        self.fire_drag_edge_scroll();
         self.fire_autoscroll();
         self.fire_touch_hold(app);
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
@@ -410,6 +411,7 @@ impl RuntimeCore {
         self.release_files();
         self.schedule_wakes(tx.wakes.drain(..));
         if self.edit.caret_watch && self.caret_moved(None) { self.commit.dirty = true; }
+        if self.app_drag_view_dirty() { self.commit.dirty = true; }
         let read_moved = self.layout_reads_moved();
         self.commit.set_read_moved(read_moved);
         if self.tree.has_pixel_aspect && self.pixel_aspect_changed() { self.commit.relayout = true; }
@@ -541,11 +543,15 @@ impl RuntimeCore {
             for event in trace.events { self.trace_event(event); }
             for (name, kind, value) in trace.channels { self.trace_channel(name, kind, value); }
         }
+        self.sync_app_drag_preview(app, self.commit.commits != commits0);
         let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
+        }
+        if self.text_epoch_behind() {
+            self.commit.relayout = true;
         }
         self.stats.shaped = self.text.shaped - shaped0;
         let filling = self.virtual_filling();

@@ -133,6 +133,7 @@ pub use headless::RovingFocus;
 pub use headless::RovingOutcome;
 pub use image_zoom::ImageZoom;
 pub use image_zoom::Preview;
+pub use image_zoom::PreviewFrame;
 pub use image_zoom::Stage;
 pub use image_zoom::StageZoom;
 #[cfg(feature = "markdown")]
@@ -218,6 +219,7 @@ pub use shell::WindowTitlebar;
 pub use sortable::AutoScrollConfig;
 pub use sortable::AutoScrollStep;
 pub use sortable::KeyboardStep;
+pub use sortable::SortableDragPresentation;
 pub use sortable::SortableEffect;
 pub use sortable::SortableEvent;
 pub use sortable::SortableGroup;

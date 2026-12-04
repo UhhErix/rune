@@ -111,8 +111,36 @@ enum SkipMode {
     ExtraQuotes { start: usize, open: usize },
 }
 
+impl SkipMode {
+    /// The source offset the skipped region began at.
+    fn start(&self) -> usize {
+        match self {
+            SkipMode::SiblingLists { start, .. } | SkipMode::ExtraQuotes { start, .. } => *start,
+        }
+    }
+
+    /// Counts a matching open or close; true once the region's outermost container closed.
+    fn advance(&mut self, event: &Event) -> bool {
+        match (self, event) {
+            (SkipMode::SiblingLists { open, .. }, Event::Start(Tag::List(_)))
+            | (SkipMode::ExtraQuotes { open, .. }, Event::Start(Tag::BlockQuote(_))) => {
+                *open += 1;
+                false
+            }
+            (SkipMode::SiblingLists { open, .. }, Event::End(TagEnd::List(_)))
+            | (SkipMode::ExtraQuotes { open, .. }, Event::End(TagEnd::BlockQuote(_))) => {
+                *open = open.saturating_sub(1);
+                *open == 0
+            }
+            _ => false,
+        }
+    }
+}
+
 /// [`parse_doc_with`], and what the source ends inside.
 pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (ParsedDoc, Tail) {
+    #[cfg(test)]
+    PARSED_BYTES.with(|n| n.set(n.get() + src.len()));
     let mut b = Builder::new(autolink);
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     #[cfg(feature = "math")]
@@ -125,30 +153,12 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
     let mut skip: Option<SkipMode> = None;
     while let Some((ev, range)) = events.next() {
         if let Some(mode) = &mut skip {
-            match (mode, &ev) {
-                (SkipMode::SiblingLists { open, .. }, Event::Start(Tag::List(_))) => *open += 1,
-                (SkipMode::SiblingLists { start, open }, Event::End(TagEnd::List(_))) => {
-                    *open -= 1;
-                    if *open == 0 {
-                        let (cs, ce) = (*start, range.end);
-                        skip = None;
-                        b.past_bound_items = 0;
-                        b.tail = Tail::None;
-                        b.emit_deep_tail(src, cs..ce);
-                    }
-                }
-                (SkipMode::ExtraQuotes { open, .. }, Event::Start(Tag::BlockQuote(_))) => *open += 1,
-                (SkipMode::ExtraQuotes { start, open }, Event::End(TagEnd::BlockQuote(_))) => {
-                    *open -= 1;
-                    if *open == 0 {
-                        let (cs, ce) = (*start, range.end);
-                        skip = None;
-                        b.past_bound_items = 0;
-                        b.tail = Tail::None;
-                        b.emit_deep_tail(src, cs..ce);
-                    }
-                }
-                _ => {}
+            if mode.advance(&ev) {
+                let cs = mode.start();
+                skip = None;
+                b.past_bound_items = 0;
+                b.tail = Tail::None;
+                b.emit_deep_tail(src, cs..range.end);
             }
             continue;
         }
@@ -523,6 +533,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
 #[cfg(test)]
 thread_local! {
     static BACKWARD_SCAN_STEPS: Cell<usize> = const { Cell::new(0) };
+    pub(in crate::markdown) static PARSED_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]

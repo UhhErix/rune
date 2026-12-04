@@ -1,5 +1,5 @@
 //! Content-addressed image decoding, embedded RGB ICC-to-sRGB colour management, linear-light mip
-//! generation, dynamic pixel buffers (`pixels`), SVG and AVIF codecs, OS app icon rasterization
+//! generation, dynamic pixel buffers (`pixels`), SVG, AVIF and JPEG XL codecs, OS app icon rasterization
 //! and surface placement math. Decode, ICC conversion and mip generation run off the UI thread on
 //! shared decoder workers, never in a view or a render frame. Apps normally reach this crate
 //! through `rune` (`rune::image`, `rune::Pixels`).
@@ -27,6 +27,7 @@ mod icc;
 #[cfg(test)]
 mod icc_tests;
 mod image;
+mod jxl;
 mod limits;
 #[cfg(test)]
 mod mip_tests;
@@ -37,6 +38,9 @@ pub mod pixels;
 pub mod place;
 pub mod qr;
 mod readback;
+mod scaled;
+#[cfg(test)]
+mod scaled_tests;
 mod shelf;
 mod slots;
 mod svg;
@@ -45,6 +49,7 @@ mod tests;
 
 pub use app_icon::app_icon_rgba;
 pub use cache::ImageCache;
+pub use cache::RgbaError;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 #[doc(hidden)]
 pub use decode::encode_png;

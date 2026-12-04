@@ -142,14 +142,15 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Fallback handler for a text field's context menu (right-click, Menu key, Shift+F10) on
-    /// platforms where [`crate::popup_menu_supported`] is false (such as Linux).
+    /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
+    /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
+    /// and Windows when opted in via [`Self::in_window_popup_menus`].
     ///
-    /// When set and `!popup_menu_supported()`, Rune hands the ready-built
-    /// [`crate::FieldMenuRequest`] to `f` instead of queuing a native pop-up menu, so the app
-    /// can render it in-window (for example with `rune_kit::Menu`) and answer with
-    /// [`Tx::resolve_field_menu`]. On macOS and Windows (`popup_menu_supported()` is true),
-    /// native field menus continue to open as usual and `f` is not called.
+    /// When active, Rune hands the ready-built [`crate::FieldMenuRequest`] to `f` (taking
+    /// precedence over [`Self::on_popup_menu`] for text fields) instead of queuing a native
+    /// pop-up menu, so the app can render it in-window (for example with `rune_kit::Menu`) and
+    /// answer with [`Tx::resolve_field_menu`]. By default (`in_window_popup_menus(false)`),
+    /// macOS and Windows continue to open native field menus and `f` is not called.
     ///
     /// ```
     /// use rune::{App, AppSpec, FieldMenuRequest, Tx, el};
@@ -446,12 +447,19 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// First-frame readiness, once per native creation. Launcher panels call this while
-    /// hidden, after GPU completion of its cached surface frame. A window that isn't on screen
-    /// (covered, occluded, hidden or on another Space) doesn't wait to draw: this runs at its
-    /// first frame skipped for that, or a second after it opens with no frame at all.
-    /// Headless tooling skips this unless `--realtime` is passed, which runs it after
-    /// the first frame. May queue a show through the supplied handle.
+    /// First-frame readiness, once per native creation.
+    ///
+    /// Runs at the first `AboutToWait` after the launch turn submits the window's first frame
+    /// (or on Windows, in the idle turn right after) — **not** when the first pixels reach the
+    /// display. To run code once a frame is actually confirmed on screen by the compositor or
+    /// display system, use [`Tx::after_presented`](crate::Tx::after_presented) or
+    /// [`App::on_frame_presented`](Self::on_frame_presented).
+    ///
+    /// Launcher panels call this while hidden, after GPU completion of their cached surface
+    /// frame. A window that isn't on screen (covered, occluded, hidden or on another Space)
+    /// doesn't wait to draw: this runs at its first frame skipped for that, or a second after it
+    /// opens with no frame at all. Headless tooling skips this unless `--realtime` is passed,
+    /// which runs it after the first frame. May queue a show through the supplied handle.
     pub fn on_ready(mut self, f: impl FnMut(&crate::WindowHandle) + 'static) -> Self {
         self.on_ready = Some(Box::new(f));
         self

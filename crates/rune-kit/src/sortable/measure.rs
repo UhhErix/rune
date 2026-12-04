@@ -1,7 +1,9 @@
-//! Live rect & scroll-offset registry for [`SortableList`](super::SortableList).
+//! Live rect, scroll-offset, and floating ghost offset registry for
+//! [`SortableList`](super::SortableList).
 //!
-//! Uses [`El::drawn_rect_into`] and [`El::chain_scroll_offset`] so measured item/header/body
-//! rects and viewport scroll position stay current on every frame with zero extra view rebuilds.
+//! Uses [`El::drawn_rect_into`], [`El::chain_scroll_offset`], and [`El::live_offset`] so measured
+//! item/header/body rects, viewport scroll position, and the floating drag ghost stay current on
+//! every frame with zero extra view rebuilds.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -33,9 +35,17 @@ pub(crate) struct MeasuredGroup {
 /// Shared live measurement handles for one [`SortableList`](super::SortableList).
 pub(crate) struct SortableMeasure {
     viewport_rect: Live<[f32; 4]>,
+    host_rect: Live<[f32; 4]>,
+    ghost_offset: Live<[f32; 2]>,
     scroll_pos: Cell<ScrollPos>,
+    painted_scroll: Cell<[f32; 2]>,
     has_viewport: Cell<bool>,
+    host_is_scrolled: Cell<bool>,
     groups: RefCell<Vec<MeasuredGroup>>,
+    /// Plain-data mirror of `groups` kept between pointer events. Its `id`/`label` strings and
+    /// `Vec` capacities are built once per view build, then only the rects are refreshed in place
+    /// on each frame or pointer move.
+    layout: RefCell<SortableLayout>,
 }
 
 thread_local! {
@@ -55,9 +65,14 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
             .or_insert_with(|| {
                 Rc::new(SortableMeasure {
                     viewport_rect: Live::new([0.0; 4]),
+                    host_rect: Live::new([0.0; 4]),
+                    ghost_offset: Live::new([0.0; 2]),
                     scroll_pos: Cell::new(ScrollPos::default()),
+                    painted_scroll: Cell::new([0.0; 2]),
                     has_viewport: Cell::new(false),
+                    host_is_scrolled: Cell::new(false),
                     groups: RefCell::new(Vec::new()),
+                    layout: RefCell::new(SortableLayout::default()),
                 })
             })
             .clone()
@@ -79,45 +94,135 @@ pub(crate) fn watch_scroll_inner(scroll: El, m: &Rc<SortableMeasure>) -> El {
     m.has_viewport.set(true);
     let rect = m.viewport_rect.clone();
     let shared = m.clone();
-    scroll.drawn_rect_into(&rect).chain_scroll_offset(move |at| shared.scroll_pos.set(at))
+    scroll.drawn_rect_into(&rect).chain_scroll_offset(move |at| {
+        shared.scroll_pos.set(at);
+        shared.painted_scroll.set(at.offset);
+    })
 }
 
 impl SortableMeasure {
+    /// Live drawn rect handle for the ghost's containing element.
+    pub(crate) fn host_rect(&self) -> &Live<[f32; 4]> {
+        &self.host_rect
+    }
+
+    /// Live parent-space `[x, y]` offset handle bound to the floating drag ghost.
+    pub(crate) fn ghost_offset(&self) -> &Live<[f32; 2]> {
+        &self.ghost_offset
+    }
+
+    /// Records whether the ghost's parent element moves with the enclosing scroll container
+    /// (`true` when using an external [`watch_scroll_viewport`], `false` for built-in scrollable
+    /// lists where the ghost sits outside the scroll clip).
+    pub(crate) fn set_host_is_scrolled(&self, scrolled: bool) {
+        self.host_is_scrolled.set(scrolled);
+    }
+
+    /// Updates [`Self::ghost_offset`] from a window-space `[x, y]` top-left position, keeping
+    /// the floating ghost glued to the pointer even during same-frame auto-scroll steps.
+    pub(crate) fn update_ghost_offset(&self, ghost_window_pos: Option<[f32; 2]>) {
+        let Some([gx, gy]) = ghost_window_pos else {
+            return;
+        };
+        if !gx.is_finite() || !gy.is_finite() {
+            return;
+        }
+        let host = self.host_rect.get();
+        let (adj_x, adj_y) = if self.host_is_scrolled.get() {
+            let cur = self.scroll_pos.get().offset;
+            let painted = self.painted_scroll.get();
+            (cur[0] - painted[0], cur[1] - painted[1])
+        } else {
+            (0.0, 0.0)
+        };
+        self.ghost_offset.set([gx - host[0] + adj_x, gy - host[1] + adj_y]);
+    }
+
     /// Replaces the tracked group/item handles for the current view build, seeding each new
     /// `Live<[f32; 4]>` with the previous rect for that key so already-measured rects stay valid
     /// immediately before the next paint completes.
+    ///
+    /// The plain-data mirror is rebuilt in place, so only a view build pays for the `id`/`label`
+    /// strings; pointer moves never reallocate it.
     pub(crate) fn sync_groups(&self, next: Vec<MeasuredGroup>) {
-        let mut prev = self.groups.borrow_mut();
-        let mut old_headers: HashMap<Option<String>, [f32; 4]> = HashMap::new();
-        let mut old_bodies: HashMap<Option<String>, [f32; 4]> = HashMap::new();
-        let mut old_items: HashMap<String, [f32; 4]> = HashMap::new();
+        let mut layout = self.layout.borrow_mut();
 
-        for g in prev.iter() {
-            if let Some(ref hr) = g.header_rect {
-                old_headers.insert(g.id.clone(), hr.get());
-            }
-            old_bodies.insert(g.id.clone(), g.body_rect.get());
-            for it in &g.items {
-                old_items.insert(it.id.clone(), it.rect.get());
-            }
-        }
+        // A rebuild can arrive before any input handler ran `with_snapshot`, so refresh the
+        // mirror from the live handles first: seeding from a stale mirror would reset every rect
+        // to zero or restore pre-scroll rects after a paint.
+        self.refresh_rects(&mut layout);
 
-        for g in &next {
-            if let Some(ref hr) = g.header_rect
-                && let Some(&r) = old_headers.get(&g.id)
-            {
-                hr.set(r);
-            }
-            if let Some(&r) = old_bodies.get(&g.id) {
-                g.body_rect.set(r);
-            }
-            for it in &g.items {
-                if let Some(&r) = old_items.get(&it.id) {
-                    it.rect.set(r);
+        // Unchanged order (every 120 Hz `Lift` drag frame) resolves positionally, O(1) per item
+        // with no allocation; a lookup built on the first positional miss keeps reorders and
+        // insertions O(N) rather than O(N²).
+        {
+            let mut item_rects: Option<HashMap<&str, [f32; 4]>> = None;
+            for (g_idx, g) in next.iter().enumerate() {
+                let positional = layout.groups.get(g_idx).filter(|old| old.id == g.id);
+                let old = positional.or_else(|| layout.groups.iter().find(|old| old.id == g.id));
+                if let Some(old) = old {
+                    if let (Some(hr), Some(r)) = (&g.header_rect, old.header_rect) {
+                        hr.set(r);
+                    }
+                    if let Some(r) = old.body_rect {
+                        g.body_rect.set(r);
+                    }
+                }
+                for (i_idx, it) in g.items.iter().enumerate() {
+                    // An item that moved groups still keeps its measured rect: the same slot
+                    // first, then any item with that id in the previous layout.
+                    let rect = positional
+                        .and_then(|old| old.items.get(i_idx))
+                        .filter(|cand| cand.id == it.id)
+                        .map(|cand| cand.rect)
+                        .or_else(|| {
+                            item_rects
+                                .get_or_insert_with(|| {
+                                    layout
+                                        .groups
+                                        .iter()
+                                        .flat_map(|group| group.items.iter())
+                                        .map(|item| (item.id.as_str(), item.rect))
+                                        .collect()
+                                })
+                                .get(it.id.as_str())
+                                .copied()
+                        });
+                    if let Some(rect) = rect {
+                        it.rect.set(rect);
+                    }
                 }
             }
         }
-        *prev = next;
+
+        rebuild_layout(&mut layout.groups, &next);
+        *self.groups.borrow_mut() = next;
+    }
+
+    /// Copies the live handles' current rects into the plain-data mirror, in place.
+    fn refresh_rects(&self, layout: &mut SortableLayout) {
+        let groups = self.groups.borrow();
+        for (group, measured) in layout.groups.iter_mut().zip(groups.iter()) {
+            group.header_rect = measured.header_rect.as_ref().map(Live::get);
+            group.body_rect = Some(measured.body_rect.get());
+            for (item, measured_item) in group.items.iter_mut().zip(measured.items.iter()) {
+                item.rect = measured_item.rect.get();
+            }
+        }
+    }
+
+    /// Refreshes the cached plain-data layout from the live rect handles and lends it to `f`
+    /// without cloning any `id`/`label` strings or reallocating its vectors.
+    pub(crate) fn with_snapshot<R>(&self, f: impl FnOnce(&SortableLayout) -> R) -> R {
+        let mut layout = self.layout.borrow_mut();
+        self.refresh_rects(&mut layout);
+
+        let pos = self.scroll_pos.get();
+        let vr = self.viewport_rect.get();
+        layout.viewport_rect = (self.has_viewport.get() && vr[3] > 0.0).then_some(vr);
+        layout.scroll_offset = pos.offset[1];
+        layout.max_scroll = pos.max[1];
+        f(&layout)
     }
 
     /// Updates the cached vertical scroll offset immediately after an auto-scroll step, before
@@ -128,19 +233,38 @@ impl SortableMeasure {
         self.scroll_pos.set(pos);
     }
 
-    /// Reads a plain-data [`SortableLayout`] snapshot from the live rect handles.
+    /// Updates the cached horizontal scroll offset immediately after an auto-scroll step, before
+    /// the next paint's `on_scroll_offset` arrives.
+    pub(crate) fn set_scroll_x(&self, x: f32) {
+        let mut pos = self.scroll_pos.get();
+        pos.offset[0] = x;
+        self.scroll_pos.set(pos);
+    }
+
+    /// Current horizontal `(scroll_offset, max_scroll)` for an enclosing `scroll_x` / `scroll_xy`
+    /// container.
+    pub(crate) fn scroll_x_bounds(&self) -> (f32, f32) {
+        let pos = self.scroll_pos.get();
+        (pos.offset[0], pos.max[0])
+    }
+
+    /// Reads a plain-data [`SortableLayout`] snapshot, cloning the cached layout.
+    #[allow(dead_code)]
     pub(crate) fn snapshot(&self) -> SortableLayout {
-        let groups = self
-            .groups
-            .borrow()
-            .iter()
-            .map(|g| SortableGroupLayout {
-                id: g.id.clone(),
-                label: g.label.clone(),
-                header_rect: g.header_rect.as_ref().map(Live::get),
-                body_rect: Some(g.body_rect.get()),
-                collapsed: g.collapsed,
-                items: g
+        self.with_snapshot(|layout| layout.clone())
+    }
+}
+
+fn rebuild_layout(out: &mut Vec<SortableGroupLayout>, next: &[MeasuredGroup]) {
+    for (idx, measured) in next.iter().enumerate() {
+        if idx >= out.len() {
+            out.push(SortableGroupLayout {
+                id: measured.id.clone(),
+                label: measured.label.clone(),
+                header_rect: measured.header_rect.as_ref().map(Live::get),
+                body_rect: Some(measured.body_rect.get()),
+                collapsed: measured.collapsed,
+                items: measured
                     .items
                     .iter()
                     .map(|it| SortableItemLayout {
@@ -149,18 +273,30 @@ impl SortableMeasure {
                         rect: it.rect.get(),
                     })
                     .collect(),
-            })
-            .collect();
-
-        let pos = self.scroll_pos.get();
-        let vr = self.viewport_rect.get();
-        let viewport_rect = (self.has_viewport.get() && vr[3] > 0.0).then_some(vr);
-
-        SortableLayout {
-            groups,
-            viewport_rect,
-            scroll_offset: pos.offset[1],
-            max_scroll: pos.max[1],
+            });
+            continue;
         }
+        let slot = &mut out[idx];
+        slot.id.clone_from(&measured.id);
+        slot.label.clone_from(&measured.label);
+        slot.header_rect = measured.header_rect.as_ref().map(Live::get);
+        slot.body_rect = Some(measured.body_rect.get());
+        slot.collapsed = measured.collapsed;
+        for (item_idx, it) in measured.items.iter().enumerate() {
+            if item_idx >= slot.items.len() {
+                slot.items.push(SortableItemLayout {
+                    id: it.id.clone(),
+                    label: it.label.clone(),
+                    rect: it.rect.get(),
+                });
+                continue;
+            }
+            let item_slot = &mut slot.items[item_idx];
+            item_slot.id.clone_from(&it.id);
+            item_slot.label.clone_from(&it.label);
+            item_slot.rect = it.rect.get();
+        }
+        slot.items.truncate(measured.items.len());
     }
+    out.truncate(next.len());
 }

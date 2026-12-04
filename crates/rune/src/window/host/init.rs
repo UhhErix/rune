@@ -103,7 +103,7 @@ pub(super) struct HostInit {
     pub(super) args: Args,
     pub(super) keep_running: bool,
     pub(super) release_gpu: bool,
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) keyboard_dispatch: crate::KeyboardDispatch,
     pub(super) pointer_dispatch: crate::PointerDispatch,
@@ -186,7 +186,7 @@ impl Host {
         let vsync = app.vsync;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         let cpu_first = app.cpu_first;
         let keyboard_dispatch = app.keyboard_dispatch;
         let pointer_dispatch = app.pointer_dispatch;
@@ -223,6 +223,7 @@ impl Host {
                 wheel_curve: app.runtime.wheel_curve,
                 wheel_line: app.runtime.wheel_line,
                 trackpad_momentum: app.runtime.trackpad_momentum,
+                in_window_popup_menus: app.runtime.in_window_popup_menus,
             },
             app.runtime.emoji_family.clone(),
             prewarm_effects,
@@ -308,7 +309,7 @@ impl Host {
             args,
             keep_running,
             release_gpu,
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
             pointer_dispatch,
@@ -375,7 +376,7 @@ impl Host {
             mut args,
             keep_running,
             release_gpu,
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
             pointer_dispatch,
@@ -412,6 +413,12 @@ impl Host {
             Some(native_handle.key()),
         );
         app.rt_mut().set_subtree_capture_hosted(true);
+        app.rt_mut().host.set_color_scheme(color_scheme);
+        app.rt_mut().host.set_theme_override(match args.theme.as_deref() {
+            Some("light") => Some(crate::ColorScheme::Light),
+            Some("dark") => Some(crate::ColorScheme::Dark),
+            _ => None,
+        });
         app.rt_mut().host.set_resize_anchor(resize_anchor);
         app.rt_mut().host.keep_awake = keep_awake;
         native_handle.seed_keep_awake(keep_awake);
@@ -478,7 +485,7 @@ impl Host {
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(waker.clone());
         let popup = crate::popup_menu::Presenter::new(waker.clone());
-        let file_dialog = crate::file_dialog::Presenter::new(waker);
+        let file_dialog = crate::file_dialog::Presenter::new(waker.clone());
         native_handle.native.click_through.store(options.click_through, std::sync::atomic::Ordering::Release);
         #[cfg(target_os = "windows")]
         {
@@ -536,7 +543,7 @@ impl Host {
             turn: any_host::Turn::Between,
             _incoming: incoming,
             release_gpu,
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
             pointer_dispatch,
@@ -575,6 +582,8 @@ impl Host {
             files: FileDrop::default(),
             clipboard,
             frame_capture,
+            after_presented: Default::default(),
+            wake: waker,
             subtree_readbacks: Default::default(),
             secure_input: Default::default(),
             ime_waits: false,

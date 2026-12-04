@@ -74,6 +74,8 @@ mod backdrop_saturate_tests;
 mod backdrop_tests;
 #[cfg(test)]
 mod external_gpu_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_scaled_tests;
 #[cfg(test)]
 mod image_tests;
 #[cfg(test)]

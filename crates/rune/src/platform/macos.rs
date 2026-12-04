@@ -36,7 +36,7 @@ pub(crate) use pointer::PointerState;
 pub(crate) use presentation::Prewarm;
 #[cfg(test)]
 pub(crate) use surface::layer_occluded;
-pub(crate) use surface::{PresumeShown, flush_while_launching, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, surface_occluded, sync_contents_scale, window_occluded};
+pub(crate) use surface::{PresumeShown, disable_layer_actions, flush_while_launching, has_metal_device, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity, surface_occluded, sync_contents_scale, window_occluded};
 use geometry::{overlay_rect_on, overlay_rect_on_sized, screen_id};
 use pointer::MouseMonitors;
 use presence::Presence;
@@ -272,6 +272,30 @@ pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
     } else {
         w.orderFront(None);
     }
+}
+
+/// Whether `window`'s native `NSWindow` (or adopting `NSPanel`) is currently ordered on screen.
+pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
+    ns_window(window).is_some_and(|w| w.isVisible())
+}
+
+/// Sets `NSWindow.alphaValue` on `window` (or its adopting `NSPanel`). Returns `false` when
+/// `window` has no native `NSWindow`.
+pub(crate) fn set_alpha(window: &winit::window::Window, alpha: f64) -> bool {
+    let Some(w) = ns_window(window) else { return false };
+    w.setAlphaValue(alpha);
+    true
+}
+
+/// Brings a visible `window` in front of this app's other windows without activating it or
+/// stealing keyboard focus (`-[NSWindow orderFront:]`).
+pub(crate) fn raise_without_focus(window: &winit::window::Window) -> bool {
+    let Some(w) = ns_window(window) else { return false };
+    if !w.isVisible() {
+        return false;
+    }
+    w.orderFront(None);
+    true
 }
 
 /// An overlay's non-activating panel. winit's content view (with the Metal layer wgpu draws

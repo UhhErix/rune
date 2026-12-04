@@ -54,8 +54,6 @@ pub struct Tx {
     pub(crate) key_rtl: bool,
     /// `Tx::drag_repeat`.
     pub(crate) drag_repeat: bool,
-    /// `Tx::drag_repeat_after`.
-    pub(crate) drag_repeat_after: Option<std::time::Duration>,
     /// `Tx::input_time`.
     pub(crate) input_time: Option<crate::time::Instant>,
     /// `Tx::input_waiting`.
@@ -112,8 +110,6 @@ pub struct Tx {
     pub(crate) touch_tap: bool,
     /// `Tx::press_point`.
     pub(crate) press_point: Option<PointerEvent>,
-    /// `Tx::link_rect`.
-    pub(crate) link_rect: Option<[f32; 4]>,
     /// Modifier keys held as the handler runs.
     pub(crate) mods: crate::Mods,
     /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).
@@ -189,7 +185,7 @@ impl Tx {
         self.cold().is_some_and(|cold| {
             !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty()
                 || !cold.scroll_stops.is_empty() || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || cold.recover_panic
+                || !cold.pick_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic
         })
     }
 
@@ -517,5 +513,18 @@ impl Tx {
     /// Animate this change's colours with `spring` (a theme change uses `tok::motion::CALM`).
     pub fn color_motion(&mut self, spring: Spring) {
         self.color_motion = Some(spring);
+    }
+
+    /// Whether an in-app payload drag session is currently active in this process.
+    #[inline]
+    pub fn is_app_dragging(&self) -> bool {
+        crate::app_drag::is_globally_active()
+    }
+
+    /// Read-only snapshot of the currently active in-app payload drag session (including the
+    /// pointer's current position in this window's logical points, when inside the window).
+    #[inline]
+    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
+        crate::app_drag::active_info_at(self.cold().and_then(|cold| cold.app_drag_pointer))
     }
 }

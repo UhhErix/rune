@@ -52,7 +52,7 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> Vec<bool> {
 
 /// Collects indices of nodes inside `root_idx`'s subtree in paint order, guaranteeing `root_idx`
 /// appears first when present.
-fn collect_subtree_order(
+pub(super) fn collect_subtree_order(
     nodes: &[Node],
     layer_paint_order: &[usize],
     root_idx: usize,
@@ -122,57 +122,19 @@ impl RuntimeCore {
         let saved_surfaces = std::mem::take(&mut self.surfaces);
         let saved_marks = std::mem::take(&mut self.marks);
         let saved_track_marks = std::mem::replace(&mut self.track_marks, false);
-        let saved_native_materials = std::mem::replace(&mut self.paint.native_materials, false);
-        let saved_wayland_blur = std::mem::replace(&mut self.paint.wayland_blur_materials, false);
-        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        let saved_windows_acrylic =
-            std::mem::replace(&mut self.paint.windows_acrylic_materials, false);
-        let saved_materials_len = self.paint.materials.len();
-        let saved_fallbacks_len = self.paint.material_fallbacks.len();
-        let saved_wayland_blurs_len = self.paint.wayland_material_blurs.len();
-        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        let saved_windows_draws_len = self.paint.windows_material_draws.len();
-        let saved_has_materials = self.paint.has_materials;
-        let saved_has_compositor = self.paint.has_compositor_markers;
-        let saved_web_images_len = self.paint.web_images.len();
-        let saved_videos_active = self.paint.videos_active;
-        let saved_animated_icons = self.paint.animated_icons;
-        let saved_animated_icons_shown = self.paint.animated_icons_shown;
-        let saved_node_animated_icon = self.paint.node_animated_icon;
-        let saved_icon_anim_wake = self.paint.icon_anim_wake;
-        let saved_inh_cold_len = self.paint.inh_cold.len();
-        let saved_turn_len = self.paint.turn_scratch.len();
-        let saved_unturned = std::mem::take(&mut self.paint.unturned_drawn);
-        let saved_self_origin = std::mem::take(&mut self.paint.self_origin_delta);
         let saved_nodes: Vec<_> = order.iter().map(|&idx| (idx, self.paint.inh_scratch[idx], self.paint.drawn[idx], self.paint.drawn_scale[idx], self.paint.seen[idx])).collect();
 
-        let result = self.paint_isolated_subtree(key, root_idx, &order, root_pinh, root_pcold);
+        // Every emissive output and per-node scratch vector is restored when the guard drops at the
+        // end of this statement. The captured instances are swapped out of the live frame below, so
+        // their element shaders, compositor markers, shader-clock wake and icon aprons come back
+        // with the live frame's own.
+        let result = self.carry_paint(false).paint_isolated_subtree(key, root_idx, &order, root_pinh, root_pcold);
 
         let captured_instances = std::mem::replace(&mut self.instances, saved_instances);
         let has_surfaces = !self.surfaces.is_empty();
         self.surfaces = saved_surfaces;
         self.marks = saved_marks;
         self.track_marks = saved_track_marks;
-        self.paint.native_materials = saved_native_materials;
-        self.paint.wayland_blur_materials = saved_wayland_blur;
-        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        {
-            self.paint.windows_acrylic_materials = saved_windows_acrylic;
-            self.paint.windows_material_draws.truncate(saved_windows_draws_len);
-        }
-        self.paint.materials.truncate(saved_materials_len);
-        self.paint.material_fallbacks.truncate(saved_fallbacks_len);
-        self.paint.wayland_material_blurs.truncate(saved_wayland_blurs_len);
-        self.paint.has_materials = saved_has_materials;
-        self.paint.has_compositor_markers = saved_has_compositor;
-        self.paint.web_images.truncate(saved_web_images_len);
-        self.paint.videos_active = saved_videos_active;
-        self.paint.animated_icons = saved_animated_icons;
-        self.paint.animated_icons_shown = saved_animated_icons_shown;
-        self.paint.node_animated_icon = saved_node_animated_icon;
-        self.paint.icon_anim_wake = saved_icon_anim_wake;
-        self.paint.inh_cold.truncate(saved_inh_cold_len); self.paint.turn_scratch.truncate(saved_turn_len);
-        self.paint.unturned_drawn = saved_unturned; self.paint.self_origin_delta = saved_self_origin;
         for (idx, inh, drawn, drawn_scale, seen) in saved_nodes {
             (self.paint.inh_scratch[idx], self.paint.drawn[idx], self.paint.drawn_scale[idx], self.paint.seen[idx]) = (inh, drawn, drawn_scale, seen);
         }
@@ -308,8 +270,9 @@ impl RuntimeCore {
                     |idx| self.subtree_exiting(idx),
                 ) {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                    let _ = self.anchored_inh(i, j, a, &p, &mut pinh, &mut pc);
+                    let saved = self.anchored_inh(i, j, a, &p, &mut pinh, &mut pc);
                     pcold_buf = Some(pc);
+                    self.paint.last_anchor_targets.insert(node_id, saved);
                 } else if self.subtree_exiting(i)
                     && let Some((target, k, bounds)) = self.paint.last_anchor_targets.get(&node_id).copied()
                 {
@@ -343,7 +306,7 @@ impl RuntimeCore {
                 let (root_dy, target_y) = (self.root_y_offset(), self.tree.nodes[i].target[1]);
                 let dest = self.motion.flight_inh(
                     &self.tree.nodes, &self.paint, &self.scene, self.commit.commit_gen(), node_id,
-                    node_parent, !is_root && !flight_in_place, presented_y, target_y, root_dy, s, &mut pinh, &mut pc,
+                    node_parent, !is_root && !flight_in_place, presented_y, target_y, root_dy, s, false, &mut pinh, &mut pc,
                 );
                 pcold_buf = Some(pc);
                 dest
@@ -388,9 +351,10 @@ impl RuntimeCore {
                 && n.parent.is_some_and(|pr| self.paint.dissolve_scratch.get(pr).copied().unwrap_or(false));
             let paint_own = own * n.vis.layer_opacity;
             let row_h = self.paint.row_h.get(i).copied().unwrap_or(-1.0);
+            let size_frac = pose::size_frac(&self.scene, n);
             let shape_size = [
-                p.rect.w.max(0.0),
-                if row_h >= 0.0 { row_h.max(0.0) } else { p.rect.h.max(0.0) },
+                p.rect.w.max(0.0) * size_frac[0].unwrap_or(1.0),
+                if row_h >= 0.0 { row_h.max(0.0) } else { p.rect.h.max(0.0) } * size_frac[1].unwrap_or(1.0),
             ];
             let mut isolate = effective_opacity > 0.001
                 && (p.blur > 0.0
@@ -453,6 +417,7 @@ impl RuntimeCore {
             if row_h >= 0.0 {
                 raw_edges[3] = raw_edges[1] + row_h;
             }
+            raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
             let mut rect_pt = if let Some(dest) = flight_dest {
                 pose::flight_frame(&self.scene, n, &p, own_sc, row_h, dest)
             } else if (sc - 1.0).abs() > 1e-5 || anchor != anchor_to {
@@ -466,7 +431,7 @@ impl RuntimeCore {
                 raw_edges
             };
             if !snap_disabled {
-                for (axis, target) in [n.local.w, n.local.h].into_iter().enumerate() {
+                for (axis, target) in [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)].into_iter().enumerate() {
                     let target = grid(target, s);
                     if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
                         rect_pt[axis + 2] = rect_pt[axis] + target;
@@ -622,12 +587,14 @@ impl RuntimeCore {
                     o: o * hairline_alpha,
                     effective_opacity, base_opacity,
                     draw: p.draw,
-                    m, clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
-                    effect_emitted, cover, scale_motion,
+                    m, clip, hit_clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
+                    effect_emitted, cover, scale_motion, scale_lands_at_one: false,
                     snap_rest: None,
                     next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
                     loop_vis: false,
                     gliding: false,
+                    pos_gliding: false,
+                    unscaled,
                     un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2],
                     turn_index,
                     direct_shape_turn: None,
@@ -702,7 +669,9 @@ impl RuntimeCore {
             if mask >= 0.0 {
                 clip[3] = clip[3].min(r[3]);
                 if self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
-                    clip[1] = clip[1].max(r[1]);
+                    let inset = self.fold_lift_clip_top(i);
+                    let top = if inset > 0.0 { (r[1] + inset * sc * s).floor() } else { r[1] };
+                    clip[1] = clip[1].max(top);
                 }
                 inherit_fade(&mut fade, &mut fade_origin, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
             }

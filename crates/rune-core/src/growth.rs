@@ -224,13 +224,16 @@ pub(crate) enum Stage {
     /// `at` points in: the rest of a fold opening past its window's edge lands at once, out of
     /// sight, and contents still lifted come back above it.
     StopAt(f32),
+    /// `at` points in, opening from rest at a pinned end with a finite sweep cap: bounds opening
+    /// acceleration like [`WHOLE_REACH`] so long glides into spare room never lurch.
+    RideTo(f32),
 }
 
 impl Stage {
     fn aim(self, target: f32) -> f32 {
         match self {
             Stage::Free => target,
-            Stage::StopAt(at) => at,
+            Stage::StopAt(at) | Stage::RideTo(at) => at,
         }
     }
 
@@ -422,24 +425,33 @@ impl GrowTrack {
     /// much on the way; the rest then lands at once, all of it lifted, which the end takes up.
     #[doc(hidden)]
     pub fn ride_up(&mut self, rise: f32) {
-        self.ride_up_within(rise, f32::INFINITY);
+        self.ride_up_within(rise, f32::INFINITY, 0.0);
     }
 
-    /// [`Self::ride_up`], with the spring's travel capped at `sweep` points: the rest lands at
-    /// once out of view ([`Stage::StopAt`]), so opening a very tall fold at a pinned end never
-    /// drags thousands of points of it across the viewport. Its contents ease to their layout
-    /// over the visible part rather than chasing the whole remaining distance.
+    /// [`Self::ride_up`], with the spring's travel capped at `spare + sweep` points: the first
+    /// `spare` points grow downward into empty room below the content without scrolling the
+    /// viewport up (keeping contents unlifted there), and only travel past `spare` sweeps the
+    /// viewport up; any remainder past `spare + sweep` lands at once out of view
+    /// ([`Stage::StopAt`]). Expects `rise >= target - h` whenever `spare > 0` and `from == 0`.
     #[doc(hidden)]
-    pub fn ride_up_within(&mut self, rise: f32, sweep: f32) {
+    pub fn ride_up_within(&mut self, rise: f32, sweep: f32, spare: f32) {
         let (from, h) = (self.lift(), self.h);
+        let sweep = sweep.max(0.0);
+        let spare = if from > 1.0 / 64.0 || sweep <= 1.0 / 64.0 { 0.0 } else { spare.max(0.0) };
         let full = rise.max(0.0);
-        let capped = full > sweep.max(0.0);
-        let travel = if capped { sweep.max(0.0) } else { full };
+        let cap = spare + sweep;
+        let travel = if full > cap { cap } else { full };
         let stage = (h + travel).min(self.target);
         let (d, end) = (stage - h, self.target - stage);
-        let b = if d > 1.0 / 64.0 { (end - from) / d } else { 0.0 };
-        self.lift = Lift::Easing { a: if d > 1.0 / 64.0 { from - b * h } else { end }, b };
-        self.stage = Stage::StopAt(stage);
+        let lift_start = h + spare.min(d.max(0.0));
+        let lift_d = stage - lift_start;
+        let b = if lift_d > 1.0 / 64.0 { (end - from) / lift_d } else { 0.0 };
+        self.lift = Lift::Easing { a: if lift_d > 1.0 / 64.0 { from - b * lift_start } else { end }, b };
+        self.stage = if from <= 1.0 / 64.0 && sweep.is_finite() {
+            Stage::RideTo(stage)
+        } else {
+            Stage::StopAt(stage)
+        };
         self.span = d;
     }
 
@@ -500,7 +512,7 @@ impl GrowTrack {
     pub fn stop_at(&self) -> Option<f32> {
         match self.stage {
             Stage::Free => None,
-            Stage::StopAt(at) => Some(at),
+            Stage::StopAt(at) | Stage::RideTo(at) => Some(at),
         }
     }
 
@@ -585,6 +597,13 @@ impl GrowTrack {
             self.age += dt;
         } else if !self.streaming && let Motion::Fold { spring: own, .. } = self.motion {
             // A fold: its own spring for its own time, however far, from the velocity it has.
+            // Opening from rest at a pinned end (`Stage::RideTo`) bounds opening acceleration to
+            // `WHOLE_REACH` so long glides into spare room never lurch.
+            let own = if matches!(self.stage, Stage::RideTo(_)) {
+                own.with_duration(own.duration.max(GROWTH.duration * (self.span / WHOLE_REACH).sqrt()))
+            } else {
+                own
+            };
             let (x, v) = own.sample(self.h, self.v, aim, dt);
             let landed = (rem >= 0.0 && x >= aim) || (rem <= 0.0 && x <= aim);
             self.h = if landed { aim } else { x };

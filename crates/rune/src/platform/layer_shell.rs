@@ -40,6 +40,7 @@ mod globals;
 mod keymap;
 mod outside;
 mod role;
+mod shortcuts_inhibit;
 mod surface;
 mod sync;
 mod text_input;
@@ -127,6 +128,8 @@ pub(in crate::platform) struct State {
     /// Pending `wl_surface.frame` callback proxy, kept so it can be destroyed on replacement,
     /// close, or drop instead of retaining a `QueueHandle` reference to the event queue.
     frame_callback: Option<(u64, WlCallback)>,
+    /// Frame callback IDs answered by `wl_callback.done` since the last `dispatch()`.
+    frame_done: Vec<u64>,
     input: Vec<Input>,
     surface: Option<WlSurface>,
     over: Over,
@@ -159,6 +162,7 @@ pub(in crate::platform) struct State {
     text_input_state: text_input_machine::State,
     idle_inhibit: idle_inhibit_machine::State,
     idle_inhibitor: Option<ZwpIdleInhibitorV1>,
+    shortcuts_inhibit: Arc<std::sync::Mutex<shortcuts_inhibit::ShortcutsInhibitorSlot>>,
     scale: scale_machine::State,
     fractional_scale: Option<WpFractionalScaleV1>,
     viewport: Option<WpViewport>,
@@ -205,10 +209,12 @@ impl State {
         }
         if self.readiness.closing() || self.readiness.closed() {
             self.end_idle_inhibit();
+            self.end_shortcuts_inhibit();
             frame_callback::step(&mut self.frame, frame_callback::Event::Reset);
             if let Some((_, cb)) = self.frame_callback.take() {
                 conn.backend().destroy_object(&cb.id()).ok();
             }
+            self.frame_done.clear();
             self.step_repeat(repeat::Event::Stop);
             self.reset_compose();
         }
@@ -481,7 +487,11 @@ impl Dispatch<WlCallback, u64> for State {
             if state.frame_callback.as_ref().is_some_and(|(pending, _)| pending == id) {
                 state.frame_callback = None;
             }
+            let was_pending = !state.frame.ready();
             frame_callback::step(&mut state.frame, frame_callback::Event::Done(*id));
+            if was_pending && state.frame.ready() {
+                state.frame_done.push(*id);
+            }
         }
     }
 }
@@ -559,6 +569,7 @@ pub(crate) struct Changes {
     pub input: Vec<Input>,
     pub scale: Option<scale_machine::SurfaceScale>,
     pub closed: Option<CloseKind>,
+    pub frame_done: Vec<u64>,
 }
 
 pub(crate) struct LayerSurface {
@@ -580,6 +591,8 @@ pub(crate) struct LayerSurface {
     close_reason: Option<String>,
     /// Wakes the overlay event loop for the exclusive-keyboard stall watchdog.
     wake: Option<Waker>,
+    /// Whether keyboard focus in the overlay is currently inside a secure (password) field.
+    secure_focus: bool,
     /// Monitors event-loop liveness while holding `KeyboardInteractivity::Exclusive`, spawned
     /// lazily on the first exclusive hold. Declared before `globals` (and cleared first in
     /// `Drop`) so the watchdog thread stops before any Wayland proxy or connection is destroyed.
@@ -663,6 +676,10 @@ mod outside_tests;
 #[cfg(test)]
 #[path = "layer_shell/scale_tests.rs"]
 mod scale_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/shortcuts_inhibit_tests.rs"]
+mod shortcuts_inhibit_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/pinch_tests.rs"]

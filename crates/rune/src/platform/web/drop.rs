@@ -84,8 +84,7 @@ impl Running {
         if self.app.rt().files_held() {
             self.app.frame(0.0);
         }
-        self.apply_frame_requests(window);
-        self.clipboard.flush_core(self.app.rt_mut());
+        self.commit_requests(window);
         self.sync_input(false);
     }
 
@@ -108,7 +107,7 @@ impl Running {
                 if changed {
                     self.commit_drop_frame(window);
                 }
-                let effect = format_drop_effect(self.app.rt().drop_feedback().and_then(|f| f.operation()));
+                let effect = format_drop_effect(self.app.rt().drop_feedback().and_then(|f| f.resolved_operation(mods)));
                 sync_drop(&self.input.handle, effect);
                 changed
             }

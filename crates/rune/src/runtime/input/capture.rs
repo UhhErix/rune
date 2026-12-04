@@ -406,7 +406,7 @@ pub(in crate::runtime) struct PointerState {
     /// Files dragged over the window from another app (`drop_dispatch`).
     pub(super) file_drag: crate::runtime::drop_dispatch::FileDrag,
     /// In-app typed payload drag and drop state (`runtime/input/app_drag.rs`).
-    pub(super) app_drag: crate::runtime::app_drag::AppDragState,
+    pub(in crate::runtime) app_drag: crate::runtime::app_drag::AppDragState,
     /// In-app pointer drag-and-drop session (`dnd_dispatch`).
     pub(in crate::runtime) dnd: crate::runtime::dnd_dispatch::PointerDrag,
     pub(in crate::runtime) drag_out_request: Option<crate::drag_out::DragOutStart>,

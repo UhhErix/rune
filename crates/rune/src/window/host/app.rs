@@ -139,7 +139,7 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
     on_quit: Option<fn(&mut S, &mut Tx)>,
 ) -> Box<dyn WindowApp> {
     Box::new(TypedWindowApp {
-        rt: HostRuntime::Owned(rt),
+        rt: HostRuntime::Owned(Box::new(rt)),
         shared: Arc::new(Shared::default()),
         shared_waker: Arc::new(|| {}),
         shared_defaults: None,
@@ -195,7 +195,7 @@ impl<S: 'static> TypedWindowApp<S> {
     #[cfg(all(test, target_os = "windows"))]
     pub(in crate::window) fn for_test(rt: Runtime<S>, on_frame_drawn: Option<OnFrameDrawn<S>>) -> Self {
         Self {
-            rt: HostRuntime::Owned(rt),
+            rt: HostRuntime::Owned(Box::new(rt)),
             shared: Arc::new(Shared::default()),
             shared_waker: Arc::new(|| {}),
             shared_defaults: None,
@@ -228,6 +228,49 @@ impl<S: 'static> TypedWindowApp<S> {
         self.rt.core_mut().track_marks = true;
         self.comp = Some(Box::new(comp));
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_shared_spec(
+        spec: crate::SharedWindowSpec<S>,
+        shared_state: std::rc::Rc<crate::runtime::SharedState<S>>,
+        waker: crate::runtime::Waker,
+    ) -> Self {
+        let shared = Arc::new(Shared::default());
+        shared.core.connect(waker.clone());
+        let shared_rt = crate::runtime::shared_runtime_for_spec(
+            &spec,
+            shared_state,
+            spec.size,
+            crate::runtime::Env::default(),
+            waker.clone(),
+            None,
+            false,
+        );
+        Self {
+            rt: HostRuntime::Shared(shared_rt),
+            shared,
+            shared_waker: waker,
+            shared_defaults: None,
+            comp: None,
+            on_frame_drawn: None,
+            on_close_request: spec.on_close_request,
+            on_quit_request: None,
+            on_close: spec.on_close,
+            on_rest: None,
+            on_quit: None,
+            on_reopen: None,
+            on_power: None,
+            on_open_args: None,
+            on_spotlight_open: None,
+            on_geometry: None,
+            on_placement: spec.placement.on_placement,
+            turn_scope: None,
+            keep_layout: None,
+            kept_layout: None,
+            #[cfg(all(debug_assertions, not(target_os = "android")))]
+            dev_state: None,
+        }
     }
 
     #[cfg(test)]

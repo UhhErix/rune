@@ -13,6 +13,8 @@
 mod devices;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod linux_sources;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 mod ring;
@@ -352,11 +354,11 @@ impl SharedInput {
 
         let cb = lock(&self.callback).clone();
         if let Some(cb) = cb {
-            let _ = catch_unwind(AssertUnwindSafe(|| cb(aligned)));
+            catch_unwind(AssertUnwindSafe(|| cb(aligned))).ok();
         }
 
         let gen_id = self.wake_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-        let _ = catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id)));
+        catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id))).ok();
         aligned_len
     }
 
@@ -375,7 +377,7 @@ impl SharedInput {
         };
         if changed {
             let gen_id = self.wake_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-            let _ = catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id)));
+            catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id))).ok();
         }
     }
 
@@ -404,7 +406,7 @@ impl SharedInput {
         }
         if changed {
             let gen_id = self.wake_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-            let _ = catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id)));
+            catch_unwind(AssertUnwindSafe(|| self.waker.tell(gen_id))).ok();
         }
     }
 }
@@ -629,6 +631,8 @@ fn unpack_level(bits: u64) -> Level {
     Level::new(f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32))
 }
 
+#[cfg(test)]
+mod linux_tests;
 #[cfg(test)]
 mod ring_tests;
 #[cfg(test)]

@@ -63,6 +63,9 @@ use crate::{DisplayTarget, OverlayInput, OverlayPlacement, OverlaySupport};
 #[path = "overlay/after_hidden.rs"]
 mod after_hidden;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "overlay/after_presented.rs"]
+mod after_presented;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/any_host.rs"]
 mod any_host;
 #[cfg(not(target_arch = "wasm32"))]
@@ -202,6 +205,7 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve);
     fn inherit_wheel_line(&mut self, points: Option<f32>);
     fn inherit_trackpad_momentum(&mut self, on: bool);
+    fn inherit_in_window_popup_menus(&mut self, enabled: bool);
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects);
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>);
     #[cfg(test)]
@@ -214,6 +218,8 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn wheel_line(&self) -> Option<f32>;
     #[cfg(test)]
     fn trackpad_momentum(&self) -> bool;
+    #[cfg(test)]
+    fn in_window_popup_menus(&self) -> bool;
     #[cfg(test)]
     fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>>;
 }
@@ -251,6 +257,12 @@ struct Live {
     /// Per-surface Wayland behind-window blur controller; drops strictly before `backing`.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
+    /// Per-surface Wayland `wp_presentation` feedback handle, probed lazily only when
+    /// `after_presented` is used; drops strictly before `backing`.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    wayland_present: Option<crate::platform::wayland::presentation::SurfacePresentation>,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    wayland_present_probed: bool,
     /// Presents plain frames off the event loop's thread; joined before the surface drops.
     #[cfg(target_os = "macos")]
     present: Option<crate::frame::present_worker::PresentWorker>,
@@ -435,6 +447,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) key_hold: keys::KeyHold,
     /// One-shot `OverlayHandle::after_hidden` coordination and Wayland hide sync.
     pub(in crate::overlay) after_hidden: after_hidden::AfterHiddenState,
+    /// In-flight one-shot `Tx::after_presented` / `OverlayHandle::after_presented` batches.
+    pub(in crate::overlay) after_presented: crate::frame::after_presented::AfterPresentedTracker,
     /// In-flight non-blocking `OverlayHandle::activation_token` requests.
     pub(in crate::overlay) activation_tokens: requests::ActivationTokens,
     /// Wayland layer-shell outside-press catcher namespace from `ConfiguredOverlay::outside`.
@@ -478,6 +492,9 @@ impl OverlayCore {
             let q = crate::sync::lock_unpoisoned(&shared.requests);
             if q.inhibit_idle.is_none() {
                 shared.inhibit_idle.store(options.inhibit_idle, Ordering::Release);
+            }
+            if q.inhibit_shortcuts.is_none() {
+                shared.inhibit_shortcuts.store(options.inhibit_shortcuts, Ordering::Release);
             }
         }
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
@@ -581,6 +598,7 @@ impl OverlayCore {
             wayland_layer: wayland_layer::WaylandLayerConfig::default(),
             key_hold: keys::KeyHold::default(),
             after_hidden: after_hidden::AfterHiddenState::default(),
+            after_presented: crate::frame::after_presented::AfterPresentedTracker::default(),
             activation_tokens: requests::ActivationTokens::default(),
             outside_namespace: None,
             wayland_surface: crate::WaylandSurface::Layer,

@@ -195,7 +195,7 @@ impl El {
         let prev_cols = self.cold.virtual_grid.and_then(|g| g.cols);
         let cold = self.cold_mut();
         cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
-        cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w, cell_h, cols: prev_cols });
+        cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w, cols: prev_cols });
         cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
         self.virtualize(cell_h)
     }
@@ -208,7 +208,7 @@ impl El {
         let cold = self.cold_mut();
         match &mut cold.virtual_grid {
             Some(g) => g.cols = cols,
-            None => cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w: 0.0, cell_h: 0.0, cols }),
+            None => cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w: 0.0, cols }),
         }
         self
     }
@@ -288,6 +288,52 @@ impl El {
         if let Some(pair) = crate::el::virtual_list::clamp_virtual_overscan(overscan, edge) {
             self.cold_mut().virtual_overscan = Some(pair);
         }
+        self
+    }
+
+    /// Supplies a known main-axis extent for each item index `0..count` in a virtual list
+    /// ([`El::virtual_rows`], [`El::virtualize`], [`El::virtual_cols`], or [`El::virtual_grid`]),
+    /// used in place of the uniform estimate for rows not yet mounted.
+    ///
+    /// Return either an `f32` when every item has a known extent, or an `Option<f32>` (`Some(h)`
+    /// for known items, `None` to fall back to the uniform estimate). Non-finite values (`NaN`,
+    /// `±∞`) fall back to the uniform estimate; negative finite values clamp to `0.0`.
+    ///
+    /// - Before a row mounts, its known extent determines the total content extent (and scroll bar
+    ///   size), [`El::on_visible_rows`], and jump targets ([`Tx::scroll_key_to`](crate::Tx::scroll_key_to),
+    ///   [`Tx::scroll_into_view`](crate::Tx::scroll_into_view), [`Tx::scroll_center`](crate::Tx::scroll_center))
+    ///   from the first frame without laying out offscreen rows.
+    /// - Once a row mounts and lays out, its measured extent takes precedence while its known
+    ///   extent stays unchanged.
+    /// - When a row's known extent changes on a later commit (for example after a zoom change),
+    ///   its cached measurement is invalidated so both mounted and offscreen rows update together
+    ///   and scroll anchoring compensates accurately.
+    /// - For [`El::virtual_grid`], each wrapped grid row takes the maximum known height among the
+    ///   items in that row.
+    ///
+    /// ```
+    /// # use rune::{El, GrowthSpec, ScrollSpec, col, el};
+    /// # struct Page { id: String, height: f32 }
+    /// # struct Pdf { pages: Vec<Page>, zoom: f32 }
+    /// # let s = Pdf { pages: vec![Page { id: "p0".into(), height: 842.0 }], zoom: 1.0 };
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("pages").growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             s.pages.len(),
+    ///             842.0,
+    ///             |s: &Pdf, i| s.pages[i].id.as_str().into(),
+    ///             |s: &Pdf, i| el().w_full().h(s.pages[i].height * s.zoom),
+    ///         )
+    ///         .virtual_row_heights(|s: &Pdf, i| s.pages[i].height * s.zoom),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_row_heights<S: 'static, H: Into<Option<f32>>>(
+        mut self,
+        height: impl Fn(&S, usize) -> H + 'static,
+    ) -> Self {
+        self.cold_mut().virtual_row_heights = Some(RowHeights::new(height));
         self
     }
 
@@ -396,6 +442,37 @@ impl El {
         #[cfg(debug_assertions)]
         { self.handlers.sites.visible_rows = Some(std::panic::Location::caller()); }
         self
+    }
+}
+
+type RowHeightFn = dyn Fn(crate::states::StatesRef<'_>, usize) -> Option<f32>;
+
+/// Callback from [`El::virtual_row_heights`](crate::El::virtual_row_heights), supplying an
+/// optional known main-axis extent per item index from window state.
+#[derive(Clone)]
+pub(crate) struct RowHeights(pub(crate) Rc<RowHeightFn>);
+
+impl RowHeights {
+    pub(crate) fn new<S: 'static, H: Into<Option<f32>>>(
+        f: impl Fn(&S, usize) -> H + 'static,
+    ) -> Self {
+        RowHeights(Rc::new(move |s, i| f(state::<S>(s), i).into()))
+    }
+
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, state: crate::states::StatesRef<'_>, index: usize) -> Option<f32> {
+        (self.0)(state, index)
+    }
+}
+
+impl std::fmt::Debug for RowHeights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowHeights(..)")
     }
 }
 
@@ -606,6 +683,10 @@ mod tests;
 #[cfg(test)]
 #[path = "virtual_rows_append_tests.rs"]
 mod append_tests;
+
+#[cfg(test)]
+#[path = "virtual_rows_heights_tests.rs"]
+mod heights_tests;
 
 #[cfg(test)]
 #[path = "virtual_rows_overscan_tests.rs"]

@@ -20,8 +20,6 @@ pub(crate) enum VirtualAxis {
 pub(crate) struct VirtualGridSpec {
     /// Width of each grid column track in points (`0.0` when only `virtual_grid_cols` was set).
     pub(crate) cell_w: f32,
-    /// Estimated (or fixed) height of each grid row in points.
-    pub(crate) cell_h: f32,
     /// Optional fixed column count (`El::virtual_grid_cols`); `None` derives columns from width.
     pub(crate) cols: Option<usize>,
 }
@@ -318,12 +316,7 @@ impl super::VirtualList {
     #[inline]
     pub(crate) fn item_extent(&self, item: usize) -> f32 {
         let r = self.row_of_item(item);
-        self.measured.get(r).copied().flatten().unwrap_or(self.estimate)
-    }
-
-    #[inline]
-    pub(crate) fn estimate(&self) -> f32 {
-        self.estimate
+        self.row_heights.get(r).copied().unwrap_or(self.estimate)
     }
 
     pub(crate) fn set_grid_cols(&mut self, cols: usize) -> bool {
@@ -333,6 +326,7 @@ impl super::VirtualList {
         self.grid_cols = cols;
         let rows = self.row_count();
         self.measured = vec![None; rows];
+        self.known.clear();
         self.row_heights = vec![self.estimate; rows];
         self.sums_stale.set(true);
         self.reported_visible = None;

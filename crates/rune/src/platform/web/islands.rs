@@ -84,6 +84,7 @@ impl IslandSlot {
         self.control.mark_mounted(false);
         if let Some(mut r) = self.running.borrow_mut().take() {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
+        r.app.cancel_after_presented();
             r.close();
         }
         if let Some(Ok(ready)) = self.pending_gpu.borrow_mut().take() {
@@ -527,6 +528,9 @@ impl IslandManager {
                     r.clipboard.receive_core(r.app.rt_mut());
                     r.frame_capture.receive_core(r.app.rt_mut());
                     let requests = slot.shared.take_window();
+                    if let Some(scheme) = requests.color_scheme {
+                        crate::window::set_app_color_scheme_state(scheme);
+                    }
                     if requests.quit.is_some() || matches!(requests.window, Some(crate::app::WindowRequest::Close)) {
                         to_unmount.push(slot.id);
                         continue;
@@ -542,8 +546,7 @@ impl IslandManager {
                         }
                         if web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended) {
                             r.app.covered_wake();
-                            r.apply_frame_requests(&slot.window);
-                            r.clipboard.flush_core(r.app.rt_mut());
+                            r.commit_requests(&slot.window);
                             if r.app.rt_mut().shell_request.take().is_some() {
                                 to_unmount.push(slot.id);
                             }
@@ -577,8 +580,7 @@ impl IslandManager {
                 r.full_redraw = true;
                 if web_math::web_wake_covered(!slot.shared.is_visible(), r.suspended) {
                     r.app.covered_wake();
-                    r.apply_frame_requests(&slot.window);
-                    r.clipboard.flush_core(r.app.rt_mut());
+                    r.commit_requests(&slot.window);
                 } else {
                     slot.window.request_redraw();
                 }
@@ -737,8 +739,7 @@ impl IslandManager {
             }
             if covered {
                 r.app.covered_wake();
-                r.apply_frame_requests(&slot.window);
-                r.clipboard.flush_core(r.app.rt_mut());
+                r.commit_requests(&slot.window);
                 if r.app.rt_mut().shell_request.take().is_some() {
                     to_unmount.push(slot.id);
                 }

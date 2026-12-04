@@ -114,9 +114,10 @@ pub enum KeyPolicy {
     /// interactivity, so the overlay keeps the keys wherever the pointer goes until
     /// `OverlayHandle::release_keys` or a hide. Works on every layer-shell version. While it
     /// holds them no other surface gets keys, so release them as soon as input ends. As a
-    /// safety net, if the overlay's event loop stops turning for about 2 s while holding
-    /// exclusive keys, Rune releases keyboard interactivity back to the compositor and delivers
-    /// a blur once the loop resumes. Other hosts treat it as `OnDemand`.
+    /// safety net (controlled by [`OverlayOptions::release_keys_on_stall`], on by default), if
+    /// unread input waits for about 2 s without an event-loop turn while holding exclusive keys
+    /// and no secure field holds focus, Rune releases keyboard interactivity back to the
+    /// compositor and delivers a blur once the loop resumes. Other hosts treat it as `OnDemand`.
     Exclusive,
 }
 
@@ -150,7 +151,7 @@ impl OverlayInput {
 /// area (with [`OverlayInput::Regions`], a hit region). On macOS that works for a non-key
 /// overlay only while its app is frontmost, unless `rune` is built with the
 /// `macos-background-cursor` feature, which uses private API (an App Store review risk).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct OverlayOptions {
     /// None preserves the spec's edge, margin, alignment and inset.
     pub placement: Option<OverlayPlacement>,
@@ -185,6 +186,36 @@ pub struct OverlayOptions {
     /// Wayland layer-shell: ask the compositor not to idle while shown (`zwp_idle_inhibit_manager_v1`).
     /// Off by default; `OverlayHandle::set_inhibit_idle` changes it later.
     pub inhibit_idle: bool,
+    /// Wayland layer-shell: ask the compositor to forward its own keyboard shortcuts to this
+    /// overlay while it holds keyboard focus (`zwp_keyboard_shortcuts_inhibit_manager_v1`).
+    /// Requires a key-taking [`KeyPolicy`]; off by default. `OverlayHandle::set_inhibit_shortcuts`
+    /// changes it later.
+    pub inhibit_shortcuts: bool,
+    /// Wayland layer-shell with [`KeyPolicy::Exclusive`]: release exclusive keyboard interactivity
+    /// if unread input waits for about 2 s without an event-loop turn (never while a secure field
+    /// holds keyboard focus). On by default (`true`). Set to `false` for prompts that must never
+    /// hand keyboard focus back to another client while shown; when `false`, no watchdog thread is
+    /// spawned.
+    pub release_keys_on_stall: bool,
+}
+
+impl Default for OverlayOptions {
+    fn default() -> Self {
+        Self {
+            placement: None,
+            display: DisplayTarget::default(),
+            follow_pointer: false,
+            level: OverlayLevel::default(),
+            exclude_from_capture: false,
+            keys: KeyPolicy::default(),
+            input: OverlayInput::default(),
+            prewarm: false,
+            xwayland_input: false,
+            inhibit_idle: false,
+            inhibit_shortcuts: false,
+            release_keys_on_stall: true,
+        }
+    }
 }
 
 /// Wayland surface role requested by an overlay (`ConfiguredOverlay::wayland`).
@@ -217,6 +248,7 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) wheel_curve: Option<crate::WheelCurve>,
     pub(crate) wheel_line: Option<Option<f32>>,
     pub(crate) trackpad_momentum: Option<bool>,
+    pub(crate) in_window_popup_menus: Option<bool>,
     pub(crate) macos_level: Option<isize>,
     pub(crate) macos_color_space: crate::MacColorSpace,
     pub(crate) window_backdrop: crate::WindowBackdrop,
@@ -287,6 +319,10 @@ pub struct OverlayCapabilities {
     /// Whether the overlay can inhibit idle while shown (`zwp_idle_inhibit_manager_v1` on Wayland
     /// layer-shell). `Unknown` until a surface exists; reading it binds nothing.
     pub idle_inhibit: OverlaySupport,
+    /// Whether the overlay can inhibit compositor keyboard shortcuts while it holds keyboard focus
+    /// (`zwp_keyboard_shortcuts_inhibit_manager_v1` on Wayland layer-shell for a key-taking
+    /// [`KeyPolicy`]). `Unknown` until a surface exists; reading it binds nothing.
+    pub shortcuts_inhibit: OverlaySupport,
     /// Whether this overlay can host a Wayland layer-shell outside-press catcher
     /// (`ConfiguredOverlay::outside` + `OverlayHandle::set_outside`). `Supported` only for a
     /// Wayland layer-shell overlay built with `outside` when the compositor advertises
@@ -301,7 +337,7 @@ impl OverlayCapabilities {
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) const fn placed(capture_exclusion: OverlaySupport, nonactivating_keys: OverlaySupport, global_pointer: OverlaySupport) -> Self {
         let s = OverlaySupport::Supported;
-        OverlayCapabilities { capture_exclusion, nonactivating_keys, global_pointer, placement: s, always_on_top: s, click_through: s, idle_inhibit: OverlaySupport::Unsupported, outside: OverlaySupport::Unsupported }
+        OverlayCapabilities { capture_exclusion, nonactivating_keys, global_pointer, placement: s, always_on_top: s, click_through: s, idle_inhibit: OverlaySupport::Unsupported, shortcuts_inhibit: OverlaySupport::Unsupported, outside: OverlaySupport::Unsupported }
     }
 }
 

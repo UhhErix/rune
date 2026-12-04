@@ -87,6 +87,8 @@ pub(crate) mod titlebar;
 mod wake;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
+mod macos;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod warm_frame;
 #[cfg(not(target_arch = "wasm32"))]
@@ -100,8 +102,9 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> { win32::handover::warm_gpu
 
 pub use backdrop::WindowBackdrop;
 pub use color_scheme::ColorScheme;
+pub(crate) use color_scheme::{app_color_scheme, set_app_color_scheme_state};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use color_scheme::{ThemePlatform, app_color_scheme, set_app_color_scheme_state, sync_window_theme, window_theme_for_platform};
+pub(crate) use color_scheme::{ThemePlatform, sync_window_theme, window_theme_for_platform};
 pub use cpu_first::CpuFirst;
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(unused_imports))]
 pub(crate) use cpu_first::WebStart;

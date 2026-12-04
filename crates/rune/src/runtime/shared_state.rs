@@ -14,6 +14,9 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::num::NonZeroU64;
 use std::rc::{Rc, Weak};
 
+mod headless;
+pub(crate) use headless::HeadlessSharedState;
+
 use super::{AppDriver, AppRefMut, Env, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx, Waker};
 use crate::SharedWindowSpec;
 use crate::text::TextSystem;
@@ -26,10 +29,13 @@ pub(crate) struct SharedWindowDefaults {
     pub(crate) emoji_family: Option<String>,
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) srgb_blend: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) vsync: bool,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
     pub(crate) trackpad_momentum: Option<bool>,
+    pub(crate) in_window_popup_menus: bool,
     pub(crate) tab_visits_controls: bool,
     pub(crate) max_native_materials: usize,
     pub(crate) reveal_fps: f32,
@@ -50,10 +56,12 @@ impl Default for SharedWindowDefaults {
             emoji_family: None,
             font_smoothing: crate::FontSmoothing::default(),
             srgb_blend: true,
+            vsync: true,
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
             trackpad_momentum: None,
+            in_window_popup_menus: false,
             tab_visits_controls: false,
             max_native_materials: crate::MAX_NATIVE_MATERIALS,
             reveal_fps: 0.0,
@@ -74,10 +82,12 @@ impl SharedWindowDefaults {
             emoji_family: app.runtime.emoji_family.clone(),
             font_smoothing: app.runtime.font_smoothing,
             srgb_blend: app.runtime.srgb_blend,
+            vsync: app.vsync,
             wheel_glide: app.runtime.wheel_glide,
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
             trackpad_momentum: app.runtime.trackpad_momentum,
+            in_window_popup_menus: app.runtime.in_window_popup_menus,
             tab_visits_controls: app.runtime.tab_visits_controls,
             max_native_materials: app.runtime.max_native_materials,
             reveal_fps: app.runtime.reveal_fps,
@@ -222,15 +232,55 @@ impl<S: 'static> Drop for PeerSubscription<S> {
     }
 }
 
+/// One window's retained tree, lent to a temporary `Runtime<S>` only for the synchronous
+/// [`SharedRuntime::with_runtime_temporarily`]. It derefs to the tree, so a host that holds a
+/// window keeps reading `window.core.…`, and unwraps to nothing only while lent: a lend moves
+/// the tree out and back, so no placeholder `RuntimeCore` (and no `TextSystem`) is built.
+pub(crate) struct CoreSlot(Option<RuntimeCore>);
+
+impl CoreSlot {
+    #[inline(always)]
+    fn new(core: RuntimeCore) -> Self {
+        Self(Some(core))
+    }
+
+    /// Moves the tree into a temporary `Runtime<S>`; [`Self::put`] hands it back.
+    #[inline(always)]
+    fn take(&mut self) -> RuntimeCore {
+        self.0.take().expect("shared runtime core is already lent")
+    }
+
+    #[inline(always)]
+    fn put(&mut self, core: RuntimeCore) {
+        self.0 = Some(core);
+    }
+}
+
+impl std::ops::Deref for CoreSlot {
+    type Target = RuntimeCore;
+    #[inline(always)]
+    fn deref(&self) -> &RuntimeCore {
+        self.0.as_ref().expect("shared runtime core is lent to a temporary Runtime<S>")
+    }
+}
+
+impl std::ops::DerefMut for CoreSlot {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut RuntimeCore {
+        self.0.as_mut().expect("shared runtime core is lent to a temporary Runtime<S>")
+    }
+}
+
 /// One window's retained tree, hooks, and subscription to a shared [`SharedState<S>`].
 pub(crate) struct SharedRuntime<S: 'static> {
-    pub(crate) core: RuntimeCore,
+    pub(crate) core: CoreSlot,
     pub(crate) shared: Rc<SharedState<S>>,
     pub(crate) peer: PeerSubscription<S>,
     pub(crate) seen_revision: Cell<u64>,
     pub(crate) poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
-    pub(crate) hooks: RuntimeHooks<S>,
+    /// `Some` except while lent to a temporary `Runtime<S>`, as the tree is.
+    hooks: Option<RuntimeHooks<S>>,
 }
 
 impl<S: 'static> SharedRuntime<S> {
@@ -245,14 +295,34 @@ impl<S: 'static> SharedRuntime<S> {
         let rev = shared.revision();
         core.commit.dirty = true;
         Self {
-            core,
+            core: CoreSlot::new(core),
             shared,
             peer,
             seen_revision: Cell::new(rev),
             poll,
             on_key,
-            hooks,
+            hooks: Some(hooks),
         }
+    }
+
+    /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
+    #[inline(always)]
+    pub(crate) fn core(&self) -> &RuntimeCore {
+        &*self.core
+    }
+
+    /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
+    #[inline(always)]
+    pub(crate) fn core_mut(&mut self) -> &mut RuntimeCore {
+        &mut *self.core
+    }
+
+    /// The tree, the shared state, and the hooks a driver needs, borrowed at once.
+    #[inline(always)]
+    fn parts_mut(&mut self) -> (&mut RuntimeCore, RefMut<'_, S>, &mut RuntimeHooks<S>) {
+        let core = &mut *self.core;
+        let hooks = self.hooks.as_mut().expect("shared runtime hooks are lent to a temporary Runtime<S>");
+        (core, self.shared.borrow_mut(), hooks)
     }
 
     pub(crate) fn is_shared_stale(&self) -> bool {
@@ -263,7 +333,7 @@ impl<S: 'static> SharedRuntime<S> {
         let rev = self.shared.revision();
         if self.seen_revision.get() != rev {
             self.seen_revision.set(rev);
-            self.core.commit.dirty = true;
+            self.core_mut().commit.dirty = true;
             true
         } else {
             false
@@ -279,17 +349,18 @@ impl<S: 'static> SharedRuntime<S> {
 
     pub(crate) fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
         self.sync_shared_revision();
+        let (poll, on_key) = (self.poll, self.on_key);
         let mut mutated = false;
         {
-            let mut state = self.shared.borrow_mut();
+            let (core, mut state, hooks) = self.parts_mut();
             let mut driver = AppRefMut {
                 state: &mut *state,
-                poll: self.poll,
-                on_key: self.on_key,
-                hooks: &mut self.hooks,
+                poll,
+                on_key,
+                hooks,
                 state_mutated: Some(&mut mutated),
             };
-            f(&mut self.core, &mut driver);
+            f(core, &mut driver);
         }
         self.note_mutated(mutated);
     }
@@ -316,30 +387,31 @@ impl<S: 'static> SharedRuntime<S> {
         ordered: bool,
     ) -> (bool, Option<NonZeroU64>) {
         self.sync_shared_revision();
+        let (poll, on_key) = (self.poll, self.on_key);
         let mut mutated = false;
         let out = {
-            let mut state = self.shared.borrow_mut();
+            let (core, mut state, hooks) = self.parts_mut();
             let mut app = AppRefMut {
                 state: &mut *state,
-                poll: self.poll,
-                on_key: self.on_key,
-                hooks: &mut self.hooks,
+                poll,
+                on_key,
+                hooks,
                 state_mutated: Some(&mut mutated),
             };
-            let (mut one, stall) = self.core.begin_update(&app);
-            if self.core.panic_recovery_enabled() {
+            let (mut one, stall) = core.begin_update(&app);
+            if core.panic_recovery_enabled() {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
-                    Ok(changed) => self.core.finish_update(&mut app, stall, one, changed, ordered),
+                    Ok(changed) => core.finish_update(&mut app, stall, one, changed, ordered),
                     Err(payload) => {
                         drop(one);
                         stall.end_named("an `update` closure");
-                        self.core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                        core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
                         (true, None)
                     }
                 }
             } else {
                 let changed = f(app.state, &mut one);
-                self.core.finish_update(&mut app, stall, one, changed, ordered)
+                core.finish_update(&mut app, stall, one, changed, ordered)
             }
         };
         self.note_mutated(mutated);
@@ -358,36 +430,39 @@ impl<S: 'static> SharedRuntime<S> {
             fn drop(&mut self) {
                 if let Some(rt) = self.rt.take() {
                     let (core, state, poll, on_key, hooks) = rt.into_parts();
-                    self.slot.core = core;
+                    self.slot.core.put(core);
                     self.slot.poll = poll;
                     self.slot.on_key = on_key;
-                    self.slot.hooks = hooks;
+                    self.slot.hooks = Some(hooks);
                     self.slot.shared.restore_state(state);
                 }
             }
         }
-        let dummy_core = RuntimeCore::new(self.core.viewport, self.core.env, TextSystem::default());
-        let dummy_hooks = RuntimeHooks::new(self.hooks.view);
-        let core = std::mem::replace(&mut self.core, dummy_core);
-        let hooks = std::mem::replace(&mut self.hooks, dummy_hooks);
+        // A lend moves the tree and hooks out and back: no placeholder core, no text system, and
+        // no `RuntimeCore::new`, whose headless clock resets would wipe an active recording.
+        // The shared state is another window's too, so it is taken first: a peer's lend makes
+        // `take_state` panic, and an unwind there must leave this window's tree and hooks whole.
+        assert!(self.core.0.is_some() && self.hooks.is_some(), "shared runtime is already lent");
         let state = self.shared.take_state();
+        let core = self.core.take();
+        let hooks = self.hooks.take().expect("shared runtime hooks are already lent");
         let rt = Runtime::from_parts(core, state, self.poll, self.on_key, hooks);
         let mut guard = Guard { slot: self, rt: Some(rt) };
         f(guard.rt.as_mut().expect("temporary runtime present"))
     }
 }
 
-/// Builds a [`SharedRuntime<S>`] for a shared secondary window described by `spec`.
-pub(crate) fn shared_runtime_for_spec<S: 'static>(
+/// Builds the per-window [`RuntimeCore`] and [`RuntimeHooks<S>`] for a shared secondary window
+/// described by `spec`, applying app-level `defaults` and window-level overrides.
+pub(crate) fn shared_window_parts<S: 'static>(
     spec: &SharedWindowSpec<S>,
-    shared: Rc<SharedState<S>>,
+    defaults: &SharedWindowDefaults,
     size: (f32, f32),
     env: Env,
     waker: Waker,
     font_smoothing_override: Option<crate::FontSmoothing>,
     respect_user_font_smoothing: bool,
-) -> SharedRuntime<S> {
-    let defaults = shared.defaults();
+) -> (RuntimeCore, RuntimeHooks<S>) {
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
     let mut core = RuntimeCore::new(size, env, text);
     core.motion.enable_motion_needs_cause();
@@ -402,8 +477,10 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     core.set_live_waker(waker.clone());
     #[cfg(feature = "hot")]
     if crate::hot::enabled() {
-        core.frame.set_hot(crate::hot::Session::connect(waker.clone()));
+        core.frame.set_hot(crate::hot::Session::connect(waker));
     }
+    #[cfg(not(feature = "hot"))]
+    let _ = waker;
     core.set_srgb_blend(spec.srgb_blend.unwrap_or(defaults.srgb_blend));
     let smoothing = font_smoothing_override
         .or(spec.font_smoothing)
@@ -419,6 +496,7 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     if let Some(on) = defaults.trackpad_momentum {
         core.set_trackpad_momentum(on);
     }
+    core.set_in_window_popup_menus(defaults.in_window_popup_menus);
     core.set_tab_visits_controls(defaults.tab_visits_controls);
     core.set_max_native_materials(defaults.max_native_materials);
     core.set_reveal_fps(defaults.reveal_fps);
@@ -431,14 +509,41 @@ pub(crate) fn shared_runtime_for_spec<S: 'static>(
     hooks.on_visibility = spec.on_visibility;
     hooks.on_ime = spec.on_ime;
 
+    (core, hooks)
+}
+
+/// Builds a [`SharedRuntime<S>`] for a shared secondary window described by `spec`.
+pub(crate) fn shared_runtime_for_spec<S: 'static>(
+    spec: &SharedWindowSpec<S>,
+    shared: Rc<SharedState<S>>,
+    size: (f32, f32),
+    env: Env,
+    waker: Waker,
+    font_smoothing_override: Option<crate::FontSmoothing>,
+    respect_user_font_smoothing: bool,
+) -> SharedRuntime<S> {
+    let defaults = shared.defaults();
+    let (core, hooks) = shared_window_parts(
+        spec,
+        &defaults,
+        size,
+        env,
+        waker.clone(),
+        font_smoothing_override,
+        respect_user_font_smoothing,
+    );
     let peer = shared.subscribe(waker);
     SharedRuntime::new(core, shared, peer, spec.poll, spec.on_key, hooks)
 }
 
-/// Host-side runtime storage: either an owned [`Runtime<S>`] (zero overhead) or a
+/// Host-side runtime storage: either an owned, boxed [`Runtime<S>`] or a
 /// [`SharedRuntime<S>`] borrowing a shared [`SharedState<S>`].
+// `Owned` is boxed so the launch moves a pointer, not a runtime holding the app's state;
+// `Shared` holds no state, so its size doesn't depend on the app.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum HostRuntime<S: 'static> {
-    Owned(Runtime<S>),
+    /// Boxed, so hosts move it as a pointer (`tooling::runtime_for_configured`).
+    Owned(Box<Runtime<S>>),
     Shared(SharedRuntime<S>),
     #[doc(hidden)]
     Transitioning,
@@ -446,15 +551,17 @@ pub(crate) enum HostRuntime<S: 'static> {
 
 impl<S: 'static> From<Runtime<S>> for HostRuntime<S> {
     fn from(rt: Runtime<S>) -> Self {
-        Self::Owned(rt)
+        Self::Owned(Box::new(rt))
     }
 }
 
 impl<S: 'static> HostRuntime<S> {
     /// Installs `rt.state` into a late-bound `shared` slot (created by [`App::shared_window`])
     /// and returns a [`HostRuntime::Shared`] subscribed with `waker`.
+    // The host's boxed runtime (`HostRuntime::Owned`), passed on as a pointer.
+    #[allow(clippy::boxed_local)]
     pub(crate) fn from_owned_with_shared(
-        rt: Runtime<S>,
+        rt: Box<Runtime<S>>,
         shared: Rc<SharedState<S>>,
         waker: Waker,
         defaults: SharedWindowDefaults,
@@ -494,7 +601,7 @@ impl<S: 'static> HostRuntime<S> {
     pub(crate) fn core(&self) -> &RuntimeCore {
         match self {
             Self::Owned(rt) => rt.core(),
-            Self::Shared(rt) => &rt.core,
+            Self::Shared(rt) => rt.core(),
             Self::Transitioning => unreachable!(),
         }
     }
@@ -502,7 +609,7 @@ impl<S: 'static> HostRuntime<S> {
     pub(crate) fn core_mut(&mut self) -> &mut RuntimeCore {
         match self {
             Self::Owned(rt) => rt.core_mut(),
-            Self::Shared(rt) => &mut rt.core,
+            Self::Shared(rt) => rt.core_mut(),
             Self::Transitioning => unreachable!(),
         }
     }
@@ -683,3 +790,6 @@ impl<S: 'static> std::ops::DerefMut for HostRuntime<S> {
         self.as_owned_mut()
     }
 }
+
+#[cfg(test)]
+mod tests;

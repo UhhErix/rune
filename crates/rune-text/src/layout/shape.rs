@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use parley::{
-    Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, Layout, LayoutContext,
+    Alignment, FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, Layout, LayoutContext,
     LineHeight, StyleProperty,
 };
 
@@ -17,7 +17,7 @@ use crate::{
 use rune_core::tok::{Family, OpticalSize, TextStyle};
 
 use super::span_map::SpanMap;
-use super::{hash, inline_fit, line_break};
+use super::{hash, inline_fit, justify, line_break};
 
 /// How strictly Japanese and Chinese lines break, one switch. `Strict` (JIS X 4051, UAX #14's
 /// default) never starts a line with a small kana (ぁ ッ ャ), ー or 々. `Normal` is Chromium's
@@ -112,6 +112,9 @@ impl TextSystem {
             let k = hash::mix_element_features(k, element_features);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });
+        // Total-fit text shapes its spaces narrower (`justify`), so it keys apart.
+        let fit = spec.total_fit && align == Alignment::Justify && justify::eligible(text, blocks, style, base);
+        let shape_key = if fit { shape_key ^ justify::KEY } else { shape_key };
         // Pretty wrapping breaks only wrapped proportional text again.
         let pretty = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
         let key = hash::mix_code_block(hash::break_key(shape_key, max_width, align, has_indented_blocks.then_some(blocks), text_indent, hanging_indent), spec.code_block, has_indented_blocks.then_some(blocks)) ^ if pretty { 0x7072_6574_7479_0001 } else { 0 };
@@ -202,7 +205,7 @@ impl TextSystem {
             });
         }
         let indented = has_indented_blocks || !pills.is_empty() || !padded_boxes.is_empty();
-        let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, text, blocks, spec.code_block, text_indent, hanging_indent, indented, style.size, scale, max_width, wrap_anywhere, pretty, &no_wrap);
+        let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, text, blocks, spec.code_block, text_indent, hanging_indent, indented, style.size, scale, max_width, wrap_anywhere, pretty, &no_wrap, fit.then_some(-justify::BASE_EM * style.size * scale));
         if cache
             && let Some(prev) = self.shapes.get(&shape_key).copied()
             && let Some(Entry { value: shaped, used, .. }) = self.layouts.get(&prev)
@@ -215,7 +218,7 @@ impl TextSystem {
             if moves { self.layouts.remove(&prev); self.glyph_cache.forget(&l); }
             let layout = Rc::make_mut(&mut l);
             break_lines(layout);
-            layout.align(align, AlignmentOptions::default());
+            layout.align(align, justify::alignment(fit));
             // Re-broken, in place or as a copy: whatever it draws now is its own.
             self.layout_ids.build(&l);
             self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key));
@@ -257,7 +260,7 @@ impl TextSystem {
         } else {
             SpanMap::empty()
         };
-        self.load_fallbacks(text, style, &mono_spans, &flat_styles, &routes, language);
+        self.load_fallbacks(text, style, spans, &mono_spans, &flat_styles, &routes, language);
         // `trak` tracking at the point size (see `trak.rs`), on top of `style.tracking`. An
         // explicit optical size `o` picks the entry instead, as Core Text tracks `o`-point text
         // scaled to the set size; spans scale the lookup with their size. Each style range gets
@@ -378,6 +381,7 @@ impl TextSystem {
         } else {
             Vec::new()
         };
+        // Code never takes ligatures (`->` stays two characters); later features override earlier.
         let off = [b"liga", b"clig", b"calt", b"dlig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 0));
         let unligated: Vec<parley::FontFeature> = features.iter().chain(&off).copied().collect();
         let resolved_styles = if !flat_styles.is_empty() || !script_runs.is_empty() || self.script_fallbacks.contains_key(b"Zmth") {
@@ -471,9 +475,6 @@ impl TextSystem {
         let span_range = |s: &Span| (s.start as usize).min(text.len())..(s.end as usize).min(text.len());
         let given_map = SpanMap::new(spans.iter().zip(&span_spacing).filter_map(|(s, &v)| v.map(|v| (span_range(s), v))));
         // `exact` overrides the predicted spacing with each run's own, by byte range.
-        // Code never takes ligatures (`->` stays two characters); later features override earlier.
-        let off = [b"liga", b"clig", b"calt", b"dlig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 0));
-        let unligated: Vec<parley::FontFeature> = features.iter().chain(&off).copied().collect();
         type Spacings = [(std::ops::Range<usize>, f32)];
         let build = |lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, bold: &[(std::ops::Range<usize>, u32)]| {
             let mut b = lcx.ranged_builder(fcx, text, scale, true);
@@ -525,6 +526,9 @@ impl TextSystem {
             }
             if base_spacing != 0.0 {
                 b.push_default(StyleProperty::LetterSpacing(base_spacing));
+            }
+            if fit {
+                b.push_default(StyleProperty::WordSpacing(-justify::BASE_EM * style.size));
             }
             let mut layout_span = 0u32;
             for (i, s) in spans.iter().enumerate() {
@@ -742,7 +746,10 @@ impl TextSystem {
         if mismatch {
             layout = build(&mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &bold);
         }
-        layout.align(align, AlignmentOptions::default());
+        layout.align(align, justify::alignment(fit));
+        if !self.has_unresolved_fallback && layout_has_notdef(&layout) {
+            self.has_unresolved_fallback = true;
+        }
         let l = Rc::new(layout);
         self.layout_ids.build(&l);
         if cache {
@@ -754,4 +761,20 @@ impl TextSystem {
         }
         l
     }
+}
+
+fn layout_has_notdef(layout: &Layout<Ink>) -> bool {
+    for line in layout.lines() {
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                if crate::is_hidden_size(gr.run().font_size()) {
+                    continue;
+                }
+                if gr.glyphs().any(|g| g.id == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

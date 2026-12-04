@@ -78,6 +78,14 @@ pub(crate) struct TxCold {
     pub(crate) drop_op_set: Option<Option<crate::DragOperation>>,
     /// `Tx::set_drop_description`: `Some(desc)` overrides the hovered target's drop description.
     pub(crate) drop_desc_set: Option<Option<crate::el::DropDescription>>,
+    /// `Tx::finish_drop`: pending `(FileDragId, Option<DragOperation>)` resolutions for `Ask` drops.
+    pub(crate) drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
+    /// `Tx::drag_repeat_after`.
+    pub(crate) drag_repeat_after: Option<std::time::Duration>,
+    /// `Tx::link_rect`.
+    pub(crate) link_rect: Option<[f32; 4]>,
+    /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).
+    pub(crate) app_drag_pointer: Option<[f32; 2]>,
     pub(crate) shortcut_activation_token: Option<String>,
     pub(crate) copy: Option<crate::ClipboardWrite>,
     pub(crate) copy_image_callback: Option<CopyImageCallback>,
@@ -91,6 +99,7 @@ pub(crate) struct TxCold {
     pub(crate) clipboard_format_reads: Vec<(String, ClipboardFormatRead)>,
     pub(crate) primary_format_reads: Vec<(String, ClipboardFormatRead)>,
     pub(crate) frame_captures: Vec<crate::frame::capture::CaptureRequest>,
+    pub(crate) after_presented: Vec<crate::frame::after_presented::AfterPresentedRequest>,
     pub(crate) pick_reads: Vec<PickRead>,
     /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
     pub(crate) subtree_captures: Vec<SubtreeCaptureRequest>,
@@ -239,6 +248,7 @@ impl TxCold {
         self.clipboard_format_reads.extend(one.clipboard_format_reads);
         self.primary_format_reads.extend(one.primary_format_reads);
         self.frame_captures.extend(one.frame_captures);
+        self.after_presented.extend(one.after_presented);
         if let Some(one) = one.trace {
             let trace = self.trace.get_or_insert_with(Default::default);
             trace.events.extend(one.events);
@@ -311,6 +321,7 @@ impl TxCold {
             self.select = one.select;
             self.select_from_change = one.select_from_change;
         }
+        self.drop_finishes.extend(one.drop_finishes);
         self.shared_windows.extend(one.shared_windows);
     }
 }

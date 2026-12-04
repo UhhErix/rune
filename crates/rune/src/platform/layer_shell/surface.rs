@@ -106,6 +106,17 @@ impl LayerSurface {
                 }
             }
         }
+        let shortcuts_inhibit = Arc::new(std::sync::Mutex::new(
+            shortcuts_inhibit::ShortcutsInhibitorSlot::default(),
+        ));
+        if options.inhibit_shortcuts
+            && keyboard::supports_keys(options.keys, layer.version(), seat.is_some())
+            && let Some(seat_ref) = seat.as_ref()
+            && let Some(manager) = globals.shortcuts_inhibit_manager()
+        {
+            crate::sync::lock_unpoisoned(&shortcuts_inhibit)
+                .create_if_requested(&manager, &surface, seat_ref, &qh);
+        }
         let (scale, current_scale, fractional_scale, viewport) =
             if let Some((frac_mgr, viewporter)) = globals.fractional_scale_globals() {
                 (
@@ -134,6 +145,7 @@ impl LayerSurface {
             text_input,
             idle_inhibit,
             idle_inhibitor,
+            shortcuts_inhibit,
             scale,
             fractional_scale,
             viewport,
@@ -158,6 +170,7 @@ impl LayerSurface {
             seen_drain_gen,
             close_reason: None,
             wake: None,
+            secure_focus: false,
             key_watchdog: None,
             #[cfg(test)]
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
@@ -177,11 +190,23 @@ impl LayerSurface {
     pub(crate) fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
         self.state.dnd.set_wake(wake.clone());
         self.wake = Some(wake);
+        if !self.options.release_keys_on_stall {
+            return;
+        }
         let Some(layer) = self.role.layer() else { return };
         if keyboard::interactivity(self.options.keys, layer.version(), hold_keys)
             == keyboard::Interactivity::Exclusive
         {
             self.arm_key_watchdog(|| {});
+        }
+    }
+
+    /// Publishes whether keyboard focus is inside a secure (password) field so the watchdog never
+    /// releases exclusive keys while secrets may be typed.
+    pub(crate) fn set_secure_focus(&mut self, secure: bool) {
+        self.secure_focus = secure;
+        if let Some(watchdog) = &self.key_watchdog {
+            watchdog.set_secure_focus(secure);
         }
     }
 
@@ -192,8 +217,12 @@ impl LayerSurface {
     }
 
     /// Runs `send` and arms the exclusive-keyboard watchdog under its lock, lazily spawning the
-    /// watchdog thread on the first exclusive hold when a loop waker is attached.
+    /// watchdog thread on the first exclusive hold when enabled and a loop waker is attached.
     fn arm_key_watchdog(&mut self, send: impl FnOnce()) {
+        if !self.options.release_keys_on_stall {
+            send();
+            return;
+        }
         if self.key_watchdog.is_none()
             && !self.state.readiness.closed()
             && let Some(wake) = &self.wake
@@ -207,15 +236,24 @@ impl LayerSurface {
                 return;
             };
             let conn = self.globals.conn().clone();
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(&conn));
             let surface = self.surface.clone();
-            self.key_watchdog = key_watchdog::KeyWatchdog::spawn(stall, wake.clone(), move || {
-                layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-                surface.commit();
-                conn.flush().ok();
-                eprintln!(
-                    "rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"
-                );
-            });
+            let shortcuts_inhibit = Arc::clone(&self.state.shortcuts_inhibit);
+            self.key_watchdog = key_watchdog::KeyWatchdog::spawn_fd(
+                fd,
+                stall,
+                self.secure_focus,
+                wake.clone(),
+                move || {
+                    crate::sync::lock_unpoisoned(&shortcuts_inhibit).watchdog_release();
+                    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                    surface.commit();
+                    conn.flush().ok();
+                    eprintln!(
+                        "rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"
+                    );
+                },
+            );
         }
         match &self.key_watchdog {
             Some(watchdog) => watchdog.arm_with(send),
@@ -364,6 +402,7 @@ impl LayerSurface {
                 None => send(),
             }
         }
+        self.restore_shortcuts_inhibit_on_key_request();
         self.queue.flush().ok();
         let effects = keyboard::step(&mut self.state.keyboard_focus, keyboard::FocusEvent::Requested);
         effects.into_iter().any(|keyboard::FocusEffect::Focus(focused)| focused)
@@ -492,9 +531,11 @@ impl LayerSurface {
     }
 
     /// Requests a `wl_surface.frame` callback on this surface's private queue without committing,
-    /// so it commits alongside the buffer in the immediately following `queue.present`.
-    pub fn request_frame(&mut self) {
-        if self.state.readiness.closed() || self.state.readiness.closing() { return; }
+    /// so it commits alongside the buffer in the immediately following `queue.present`, returning
+    /// its callback id when requested.
+    pub fn request_frame(&mut self) -> Option<u64> {
+        if self.state.readiness.closed() || self.state.readiness.closing() { return None; }
+        let mut requested = None;
         for effect in frame_callback::step(&mut self.state.frame, frame_callback::Event::Request) {
             let frame_callback::Effect::Request(id) = effect;
             if let Some((_, prev)) = self.state.frame_callback.take() {
@@ -502,7 +543,9 @@ impl LayerSurface {
             }
             let cb = self.surface.frame(&self.queue.handle(), id);
             self.state.frame_callback = Some((id, cb));
+            requested = Some(id);
         }
+        requested
     }
 
     /// True when acquiring and presenting a buffer is still permitted on this surface.
@@ -622,6 +665,7 @@ impl LayerSurface {
             input: std::mem::take(&mut self.state.input),
             scale: self.state.readiness.take_scale(),
             closed: self.state.readiness.close_kind(),
+            frame_done: std::mem::take(&mut self.state.frame_done),
         }
     }
 
@@ -639,6 +683,7 @@ impl LayerSurface {
             self.flush_checked();
         }
         self.state.input.clear();
+        self.state.frame_done.clear();
         self.state.readiness.close_kind()
     }
 
@@ -714,6 +759,7 @@ impl LayerSurface {
         if let Some((_, cb)) = self.state.frame_callback.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         }
+        self.state.frame_done.clear();
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         } else {
@@ -722,6 +768,7 @@ impl LayerSurface {
         self.teardown_dnd(false);
         self.end_catcher();
         self.state.end_idle_inhibit();
+        self.state.end_shortcuts_inhibit();
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_text_input_gone();
         self.state.input.clear();
@@ -769,6 +816,7 @@ impl Drop for LayerSurface {
         self.teardown_dnd(true);
         self.end_catcher();
         self.state.end_idle_inhibit();
+        self.state.end_shortcuts_inhibit();
         if let Some(fs) = self.state.fractional_scale.take() { fs.destroy(); }
         if let Some(vp) = self.state.viewport.take() { vp.destroy(); }
         if let Some(ti) = self.state.text_input.take() { ti.destroy(); }

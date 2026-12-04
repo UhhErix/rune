@@ -76,7 +76,7 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); }
+            { w.native.prime.stop(); w.reset_launch_display(); }
         }
         self.secure_input.set(false);
         self.idle_inhibit.release();
@@ -129,6 +129,7 @@ impl Host {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
             self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
+            self.cancel_window_after_presented();
             self.app.rt_mut().cancel_pointer();
             self.files = FileDrop::default();
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -183,6 +184,7 @@ impl Host {
             self.win = None;
             self.native_handle.native.ready.store(false, Ordering::Release);
             self.native_handle.native.number.store(0, Ordering::Release);
+            self.native_handle.native.concealed.store(false, Ordering::Release);
             self.native_handle.set_transient_outcome(None);
             let rt = self.app.rt_mut();
             rt.set_window_backdrop(crate::WindowBackdrop::None);
@@ -247,7 +249,7 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); }
+            { w.native.prime.stop(); w.reset_launch_display(); }
         }
         #[cfg(target_os = "windows")]
         self.look_stale();
@@ -259,11 +261,19 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
+        self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();
         self.files = FileDrop::default();
         if let Some(w) = &mut self.win { w.apply_pointer_lock_core(self.app.rt_mut(), false); w.apply_cursor_core(self.app.rt(), false); }
         self.mods = ModifiersState::empty();
-        if let Some(w) = &self.win { w.hide(); }
+        if let Some(w) = &self.win {
+            w.hide();
+            #[cfg(target_os = "macos")]
+            let restore_native = !w.is_panel();
+            #[cfg(not(target_os = "macos"))]
+            let restore_native = true;
+            self.native_handle.clear_concealed_on_hide(restore_native);
+        }
     }
 
     /// Gives up the window and surface, and releases or parks the GPU and renderer when closed
@@ -305,6 +315,7 @@ impl Host {
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.native.number.store(0, Ordering::Release);
+        self.native_handle.native.concealed.store(false, Ordering::Release);
         self.native_handle.set_transient_outcome(None);
         // Release compositor holds before inspecting `self.gpu` so `Arc::strong_count(&gpu)`
         // reflects sibling live windows/overlays rather than this window's own compositor.

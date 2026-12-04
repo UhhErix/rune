@@ -148,7 +148,7 @@ impl AnyHost for Host {
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))
-            .chain(dxgi_present_deadline(win, self.frame_presented.has_pending()))
+            .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable()))
             .chain(self.window_script.as_ref().and_then(|s| s.next_at()))
             .min()
     }
@@ -466,12 +466,15 @@ impl Host {
         if self.poll_gpu_loss() { return; }
         #[cfg(target_os = "macos")]
         if let Some(shadow) = self.win.as_ref().and_then(|w| w.native.shadow.as_ref()) { shadow.turn(); }
+        self.after_presented_new_turn();
         self.drain_frame_presented();
+        #[cfg(target_os = "macos")]
+        self.poll_macos_launch_display(event_loop);
         self.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         if matches!(cause, StartCause::ResumeTimeReached { .. }) && let Some(w) = &self.win { w.cursor.reassert(); }
         if self.window_script.is_some() { self.replay_window_script(crate::time::now()); }
         #[cfg(target_os = "windows")]
-        if let Some(w) = &self.win { w.native.cloak.lift_if_due(&w.window, crate::time::now()); }
+        if let Some(w) = &self.win { w.native.cloak.lift_if_due(&w.window, crate::time::now(), self.native_handle.is_concealed()); }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         self.watch_handover(crate::time::now());
         #[cfg(target_os = "windows")]
@@ -732,11 +735,21 @@ impl Host {
     /// Drains any landed presentation timestamps on the active platform without blocking.
     pub(in crate::window) fn drain_frame_presented(&mut self) {
         #[cfg(target_os = "macos")]
-        self.frame_presented.drain();
+        {
+            let mut comps = Vec::new();
+            self.frame_presented.drain_with(|seq, at| {
+                comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
+            });
+            self.apply_drawable_after_presented(&comps);
+            if self.after_presented.has_pending_drawable() && !self.frame_presented.has_pending() {
+                self.drain_macos_after_presented_only();
+            }
+        }
         #[cfg(target_os = "windows")]
         self.poll_dxgi_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.poll_wayland_present();
+        self.poll_window_after_presented_next_turn();
     }
 
     /// Drains landed completions, then drops orphaned in-flight presentation tracking after a
@@ -756,30 +769,29 @@ impl Host {
 
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn poll_dxgi_present(&mut self) {
-        if !self.frame_presented.has_pending() {
-            if let Some(w) = self.win.as_mut() {
-                w.native.dxgi_present.clear_waiting();
-            }
+        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() {
+            if let Some(w) = self.win.as_mut() { w.native.dxgi_present.clear_waiting(); }
             return;
         }
         let Some(w) = self.win.as_mut() else { return };
         let Some(surface) = w.surface.as_ref() else { return };
         let hz = super::draw::display_hz(w);
-        w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, crate::time::now(), hz);
+        let mut after_comps = Vec::new();
+        let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, crate::time::now(), hz, &mut after_comps);
+        let outcomes: Vec<_> = after_comps.into_iter().map(|(seq, at)| (seq, crate::PresentedOutcome::Presented(at))).collect();
+        self.apply_drawable_after_presented(&outcomes);
+        if stopped { self.resolve_dxgi_after_presented_without_clock(); }
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn poll_wayland_present(&mut self) {
-        if !self.wayland || !self.frame_presented.wanted() {
-            return;
-        }
-        let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) else {
-            return;
-        };
-        let mut completions = Vec::new();
-        wp.poll(&mut completions);
-        if !completions.is_empty() {
-            self.frame_presented.apply_completions(completions);
+        if !self.wayland || (!self.frame_presented.wanted() && !self.after_presented.has_pending_wayland_presentation()) { return; }
+        let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) else { return };
+        let mut outcomes = Vec::new();
+        wp.poll_outcomes(&mut outcomes);
+        if !outcomes.is_empty() {
+            self.frame_presented.apply_completions(outcomes.iter().map(|&(seq, o)| (seq, o.presented_at())));
+            self.apply_wayland_after_presented(&outcomes);
         }
     }
 }

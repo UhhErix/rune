@@ -198,21 +198,25 @@ pub fn extra_args() -> &'static [String] {
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
 pub(crate) fn runtime_for<S: 'static>(spec: &AppSpec<S>, state: S, size: (f32, f32), env: Env, waker: Waker) -> Runtime<S> {
-    runtime_for_configured(spec, state, size, env, waker, None)
+    *runtime_for_configured(spec, Box::new(state), size, env, waker, None)
 }
 
+/// The state comes in boxed and the runtime goes out boxed: an unoptimised build gives every move
+/// of a value its own stack slot, so moving an app's state and its runtime by value through the
+/// launch made the debug frames grow with the state's size (a large state overflowed Windows' 1 MB
+/// main-thread stack).
 pub(crate) fn runtime_for_configured<S: 'static>(
     spec: &AppSpec<S>,
-    state: S,
+    state: Box<S>,
     size: (f32, f32),
     env: Env,
     waker: Waker,
     config: Option<crate::app::RuntimeConfig<S>>,
-) -> Runtime<S> {
+) -> Box<Runtime<S>> {
     crate::marks::mark("text.begin");
     let text = TextSystem::for_window(spec.fonts, spec.families);
     crate::marks::mark("text.fonts");
-    let mut rt = Runtime::with_text(state, spec.view, size, env, text);
+    let mut rt = Runtime::boxed(state, spec.view, size, env, text);
     rt.poll = spec.poll;
     rt.on_key = spec.on_key;
     rt.motion.enable_motion_needs_cause();
@@ -264,6 +268,7 @@ pub(crate) fn runtime_for_configured<S: 'static>(
 mod args;
 #[path = "tooling/crop.rs"]
 mod crop;
+mod discovery;
 #[path = "tooling/eased_input.rs"]
 mod eased_input;
 pub(crate) use eased_input::step_resize;
@@ -452,6 +457,7 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
         && windows.iter().any(crate::AnyWindowSpec::is_shared)
         && args.html.is_none()
         && !args.list_scenes
+        && args.list_stories.is_none()
     {
         return run_headless_windows_selected(windows, index, args, scale);
     }
@@ -474,14 +480,19 @@ pub fn initial_state<S: 'static>(spec: &AppSpec<S>, scene: Option<&str>) -> S {
 
 /// `state` with the named scene applied.
 pub(crate) fn with_scene<S: 'static>(spec: &AppSpec<S>, mut s: S, scene: Option<&str>) -> S {
+    apply_scene(spec, &mut s, scene);
+    s
+}
+
+/// Applies the named scene to `s`.
+pub(crate) fn apply_scene<S: 'static>(spec: &AppSpec<S>, s: &mut S, scene: Option<&str>) {
     if let Some(name) = scene {
         let Some((_, f)) = spec.scenes.iter().find(|(n, _)| *n == name) else {
             let names: Vec<_> = spec.scenes.iter().map(|(n, _)| *n).collect();
             die(&format!("no scene {name:?}; scenes: {}", names.join(", ")));
         };
-        f(&mut s);
+        f(s);
     }
-    s
 }
 
 /// The script's displays and pointer, which headless `place()` resolves against. Without
