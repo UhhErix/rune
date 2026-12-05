@@ -178,10 +178,9 @@ impl RuntimeCore {
                 self.paint.keep.cycles.note_missed("a rotation on a colour icon");
             }
             if let Some(image) = self.images.place(pixels, [drawn, drawn]) {
-                // The same image flags a picture carries: premultiplied alpha, and
-                // `El::saturate` packed above the flag bits.
-                let mut flags = if image.premultiplied { crate::render::shader_consts::IMAGE_FLAG_PREMULTIPLIED } else { 0 };
-                flags |= crate::render::image_saturation_bits(n.vis.saturation);
+                // The same image flags a picture carries (premultiplied alpha, Display P3),
+                // and `El::saturate` packed above the flag bits.
+                let flags = placed_image_flags(&image) | crate::render::image_saturation_bits(n.vis.saturation);
                 self.instances.push(Instance {
                     rect: [pos[0], pos[1], drawn, drawn],
                     radii: [0.0; 4],

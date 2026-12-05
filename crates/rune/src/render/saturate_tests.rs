@@ -20,7 +20,7 @@ fn saturation_bits_sit_above_the_image_flags() {
     assert_eq!(image_saturation_bits(f32::NAN), 0);
     assert_eq!(image_saturation_bits(0.0) >> sc::IMAGE_SATURATION_SHIFT, 1);
     assert_eq!(image_saturation_bits(0.5) >> sc::IMAGE_SATURATION_SHIFT, 1 + sc::IMAGE_SATURATION_SCALE / 2);
-    let all = sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_TINT | sc::IMAGE_FLAG_NEAREST;
+    let all = sc::IMAGE_FLAG_PREMULTIPLIED | sc::IMAGE_FLAG_TINT | sc::IMAGE_FLAG_NEAREST | sc::IMAGE_FLAG_DISPLAY_P3;
     assert_eq!(image_saturation_bits(0.45) & all, 0);
     // The largest code plus every flag is still an integer an f32 holds exactly.
     let top = image_saturation_bits(1.0e9) | all;

@@ -172,7 +172,7 @@ impl RuntimeCore {
         if !matches!(self.frame.queue.iter().nth(pos), Some(Action::Focus(..))) { return false; }
         let mut tx = self.transaction(app);
         let action = self.frame.queue.remove(pos);
-        let res = self.run_action(app, action, &mut tx);
+        let res = self.run_action(app, action, None, &mut tx);
         self.commit.dirty |= res.ran;
         if res.shared {
             app.notify_state_changed();
@@ -325,9 +325,7 @@ impl RuntimeCore {
         let flag = |key: &str| event[key].as_bool().unwrap_or(false);
         let mods = crate::input::key_table::web_mods(flag("shift"), flag("ctrl"), flag("alt"), flag("meta"));
         let name = event["key"].as_str().unwrap_or_default();
-        let code = event["code"].as_str().filter(|c| !c.is_empty() && !c.contains('+'))
-            .and_then(|c| c.parse::<crate::Shortcut>().ok())
-            .map(|s| s.physical_key());
+        let code = event["code"].as_str().and_then(crate::input::key_table::physical_key_from_dom);
         let key = match crate::input::key_table::named_key_from_str(name) {
             Some(crate::Key::Media(_)) if !self.kbd.media_keys => return false,
             Some(key) => key,

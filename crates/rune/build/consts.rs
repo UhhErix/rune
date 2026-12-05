@@ -245,6 +245,11 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> ParsedShaderConsts {
         "IMAGE_FLAG_NEAREST",
         capture_once(shader_path, "image nearest bit", &fs, "let nearest = (flags & {}) != 0u;")[0],
     );
+    let image_flag_display_p3 = parse_u32(
+        shader_path,
+        "IMAGE_FLAG_DISPLAY_P3",
+        capture_once(shader_path, "image display p3 bit", &fs, "let display_p3 = (flags & {}) != 0u;")[0],
+    );
     let image_saturation_shift = parse_u32(
         shader_path,
         "IMAGE_SATURATION_SHIFT",
@@ -256,7 +261,7 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> ParsedShaderConsts {
         capture_once(shader_path, "image saturation scale", &fs, "let sat = f32(sat_code - 1u) / {};")[0],
     )
     .0 as u32;
-    assert_eq!(1 << image_saturation_shift, image_flag_nearest << 1, "{shader_path}: saturation must sit above the image flag bits");
+    assert_eq!(1 << image_saturation_shift, image_flag_display_p3 << 1, "{shader_path}: saturation must sit above the image flag bits");
     let wrap_fn = wgsl_block(shader_path, &shader_code, "fn", "wrap_texel");
     let image_wrap_extend = parse_u32(
         shader_path,
@@ -477,6 +482,7 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> ParsedShaderConsts {
     writeln!(out, "pub const IMAGE_FLAG_PREMULTIPLIED: u32 = {image_flag_premul};").unwrap();
     writeln!(out, "pub const IMAGE_FLAG_TINT: u32 = {image_flag_tint};").unwrap();
     writeln!(out, "pub const IMAGE_FLAG_NEAREST: u32 = {image_flag_nearest};").unwrap();
+    writeln!(out, "pub const IMAGE_FLAG_DISPLAY_P3: u32 = {image_flag_display_p3};").unwrap();
     writeln!(out, "pub const IMAGE_SATURATION_SHIFT: u32 = {image_saturation_shift};").unwrap();
     writeln!(out, "pub const IMAGE_SATURATION_SCALE: u32 = {image_saturation_scale};").unwrap();
     writeln!(out, "pub const IMAGE_WRAP_EXTEND: u32 = {image_wrap_extend};").unwrap();

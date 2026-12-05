@@ -171,6 +171,7 @@ impl RuntimeCore {
             hold_windows,
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
+            released_layouts: &mut self.commit.apply_scratch.released_layouts,
             panic: &mut self.commit.panic,
             active_drag,
             dnd_preview,
@@ -588,7 +589,7 @@ impl Measurement<'_> {
                     n.virtual_mount = quiet;
                 }
             }
-            if self.committing { release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused); }
+            if self.committing { release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts); }
             taffy.finish_flatten();
             let (taffy, nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
             break ViewMeasured { layout: taffy, nodes, pending, reused, taken: taken_paths, above_fit_styles };

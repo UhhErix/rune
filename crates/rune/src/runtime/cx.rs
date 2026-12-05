@@ -28,6 +28,8 @@ pub(crate) struct ViewDefaults {
     pub(crate) help: Option<super::HelpLook>,
     /// [`Cx::press_cursor`].
     pub(crate) press_cursor: Option<crate::el::Cursor>,
+    /// [`Cx::disabled_cursor`].
+    pub(crate) disabled_cursor: Option<crate::el::Cursor>,
     /// [`Cx::web_focus`].
     pub(crate) web_focus: bool,
     /// [`Cx::press_on_return`].
@@ -40,6 +42,8 @@ pub(crate) struct ViewDefaults {
     pub(crate) option_tab: bool,
     /// [`Cx::no_focus_rescue`].
     pub(crate) no_focus_rescue: bool,
+    /// [`Cx::keyboard_focus_only`].
+    pub(crate) keyboard_focus_only: bool,
     /// [`Cx::force_focus_rings`].
     pub(crate) force_focus_rings: bool,
     /// [`Cx::mark_texts`].
@@ -210,6 +214,7 @@ impl CxCore {
     }
     pub(crate) fn help_look(&mut self, look: crate::HelpLook) { self.defaults.help = Some(look); }
     pub(crate) fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.defaults.press_cursor = Some(cursor); }
+    pub(crate) fn disabled_cursor(&mut self, cursor: crate::el::Cursor) { self.defaults.disabled_cursor = Some(cursor); }
     pub(crate) fn force_focus_rings(&mut self) { self.defaults.force_focus_rings = true; }
     pub(crate) fn web_focus(&mut self) { self.defaults.web_focus = true; }
     pub(crate) fn press_on_return(&mut self) { self.defaults.press_on_return = true; }
@@ -217,6 +222,7 @@ impl CxCore {
     pub(crate) fn focus_into_popovers(&mut self) { self.defaults.focus_into_popovers = true; }
     pub(crate) fn option_tab(&mut self) { self.defaults.option_tab = true; }
     pub(crate) fn no_focus_rescue(&mut self) { self.defaults.no_focus_rescue = true; }
+    pub(crate) fn keyboard_focus_only(&mut self) { self.defaults.keyboard_focus_only = true; }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
@@ -372,6 +378,35 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.core.press_cursor(cursor); }
+    /// The cursor a disabled control shows when it sets no [`El::cursor`](crate::El::cursor) of
+    /// its own—for example `Cursor::NotAllowed`. Applies to any live, visible control (a control
+    /// role such as `button`, `link`, `tab`, `checkbox`, `switch`, `radio`, `combobox`,
+    /// `option`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, `slider`, `spinbutton`,
+    /// `textbox`, `searchbox`, `treeitem`, or `gridcell`, an element with a press or drag
+    /// handler, or a text field) marked [`El::disabled`](crate::El::disabled) or
+    /// [`El::aria_disabled`](crate::El::aria_disabled), directly or through a disabled ancestor.
+    /// Containers such as `group`, `list`, and `radiogroup` are not controls, so gaps between
+    /// their children keep the cursor of what they sit in.
+    ///
+    /// A disabled control becomes a hit target for the cursor only: presses, focus, and hover
+    /// behave as before. An element's own `El::cursor` wins, and
+    /// [`El::no_disabled_cursor`](crate::El::no_disabled_cursor) opts a control out so the
+    /// enclosing cursor (including [`Self::press_cursor`]) shows through. Off by default. Set it
+    /// on every run of the view.
+    ///
+    /// ```
+    /// # use rune::{Cursor, Cx, El, Env, Runtime, col, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     cx.disabled_cursor(Cursor::NotAllowed);
+    ///     col().size(120.0, 40.0).child(el().role("button").size(120.0, 40.0).disabled(true))
+    /// }
+    /// # let mut rt = Runtime::new((), view, (120.0, 40.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.pointer_move(20.0, 20.0);
+    /// # assert_eq!(rt.cursor(), Cursor::NotAllowed);
+    /// ```
+    #[inline(always)]
+    pub fn disabled_cursor(&mut self, cursor: crate::el::Cursor) { self.core.disabled_cursor(cursor); }
     /// Every control that can take focus draws its keyboard focus ring (and its focus fill) as
     /// if the keyboard had focused it, whether or not it has focus: a developer tool for checking
     /// focus styles at a glance, as forcing `:focus` and `:focus-visible` on every focusable
@@ -470,6 +505,46 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn no_focus_rescue(&mut self) { self.core.no_focus_rescue(); }
+    /// Keep pointer presses from focusing controls across this window, treating every non-textbox
+    /// control as [`El::keyboard_focus_only`](crate::El::keyboard_focus_only) (including internal
+    /// focusable parts of composite controls, `El::on_key` ancestors, focusable scroll regions,
+    /// caret-browsing hosts, and right-clicks under [`Self::web_focus`]). Useful for canvas- or
+    /// viewport-centred windows whose unfocused `on_key` owns the keyboard while no control has
+    /// focus.
+    ///
+    /// Text fields still take focus on click, and individual controls can opt back into
+    /// click-focus with [`El::focus_on_press`](crate::El::focus_on_press). For focus, clicking any
+    /// other control acts like clicking plain content (blurring a focused field unless
+    /// [`El::preserve_focus_on_press`](crate::El::preserve_focus_on_press) is set). Tab, modal
+    /// initial focus, [`Tx::focus`](crate::Tx::focus) and assistive technology still reach every
+    /// control. Off by default. Set it on every run of the view.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, col, el};
+    ///
+    /// #[derive(Default)]
+    /// struct App { runs: usize }
+    /// fn view(_: &App, cx: &mut Cx<App>) -> El {
+    ///     cx.keyboard_focus_only();
+    ///     col().size(120.0, 60.0)
+    ///         .child(el().key("run").role("button").size(80.0, 24.0).focusable(true)
+    ///             .on_press(|s: &mut App| s.runs += 1))
+    ///         .child(el().key("list").role("list").size(80.0, 24.0).focusable(true)
+    ///             .focus_on_press())
+    /// }
+    /// let mut rt = Runtime::new(App::default(), view, (120.0, 60.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// let (x, y) = rt.find("run").unwrap();
+    /// rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.0);
+    /// assert_eq!(rt.state.runs, 1);
+    /// assert!(!rt.has_focus());
+    /// let (lx, ly) = rt.find("list").unwrap();
+    /// rt.pointer_down(lx, ly); rt.pointer_up(lx, ly); rt.frame(0.0);
+    /// let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    /// assert_eq!(focused.as_deref(), Some("list"));
+    /// ```
+    #[inline(always)]
+    pub fn keyboard_focus_only(&mut self) { self.core.keyboard_focus_only(); }
     /// Safe-area insets in logical points, in `[top, right, bottom, left]` order: the host
     /// override from [`Runtime::set_safe_area`](crate::Runtime::set_safe_area), else browser
     /// insets on the web, else `[0.0; 4]`. Apply these inside a full-canvas root so backgrounds
@@ -586,8 +661,9 @@ impl<S> Cx<S> {
     /// `GetUserPreferredUILanguages` fallback and live `WM_SETTINGCHANGE` `"Intl"` updates on
     /// Windows, `NSLocale.preferredLanguages` on macOS/iOS, `navigator.languages` on web, and
     /// POSIX `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG` elsewhere), performing no work before the
-    /// first frame. Tests and hosts can override
-    /// the list with [`Runtime::set_languages`](crate::Runtime::set_languages).
+    /// first frame. To read the OS list before a `Cx` or window exists (or on a background
+    /// thread), call [`rune::system_languages`](crate::system_languages). Tests and hosts can
+    /// override the list with [`Runtime::set_languages`](crate::Runtime::set_languages).
     ///
     /// ```
     /// use std::cell::RefCell;
