@@ -61,6 +61,7 @@ pub(super) struct Bar {
     pub(super) thumb: Live<[f32; 4]>,
     pub(super) fill: Live<Color>,
     pub(super) track_fill: Live<Color>,
+    pub(super) track_border: Live<Color>,
     pub(super) opacity: Live<f32>,
     pub(super) arrow_start: Live<[f32; 4]>,
     pub(super) arrow_end: Live<[f32; 4]>,
@@ -103,6 +104,7 @@ pub(super) fn kept(area_path: &str) -> Rc<Bar> {
                     thumb: Live::new([0.0; 4]),
                     fill: Live::new(Color::TRANSPARENT),
                     track_fill: Live::new(Color::TRANSPARENT),
+                    track_border: Live::new(Color::TRANSPARENT),
                     opacity: Live::new(1.0),
                     arrow_start: Live::new([0.0; 4]),
                     arrow_end: Live::new([0.0; 4]),
@@ -261,9 +263,19 @@ impl Bar {
         self.flowed(turned(&t, [from, t.top + t.inset, style.strip(), len]), at.viewport[0])
     }
 
+    pub(super) fn thumb_pressed(&self) -> bool {
+        matches!(self.press.get().get(), Some(BarPress::Thumb { .. }))
+    }
+
     pub(super) fn thumb_fill(&self) -> Color {
         let style = self.style();
-        if self.wide() { style.thumb_hover } else { style.thumb }
+        if self.thumb_pressed() {
+            style.thumb_press.unwrap_or(style.thumb_hover)
+        } else if self.wide() {
+            style.thumb_hover
+        } else {
+            style.thumb
+        }
     }
 
     pub(super) fn track_hovered(&self) -> bool {
@@ -301,15 +313,13 @@ impl Bar {
             _ => false,
         };
         let hovered = self.arrow_hover.get() == which;
-        let fill = if pressed {
-            a.press
+        if pressed {
+            (a.press, a.ink_press.unwrap_or(a.ink_hover))
         } else if hovered {
-            a.hover
+            (a.hover, a.ink_hover)
         } else {
-            Color::TRANSPARENT
-        };
-        let ink = if pressed || hovered { a.ink_hover } else { a.ink };
-        (fill, ink)
+            (Color::TRANSPARENT, a.ink)
+        }
     }
 
     /// Widens or narrows the thumb, and changes thumb, track and arrow colours, after the pointer
@@ -335,6 +345,7 @@ impl Bar {
         }
         self.fill.snap(self.thumb_fill());
         self.track_fill.snap(self.track_fill_color());
+        self.track_border.snap(style.track_border.map_or(Color::TRANSPARENT, |(_, c)| c));
         let (sf, si) = self.arrow_colors(ArrowHit::Start);
         let (ef, ei) = self.arrow_colors(ArrowHit::End);
         self.arrow_start_fill.snap(sf);

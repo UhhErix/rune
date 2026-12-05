@@ -160,6 +160,7 @@ impl RuntimeCore {
             }
             if !secure {
                 t.cold.uncopied.hash(&mut h);
+                t.cold.source_uncopied.hash(&mut h);
                 t.cold.blocks.hash(&mut h);
                 t.cold.soft_breaks.hash(&mut h);
             }
@@ -170,7 +171,7 @@ impl RuntimeCore {
             n.text_layout.as_ref().map(crate::text::TextLayout::address).hash(&mut h);
         }
         if !secure {
-            n.elided.map(|e| (e.head, e.tail)).hash(&mut h);
+            n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)).hash(&mut h);
         }
         if let Some(input) = n.input.as_deref() {
             let e = &input.edit;

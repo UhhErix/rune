@@ -53,6 +53,14 @@ pub(in crate::runtime) struct ModalScope {
     pub(in crate::runtime) outside: Vec<usize>,
 }
 
+/// Sequential Tab-order sort key for node `i`: positive `tab_index` values ascending before
+/// document-order (`tab_index <= 0`) nodes, tie-broken by tree index.
+#[inline]
+fn tab_sort_key(nodes: &[Node], i: usize) -> (i32, usize) {
+    let n = nodes[i].focus.order;
+    (if n > 0 { n } else { i32::MAX }, i)
+}
+
 /// Whether node `i` in `nodes` is not inert and has positive opacity along its ancestor chain.
 fn node_visible(nodes: &[Node], i: usize) -> bool {
     #[cfg(test)]
@@ -121,7 +129,6 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
         changed = true;
     }
     edit.set_single_line(input.single_line);
-    edit.set_max_len(input.max_len);
     if let Some(revealed) = input.revealed_override
         && edit.is_revealed() != revealed
     {
@@ -406,6 +413,9 @@ mod no_rescue_tests;
 
 #[cfg(test)]
 mod ring_tests;
+
+#[cfg(test)]
+mod tab_always_tests;
 
 #[cfg(test)]
 mod type_select_tests;

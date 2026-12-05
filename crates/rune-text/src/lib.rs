@@ -127,12 +127,18 @@ pub use icon::set_icon_swap_size;
 #[doc(hidden)]
 pub use layout::box_decos::span_box_decorations;
 #[doc(hidden)]
+pub use layout::box_decos::span_box_decorations_in_lines;
+#[doc(hidden)]
 pub use layout::cache::CachedElision;
 #[doc(hidden)]
 pub use layout::cache::Keep;
 #[doc(hidden)]
 pub use layout::case::Source as CaseSource;
 pub use layout::case::TextCase;
+pub use layout::columns::ColumnLayout;
+pub use layout::columns::ColumnPolicy;
+pub use layout::columns::ColumnSlice;
+pub use layout::columns::TextColumns;
 #[doc(hidden)]
 pub use layout::cursor::cursor_from_point;
 #[doc(hidden)]
@@ -162,7 +168,11 @@ pub use layout::hash::mix_element_features;
 #[doc(hidden)]
 pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
+pub use layout::hash::mix_line_height_mode;
+#[doc(hidden)]
 pub use layout::hash::mix_line_widgets;
+#[doc(hidden)]
+pub use layout::hash::mix_mono_tab_columns;
 #[doc(hidden)]
 pub use layout::hash::mix_no_wrap_ranges;
 #[doc(hidden)]
@@ -178,8 +188,11 @@ pub use layout::id::LayoutId;
 pub use layout::indent::HangingIndent;
 pub use layout::line_metrics::last_line_fill;
 pub use layout::line_metrics::layout_height;
+pub use layout::line_metrics::layout_height_with_mode;
 #[doc(hidden)]
 pub use layout::line_metrics::spec_height;
+#[doc(hidden)]
+pub use layout::line_metrics::spec_height_with_mode;
 pub use layout::line_metrics::stream_height_lag;
 #[doc(hidden)]
 pub use layout::line_metrics::text_width;
@@ -187,13 +200,18 @@ pub use layout::ltr_units::ltr_units;
 #[doc(hidden)]
 pub use layout::pill_chips::bare_icons;
 #[doc(hidden)]
+pub use layout::pill_chips::bare_icons_in_lines;
+#[doc(hidden)]
 pub use layout::pill_chips::pill_chips;
 #[doc(hidden)]
 pub use layout::pill_chips::PillIcon;
 pub use layout::pill_chips::pill_chips_with_images;
 #[doc(hidden)]
+pub use layout::pill_chips::pill_chips_with_images_in_lines;
+#[doc(hidden)]
 pub use layout::pretty::pretty_wrap;
 pub use layout::pretty::set_pretty_wrap;
+pub use layout::rich::DEFAULT_MONO_TAB_COLUMNS;
 pub use layout::rich::RichLayoutOptions;
 #[doc(hidden)]
 pub use layout::rich::TextInput;
@@ -208,6 +226,7 @@ pub use layout::span::InlineAlign;
 pub use layout::span::InlineBox;
 #[doc(hidden)]
 pub use layout::span::InlineBoxRun;
+pub use layout::span::LineHeightMode;
 #[doc(hidden)]
 pub use layout::span::LineWidgetRun;
 pub use layout::span::Link;
@@ -245,11 +264,15 @@ pub use layout::underline::underline_edges;
 pub use layout::underline::underline_edges_with_end;
 pub use measure::FamiliesGuard;
 pub use measure::FontsGuard;
+pub use measure::MiddleFit;
+pub use measure::MiddleTruncate;
 pub use measure::TextInk;
 pub use measure::advance;
 #[doc(hidden)]
 pub use measure::ascii_metrics;
 pub use measure::content_widths;
+pub use measure::content_widths_with;
+pub use measure::fit_middle;
 pub use measure::font_epoch;
 pub use measure::ink;
 #[doc(hidden)]
@@ -262,6 +285,8 @@ pub use measure::measure_inline;
 pub use measure::measure_inline_with;
 #[doc(hidden)]
 pub use measure::measure_lines;
+#[doc(hidden)]
+pub use measure::measure_lines_with;
 pub use measure::measure_styled;
 pub use measure::measure_with;
 #[doc(hidden)]
@@ -326,7 +351,7 @@ use fonts::platform_face;
 use fonts::fallback::Route;
 #[cfg(test)]
 use fonts::system_fonts::{CJK_FONT_FILES, system_font_files};
-use fonts::system_fonts::{LoadedFiles, family_list, named_list, names_system_mono};
+use fonts::system_fonts::{LoadedFiles, family_list, named_list, named_list_uses_system_mono, names_system_mono};
 use fonts::trak::{Trak, Traks, font_trak};
 use fonts::{fallback, families, system_fonts, system_weight};
 use icon::anim::AnimatedIcons;

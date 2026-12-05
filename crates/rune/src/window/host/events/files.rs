@@ -42,7 +42,13 @@ impl Host {
             if live_mods != crate::Mods::default() {
                 for step in &mut steps {
                     match step {
-                        FileStep::EnterWith { mods, .. } | FileStep::MoveWith { mods, .. } | FileStep::DropWith { mods, .. }
+                        FileStep::EnterWith { mods, .. }
+                        | FileStep::EnterTextWith { mods, .. }
+                        | FileStep::EnterFilesAndTextWith { mods, .. }
+                        | FileStep::MoveWith { mods, .. }
+                        | FileStep::DropWith { mods, .. }
+                        | FileStep::DropTextWith { mods, .. }
+                        | FileStep::DropFilesAndTextWith { mods, .. }
                             if *mods == crate::Mods::default() => { *mods = live_mods; }
                         _ => {}
                     }
@@ -77,7 +83,7 @@ impl Host {
         if !queued { return; }
         let covered = self.life.covered() || l.minimized();
         let _ = l;
-        self.note_input(crate::time::now());
+        self.note_input_now();
         if !covered {
             self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }

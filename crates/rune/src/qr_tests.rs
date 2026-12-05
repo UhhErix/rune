@@ -59,5 +59,5 @@ fn qr_code_and_runtime_png_pixels_mount_and_size_correctly() {
 
     // Shorthand helper also works directly.
     let quick = qr_code("https://s.team/q/1/test", 120.0).expect("quick qr_code");
-    assert_eq!(quick.key, None);
+    assert_eq!(quick.key.as_deref(), None);
 }

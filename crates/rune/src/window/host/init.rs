@@ -253,7 +253,10 @@ impl Host {
         rt.core_mut().set_window_key(Some(&key));
         rt.core_mut().set_resize_edges_config(resize_edges, options.borderless);
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
-        if let Some(attach) = attach_playground { attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true); }
+        if let Some(attach) = attach_playground {
+            attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true)
+                .unwrap_or_else(|e| crate::tooling::die(&e));
+        }
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());
         let shortcuts = crate::shortcuts::Guard::attach(&shared, prepared.waker.clone(), false, wayland);
@@ -410,9 +413,10 @@ impl Host {
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut frame_presented = crate::frame::presented::FramePresentReports::new(on_frame_presented, Some(native_handle.key()));
         let track_presented = frame_presented.wanted();
-        let frame_reports = crate::frame::encoded::FrameReports::with_presented_seq(
+        let frame_reports = crate::frame::encoded::FrameReports::with_observability(
             on_frame_encoded,
             track_presented || observability.wants_stages(),
+            observability.observation_slot(),
             Some(native_handle.key()),
         );
         app.rt_mut().set_subtree_capture_hosted(true);
@@ -494,6 +498,7 @@ impl Host {
         {
             native_handle.native.no_activate.store(windows_window.no_activate, Ordering::Release);
             native_handle.native.tool_window.store(windows_window.tool_window, Ordering::Release);
+            native_handle.native.skip_taskbar.store(windows_window.skip_taskbar, Ordering::Release);
         }
         let mut reopen = ReopenState::new(open_as);
         if let Some(saved) = initial_placement {

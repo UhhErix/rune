@@ -354,7 +354,11 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
     d.push(("font-family", family(s.family)));
     d.push(("font-size", px(s.size)));
     d.push(("font-weight", num(s.weight)));
-    d.push(("line-height", px(if s.line_height > 0.0 { s.line_height } else { s.size * 1.25 })));
+    let line_height_css = match spec.cold.line_height_mode {
+        crate::text::LineHeightMode::FontMetrics => "normal".into(),
+        _ => px(if s.line_height > 0.0 { s.line_height } else { s.size * 1.25 }),
+    };
+    d.push(("line-height", line_height_css));
     if s.tracking != 0.0 { d.push(("letter-spacing", px(s.tracking))); }
     if s.italic { d.push(("font-style", "italic".into())); }
     if let Some(tt) = crate::runtime::web_a11y::text_transform_name(spec.case) {
@@ -414,17 +418,30 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
         if spec.wrap_anywhere { d.push(("overflow-wrap", "anywhere".into())); }
         if spec.pretty() { d.push(("text-wrap-style", "pretty".into())); }
     }
+    if spec.cold.mono_tab_columns != crate::text::DEFAULT_MONO_TAB_COLUMNS
+        && (matches!(spec.style.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono)
+            || spec.spans.iter().any(|s| s.mono))
+    {
+        d.push(("tab-size", spec.cold.mono_tab_columns.get().to_string()));
+    }
 }
 
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
 pub(super) fn text_html(spec: &TextSpec) -> String {
     let content = spec.content_str();
+    if content.is_empty() && spec.source.is_some() {
+        return spec
+            .extract_slice(0, 0, crate::el::Extract::EXPORT)
+            .map(|t| escape(&t))
+            .unwrap_or_default();
+    }
     let hrefs: Vec<Option<String>> = spec.cold.links.iter()
         .map(|l| spec.resolved_link_href(l, crate::el::LinkIds::Relative))
         .collect();
     let mut cuts: Vec<usize> = vec![0, content.len()];
     for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
     for &(s, e) in &spec.cold.no_wrap_ranges { cuts.extend([s as usize, e as usize]); }
+    for &(s, e, _) in &spec.cold.case_ranges { cuts.extend([s as usize, e as usize]); }
     for s in &spec.cold.span_styles { cuts.extend([s.start() as usize, s.end() as usize]); }
     for (k, l) in spec.cold.links.iter().enumerate() {
         if hrefs[k].is_some() { cuts.extend([l.start as usize, l.end as usize]); }
@@ -464,6 +481,14 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
         if text.is_empty() { continue; }
         let piece = escape(&text);
         let mut style = String::new();
+        if let Some(&(_, _, range_case)) = spec.cold.case_ranges.iter().rev().find(|&&(s, e, _)| (s as usize) <= a && b <= e as usize)
+            && Some(range_case) != spec.case
+            && let Some(tt) = crate::runtime::web_a11y::text_transform_name(Some(range_case))
+        {
+            style.push_str("text-transform:");
+            style.push_str(tt);
+            style.push(';');
+        }
         if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
             if let Some(w) = s.weight { write!(style, "font-weight:{};", num(w)).ok(); }
             if s.mono { style.push_str("font-family:var(--rune-mono);"); }
@@ -475,6 +500,9 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
         }
         let mut span_fam: Option<&crate::text::SpanFamily> = None;
         let mut span_feats: Vec<([u8; 4], u16)> = Vec::new();
+        let mut span_baseline: Option<f32> = None;
+        let mut span_expand_lh = false;
+        let mut span_lhm: Option<crate::text::LineHeightMode> = None;
         for ss in &spec.cold.span_styles {
             if (ss.start() as usize) <= a && b <= ss.end() as usize {
                 if ss.span_family().is_some() {
@@ -483,7 +511,35 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
                 for &(tag, val) in ss.span_features() {
                     crate::text::push_feature(&mut span_feats, tag, val);
                 }
+                if let Some(off) = ss.span_baseline_offset() {
+                    span_baseline = Some(off);
+                }
+                if let Some(exp) = ss.span_expand_line_height() {
+                    span_expand_lh = exp;
+                }
+                if ss.span_line_height_mode().is_some() {
+                    span_lhm = ss.span_line_height_mode();
+                }
             }
+        }
+        if let Some(mode) = span_lhm {
+            match mode {
+                crate::text::LineHeightMode::Relative => {
+                    let ratio = if spec.style.size > 0.0 { spec.style.line_px() / spec.style.size } else { 1.25 };
+                    write!(style, "line-height:{};", num(ratio)).ok();
+                }
+                crate::text::LineHeightMode::Absolute => {
+                    write!(style, "line-height:{};", px(spec.style.line_px())).ok();
+                }
+                crate::text::LineHeightMode::FontMetrics => {
+                    style.push_str("line-height:normal;");
+                }
+                crate::text::LineHeightMode::TopAligned => {
+                    write!(style, "line-height:{};vertical-align:top;", px(spec.style.line_px())).ok();
+                }
+            }
+        } else if spec.cold.line_height_mode == crate::text::LineHeightMode::TopAligned && !style.is_empty() {
+            style.push_str("vertical-align:top;");
         }
         if let Some(fam) = span_fam {
             match fam {
@@ -504,6 +560,12 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
                 }
             }
             style.push(';');
+        }
+        if let Some(off) = span_baseline && off != 0.0 {
+            write!(style, "vertical-align:{};", px(off)).ok();
+            if !span_expand_lh {
+                style.push_str("line-height:0;");
+            }
         }
         if style.is_empty() {
             out.push_str(&piece);

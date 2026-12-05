@@ -36,7 +36,7 @@ pub(in crate::runtime) enum Action {
     /// `El::on_visible`: the element came on screen or left it.
     Visible(String, bool),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>), // true for a touch tap
-    DoublePress(String, Option<PointerEvent>),
+    DoublePress(String, bool, Option<PointerEvent>), // true for a touch double tap
     /// `El::on_middle_press`.
     MiddlePress(String, Option<PointerEvent>),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
@@ -101,6 +101,8 @@ pub(in crate::runtime) enum Action {
     /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file` or `Tx::open_folder` callback's id
     /// and the dialog's answer.
     FileDialog(u64, crate::file_dialog::DialogOutcome),
+    /// A `Tx::share` callback and what the share sheet answered.
+    Shared(crate::share::DoneFn, crate::ShareResult),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
     /// A `Tx::capture_frame` or `Tx::capture_frame_rect` callback's id and captured pixels.
@@ -357,9 +359,10 @@ impl RuntimeCore {
                 f(app.states(), one);
                 true
             }
-            Action::DoublePress(path, point) => {
+            Action::DoublePress(path, touch, point) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_double_press.clone()) else { return false };
                 log_event!(self, "double press {path}");
+                one.touch_tap = touch;
                 one.press_point = point;
                 f(app.states(), one);
                 true
@@ -412,9 +415,11 @@ impl RuntimeCore {
                 one.drag_repeat = repeat;
                 d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.drag_data() };
                 d.data_xy = if d.phase == Phase::Down { [0.0; 2] } else { self.pointer.drag_data_xy() };
+                d.data_rect = if d.phase == Phase::Down { [0.0; 4] } else { self.pointer.drag_data_rect() };
                 f(app.states(), &mut d, one);
                 self.pointer.set_drag_data(d.data);
                 self.pointer.set_drag_data_xy(d.data_xy);
+                self.pointer.set_drag_data_rect(d.data_rect);
                 if let Some(after) = one.take_cold(|cold| &mut cold.drag_repeat_after) {
                     self.arm_press_repeat(&path, after);
                 }
@@ -440,9 +445,11 @@ impl RuntimeCore {
                 }
                 d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.touch.edge_data };
                 d.data_xy = if d.phase == Phase::Down { [0.0; 2] } else { self.pointer.touch.edge_data_xy };
+                d.data_rect = if d.phase == Phase::Down { [0.0; 4] } else { self.pointer.touch.edge_data_rect };
                 f(app.states(), &mut d, one);
                 self.pointer.touch.edge_data = d.data;
                 self.pointer.touch.edge_data_xy = d.data_xy;
+                self.pointer.touch.edge_data_rect = d.data_rect;
                 if d.phase != Phase::Move {
                     log_event!(self, "edge drag {:?} {path}", d.phase);
                 }
@@ -544,6 +551,10 @@ impl RuntimeCore {
                 } else {
                     false
                 }
+            }
+            Action::Shared(f, result) => {
+                f(app.states(), result, one);
+                true
             }
             Action::UrlOpened(f, result) => {
                 f(app.states(), result, one);

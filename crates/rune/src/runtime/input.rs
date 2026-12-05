@@ -37,6 +37,7 @@ pub(super) mod press_run;
 #[cfg(any(target_os = "linux", test))]
 pub(super) mod primary_selection;
 pub(super) mod secondary;
+pub(super) mod share;
 pub(super) mod titlebar;
 pub(super) mod touch;
 pub(super) mod touch_machine;
@@ -49,6 +50,9 @@ pub(in crate::runtime) enum KeyOutcome {
     /// Built-in keyboard scrolling took the key without running an app handler or changing
     /// view state: the key is consumed, and no view commit is needed.
     Scrolled,
+    /// Built-in runtime handling (such as selectable-text Cmd+A / Cmd+C) took the key without
+    /// running an app handler or mutating state: consumed, and no view commit is needed.
+    Local,
     /// A handler or state-changing action took the key.
     Handled,
 }

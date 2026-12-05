@@ -90,7 +90,7 @@ fn prekey_text_shapes(el: &mut El, scale: f32) {
     if el.cold.input.is_none()
         && let Some(t) = &el.text
         && !t.redacted
-        && t.case.is_none()
+        && !t.has_display_projection()
         && t.cold.rings.is_empty()
         && t.shape.is_none_or(|s| s.0 != scale.to_bits())
         && let Some(t) = &mut el.text
@@ -149,7 +149,7 @@ static NEXT_BUILT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Built {
     pub(super) fn new(mut el: El, scale: f32, region: bool) -> (Rc<Built>, Option<String>) {
-        let key = el.key.take();
+        let key = el.key.take_string();
         el.flags.set(ElFlags::MEMO_EXTENDED, false);
         let shared = if el.children.is_empty() && let Some(built) = el.memo.take() {
             prekey_text_shapes(&mut el, scale);
@@ -180,7 +180,7 @@ impl Built {
     #[inline]
     pub(super) fn placeholder(self: &Rc<Self>, key: Option<String>) -> El {
         let mut el = self.root.clone();
-        el.key = key;
+        el.key.replace_text(key);
         if self.children.has_virtual {
             el.flags.set(ElFlags::HAS_VIRTUAL, true);
         }

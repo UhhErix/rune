@@ -106,7 +106,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
     let crate::el::ElCold {
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, span_y_of, motion, frame_motion, opacity_motion, lead,
         animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
-        virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_row_heights, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, wheel_scrolls, on_path, data,
+        virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_row_heights, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, trailing_space_on_double_click, wheel_scrolls, on_path, data,
         expanded_memo: _,
         virtual_flat: _,
         #[cfg(debug_assertions)]
@@ -185,6 +185,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && a.aspect_fit == *aspect_fit
         && a.a11y == *a11y
         && a.selection_enabled == *selection_enabled
+        && a.trailing_space_on_double_click == *trailing_space_on_double_click
         && a.wheel_scrolls == *wheel_scrolls
         && opt_rc_eq(&a.on_path, on_path)
         && a.data.len() == data.len()
@@ -216,6 +217,7 @@ fn same_drop(
             let crate::el::DropSpec {
                 on_drop,
                 on_drop_handles,
+                on_drop_text,
                 accepts,
                 accepts_drag,
                 feedback,
@@ -229,6 +231,7 @@ fn same_drop(
             } = x.as_ref();
             opt_rc_eq(on_drop, &y.on_drop)
                 && opt_rc_eq(on_drop_handles, &y.on_drop_handles)
+                && opt_rc_eq(on_drop_text, &y.on_drop_text)
                 && opt_rc_eq(accepts, &y.accepts)
                 && opt_rc_eq(accepts_drag, &y.accepts_drag)
                 && opt_rc_eq(feedback, &y.feedback)
@@ -371,6 +374,7 @@ fn same_handlers(
         on_scroll_offset,
         selection_copy,
         selection_copy_html,
+        virtual_document_copy,
         on_selection_change,
         cursor,
         no_disabled_cursor,
@@ -442,7 +446,7 @@ fn same_handlers(
         && opt_rc_eq(&a.on_growth_settled, on_growth_settled)
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,
-            (Some((da, ua, fa)), Some((db, ub, fb))) => da == db && ua == ub && Rc::ptr_eq(fa, fb),
+            (Some((da, ba, fa)), Some((db, bb, fb))) => da == db && ba == bb && Rc::ptr_eq(fa, fb),
             _ => false,
         }
         && opt_rc_eq(&a.on_visible_rows, on_visible_rows)
@@ -459,6 +463,11 @@ fn same_handlers(
         && opt_rc_eq(&a.on_scroll_offset, on_scroll_offset)
         && opt_rc_eq(&a.selection_copy, selection_copy)
         && opt_rc_eq(&a.selection_copy_html, selection_copy_html)
+        && match (&a.virtual_document_copy, virtual_document_copy) {
+            (None, None) => true,
+            (Some(va), Some(vb)) => va.revision == vb.revision && Rc::ptr_eq(&va.call, &vb.call),
+            _ => false,
+        }
         && opt_rc_eq(&a.on_selection_change, on_selection_change)
         && a.cursor == *cursor
         && a.no_disabled_cursor == *no_disabled_cursor
@@ -485,8 +494,6 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
         flags,
         role,
         vis_flags,
-        #[cfg(debug_assertions)]
-        key_source: _,
     } = base;
     // Flags flattening handles itself, or that only describe the children.
     let ignored = crate::el::ElFlags::HAS_VIRTUAL | crate::el::ElFlags::MEMO_EXTENDED | crate::el::ElFlags::VIRTUAL_MOUNT;

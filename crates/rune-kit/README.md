@@ -49,10 +49,12 @@ rune_kit::root(body, layer)
 See rustdoc on each builder and `examples/kit-gallery` for every option and scene.
 
 - **Controls & indicators:** `Button` (10 variants × 5 `ControlSize`s, optional `.rolling(key)`
-  and inline `.shortcut(..)`), `IconButton`, `Switch` (compact, standard, `.flat()`),
+  and inline `.shortcut(..)`), `IconButton`, `Link` (standalone inline `role("link")` with
+  `LinkVariant`, `LinkUnderline`, icons, `href`, and `on_press`), `Switch` (compact, standard, `.flat()`),
   `SegmentedControl` (icons, badges, `.as_tabs()`), `Checkbox`, `RadioGroup`/`RadioItem`,
   `Slider`, `RangeSlider`, `ColorPicker`, `TimeField`, `DateTimeField`, `TabStrip` (with `TabGroup` drag reorder
-  and tear-out), `LineChart`, `BarChart`, `Badge`, `Keybind`, `Divider`, `Card`, `Accordion`,
+  and tear-out), `LineChart`, `BarChart`, `Badge`, `Keybind`, `Divider`, `Card`, `Callout`
+  (semantic `Info`/`Warning`/`Danger`/`Success`/`Neutral` banners), `Accordion`,
   `Collapsible`, `Spinner`, `Loader`, `Progress`, `ProgressCircle`, `Skeleton`, and `ScrollBarStyle`
   (`.scroll_bar(&k)`, `.scroll_bars_xy(&k)`, `windows` preset, and `row_pitch` with zero view
   commits per scroll frame).
@@ -62,7 +64,7 @@ See rustdoc on each builder and `examples/kit-gallery` for every option and scen
   [`crates/rune-kit/examples/rich_editor.rs`](examples/rich_editor.rs)). Wrap inputs or `Select` in `Field` for a
   visible label and wrapped `.prefix()` / `.suffix()` help or validation text (passing `.label(..)`
   on the inner editor for screen readers; prefer `Field` + `TextInput` over legacy `TextField`).
-- **Overlays & menus:** `Dialog`, `Popover`, `HoverCard` (all 12 Floating UI `Placement`s),
+- **Overlays & menus:** `Dialog` (modal or non-modal, pinned footer band, draggable header, and corner resizing), `Popover`, `HoverCard` (all 12 Floating UI `Placement`s),
   `Select`, `Combobox` / `PopupList` (virtualized fuzzy-filtered listboxes), `Menu` and
   `context_menu` (checkbox/radio items, nested `on_submenu` WAI-ARIA navigation, viewport-clamped
   scrolling, `Menu::from_popup_menu`), `Tooltip`, and `Toast` / `ToastRegion`.

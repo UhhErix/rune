@@ -175,6 +175,7 @@ impl RuntimeCore {
                     self.settled |= tx.commit.lands();
                     #[cfg(debug_assertions)]
                     if *ran_other || self.commit.dirty || *ran_layout { self.frame.clear_live_check(); }
+                    self.capture_highlight_read_anchors(tx);
                     self.capture_keeps(tx);
                     tx.unprompted = self.motion.motion_needs_cause() && *why & CommitWhy::INPUT == 0 && !tx.asked_motion;
                     if split && tx.unprompted { tx.commit = tx.commit.without_input(); }
@@ -199,8 +200,13 @@ impl RuntimeCore {
                     tx.follow_edge = false;
                     *ran_layout = false;
                 } else if !tx.reveals_asked().is_empty() {
+                    let released = tx.cold()
+                        .filter(|cold| !cold.scroll_releases.is_empty())
+                        .map(|cold| cold.scroll_releases.clone())
+                        .map(|keys| self.release_stick_bottoms(&keys))
+                        .unwrap_or_default();
                     self.drop_scroll_holds();
-                    for r in tx.take_cold(|cold| &mut cold.scroll_to) { self.reveal_row(app, &r, tx.commit.snaps()); }
+                    for r in tx.take_cold(|cold| &mut cold.scroll_to) { self.reveal_row(app, &r, tx.commit.snaps(), &released); }
                 }
             }
             let _input = crate::input::time::scope(at);

@@ -12,6 +12,9 @@ pub mod video;
 mod windows_state;
 
 pub use audio::AudioBackend;
+pub use audio::AudioClip;
+pub use audio::AudioClipError;
+pub use audio::AudioClipPlayer;
 pub use audio::AudioEvent;
 pub use audio::AudioInputCallback;
 pub use audio::AudioInputConfig;
@@ -20,12 +23,16 @@ pub use audio::AudioInputError;
 pub use audio::AudioInputFeeder;
 pub use audio::AudioInputState;
 pub use audio::AudioInputStream;
+pub use audio::AudioLoopBounds;
 pub use audio::AudioOutput;
 pub use audio::AudioOutputError;
 pub use audio::AudioOutputSpec;
 pub use audio::AudioOutputState;
 pub use audio::AudioPosition;
 pub use audio::AudioPushError;
+pub use audio::AudioRenderCallback;
+pub use audio::AudioRenderInfo;
+pub use audio::AudioTrim;
 pub use audio::SampleFormat;
 pub use audio::list_audio_input_devices;
 #[cfg(target_os = "windows")]

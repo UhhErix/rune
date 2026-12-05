@@ -85,9 +85,10 @@ pub(crate) fn trailing_slot(t: El) -> El {
     row().key("trailing").self_center().center_y().child(t)
 }
 
-pub(crate) struct ActionButton<'a> {
+pub(crate) struct ActionButton {
     pub(crate) key: &'static str,
-    pub(crate) label: rune::Label<'a>,
+    pub(crate) label: String,
+    pub(crate) help: Option<String>,
     pub(crate) glyph: &'static Icon,
     pub(crate) side: f32,
     pub(crate) radius: f32,
@@ -95,16 +96,19 @@ pub(crate) struct ActionButton<'a> {
 }
 
 /// Shared inline action button (copy or clear) inside `TextInput` and `TextField`.
-pub(crate) fn action_button(k: &Kit, spec: ActionButton<'_>, disabled: bool, acts: Acts) -> El {
-    let b = row()
+pub(crate) fn action_button(k: &Kit, spec: ActionButton, disabled: bool, acts: Acts) -> El {
+    let mut b = row()
         .key(spec.key)
         .role("button")
-        .label(rune::labels::label(spec.label))
+        .label(spec.label)
         .size(spec.side, spec.side)
         .center()
         .radius(spec.radius)
         .child(icon(spec.glyph, 16.0).color(spec.icon_color))
         .disabled(disabled);
+    if let Some(help) = spec.help {
+        b = b.help(help);
+    }
     if disabled { b } else { acts.apply(k.interactive(b.hit()), true) }
 }
 
@@ -222,6 +226,15 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.selection_style(style));
             self
         }
+        /// Whether double-clicking a word on Windows widens the selection over immediately
+        /// following spaces and tabs
+        /// ([`El::trailing_space_on_double_click`](rune::El::trailing_space_on_double_click)).
+        /// Inherits the enclosing subtree's setting (or Windows' default `true`) when unset; pass
+        /// `false` for code fields.
+        pub fn trailing_space_on_double_click(mut self, on: bool) -> Self {
+            self.edits.visual(move |e| e.trailing_space_on_double_click(on));
+            self
+        }
         /// Virtual keyboard layout and input mode hint ([`El::input_mode`](rune::El::input_mode)).
         pub fn input_mode(mut self, mode: rune::InputMode) -> Self {
             self.edits.visual(move |e| e.input_mode(mode));
@@ -230,6 +243,27 @@ macro_rules! rich_forwarders {
         /// Browser and OS autofill hint ([`El::autofill`](rune::El::autofill), HTML `autocomplete`).
         pub fn autofill(mut self, hint: rune::Autofill) -> Self {
             self.edits.visual(move |e| e.autofill(hint));
+            self
+        }
+        /// The most characters this field takes ([`El::max_len`](rune::El::max_len), Unicode
+        /// scalar values): typing past it does nothing, and a paste or IME commit is cut to fit
+        /// at a grapheme's edge.
+        pub fn max_len(mut self, n: usize) -> Self {
+            self.edits.visual(move |e| e.max_len(n));
+            self
+        }
+        /// Length budget with explicit counting unit and enforcement scope
+        /// ([`El::input_budget`](rune::El::input_budget), e.g.
+        /// [`InputBudget::utf16_user`](rune::InputBudget::utf16_user) for browser `maxlength` parity).
+        pub fn input_budget(mut self, budget: rune::InputBudget) -> Self {
+            self.edits.visual(move |e| e.input_budget(budget));
+            self
+        }
+        /// Mark the inner editor as the control an enclosing [`El::modal`](rune::El::modal) (or
+        /// popover under [`Cx::focus_into_popovers`](rune::Cx::focus_into_popovers)) focuses when
+        /// it opens ([`El::autofocus`](rune::El::autofocus)).
+        pub fn autofocus(mut self) -> Self {
+            self.edits.visual(El::autofocus);
             self
         }
     };
@@ -357,6 +391,13 @@ macro_rules! field_hook_forwarders {
             self.edits.field_menu(build, on_pick);
             self
         }
+        /// Suppress the inner editor's built-in context menu while keeping secondary-button focus,
+        /// caret placement, and spellcheck word selection
+        /// ([`El::without_field_menu`](rune::El::without_field_menu)). Skipped when disabled.
+        pub fn without_field_menu(mut self) -> Self {
+            self.edits.without_field_menu();
+            self
+        }
         /// Called when the focused inner editor loses focus: the window losing focus (another
         /// app, a hidden window), Tab, a click elsewhere or `Tx::focus` moving it off, so a form
         /// can commit a half-typed value. Use [`Self::on_focus_change`] for in-window focus gain
@@ -454,6 +495,9 @@ impl EditActs {
     ) {
         self.handlers.push(Box::new(move |e: El| e.field_menu(build, on_pick)));
     }
+    fn without_field_menu(&mut self) {
+        self.handlers.push(Box::new(|e: El| e.without_field_menu()));
+    }
     fn blur<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
         self.handlers.push(Box::new(move |e: El| e.on_focus_lost(f)));
     }
@@ -489,5 +533,7 @@ pub(crate) fn name_field(e: El, label: Option<&str>, placeholder: &str, descript
     e.description(description.unwrap_or_default()).disabled(disabled)
 }
 
+#[cfg(test)]
+mod builder_tests;
 #[cfg(test)]
 mod tests;
