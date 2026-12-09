@@ -506,7 +506,7 @@ pub fn png_rgba8(bytes: &[u8]) -> image::ImageResult<image::RgbaImage> {
 }
 
 /// Encodes straight-alpha sRGB RGBA8 pixels into PNG bytes.
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, ImageError> {
     use image::ImageEncoder;
     if width == 0 || height == 0 {

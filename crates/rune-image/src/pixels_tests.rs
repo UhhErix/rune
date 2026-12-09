@@ -822,7 +822,7 @@ fn to_rgba8_reads_set_and_decoded_pixels_back_straight() {
     let decoded = cache.rgba(2, 2, src.clone());
     decoded.wait().expect("decodes");
     assert_eq!(decoded.pixels().to_rgba8(), (2, 2, src.clone()));
-    #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
     {
         let png = crate::encode_png(2, 2, &src).expect("encodes");
         assert_eq!(Pixels::from_png(&png).expect("decodes").to_rgba8(), (2, 2, src));

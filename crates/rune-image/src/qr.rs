@@ -1,7 +1,7 @@
 //! Pure-Rust ISO/IEC 18004 QR code encoder (versions 1..=10, error correction levels L/M/Q/H,
 //! byte mode, exact Reed-Solomon GF(256) and all 8 ISO mask patterns).
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use crate::encode_png;
 use crate::{ImageError, Pixels};
 
@@ -202,7 +202,7 @@ impl QrCode {
     }
 
     /// Encodes the QR code as crisp black-on-white PNG bytes.
-    #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
     pub fn to_png(&self, module_px: u32, quiet_modules: u32) -> Result<Vec<u8>, ImageError> {
         let (w, h, rgba) = self.to_rgba(
             module_px,

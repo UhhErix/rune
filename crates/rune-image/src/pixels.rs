@@ -675,7 +675,7 @@ impl Pixels {
 
     /// Decodes PNG bytes synchronously into a ready [`Pixels`] buffer (for runtime-generated
     /// PNGs such as QR codes, previews or clipboard images).
-    #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
     pub fn from_png(bytes: &[u8]) -> Result<Pixels, crate::ImageError> {
         let img = crate::png_rgba8(bytes)
             .map_err(|e| crate::ImageError(format!("PNG decode failed: {e}")))?;
