@@ -6,13 +6,17 @@
 
 #![allow(unsafe_code)]
 
-use windows_sys::Win32::Foundation::RECT;
-use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    MonitorFromWindow,
+};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsZoomed, SW_RESTORE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
+    IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    WS_EX_TOOLWINDOW,
 };
 
 /// What one atomic Win32 `SetWindowPos` call will do for a window frame request.
@@ -27,6 +31,8 @@ pub(crate) struct Win32WindowPosPlan {
     pub resized: bool,
     /// Clamped logical content size when a resize was requested.
     pub content_size: Option<(f32, f32)>,
+    /// Applied logical content frame `[x, y, w, h]` in top-down desktop points.
+    pub content_frame: Option<[f32; 4]>,
 }
 
 /// Outer window dimensions `(cx, cy)` in physical pixels for a logical content `size` at `scale`
@@ -40,6 +46,7 @@ pub(crate) fn outer_size_for_content(size: (f32, f32), scale: f64, borders: RECT
 /// Computes the exact outer rect and `SetWindowPos` flags for a Win32 frame request in physical
 /// pixels so moving and resizing (such as bottom-anchored `fit_content_height`) happen atomically
 /// in a single `SetWindowPos` call with zero intermediate jump.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn plan_window_pos(
     current: [i32; 4],
     outer: Option<(i32, i32)>,
@@ -49,15 +56,35 @@ pub(crate) fn plan_window_pos(
     anchor: crate::ResizeAnchor,
     aspect: Option<crate::window::frame::AspectConstraint>,
 ) -> Win32WindowPosPlan {
+    plan_window_pos_with_origin(current, None, outer, min_outer, center, visible, anchor, aspect)
+}
+
+/// Like [`plan_window_pos`], accepting an optional explicit outer-frame `origin` in physical
+/// desktop pixels (`Tx::set_window_frame`, `WindowHandle::set_frame`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_window_pos_with_origin(
+    current: [i32; 4],
+    origin: Option<(i32, i32)>,
+    outer: Option<(i32, i32)>,
+    min_outer: (i32, i32),
+    center: bool,
+    visible: [i32; 4],
+    anchor: crate::ResizeAnchor,
+    aspect: Option<crate::window::frame::AspectConstraint>,
+) -> Win32WindowPosPlan {
     let current_f = current.map(|v| v as f32);
+    let origin_f = origin.map(|(x, y)| (x as f32, y as f32));
     let outer_f = outer.map(|(w, h)| (w.max(1) as f32, h.max(1) as f32));
     let min_outer_f = (min_outer.0.max(0) as f32, min_outer.1.max(0) as f32);
     let visible_f = visible.map(|v| v as f32);
-    let rect = crate::window::frame::snap_anchored(
-        crate::window::frame::target(current_f, outer_f, min_outer_f, center, visible_f, anchor, aspect),
-        1.0,
-        anchor,
+    let raw = crate::window::frame::target_with_origin(
+        current_f, origin_f, outer_f, min_outer_f, center, visible_f, anchor, aspect,
     );
+    let rect = if origin.is_some() && !center {
+        crate::window::frame::snap_edges(raw, 1.0)
+    } else {
+        crate::window::frame::snap_anchored(raw, 1.0, anchor)
+    };
     let x = rect[0].round() as i32;
     let y = rect[1].round() as i32;
     let cx = rect[2].round().max(1.0) as i32;
@@ -67,15 +94,16 @@ pub(crate) fn plan_window_pos(
     let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
     if !moved { flags |= SWP_NOMOVE; }
     if !resized { flags |= SWP_NOSIZE; }
-    Win32WindowPosPlan { x, y, cx, cy, flags, moved, resized, content_size: None }
+    Win32WindowPosPlan { x, y, cx, cy, flags, moved, resized, content_size: None, content_frame: None }
 }
 
-/// Atomically applies a window size and/or centring request on Windows in one `SetWindowPos`,
-/// honouring `anchor` and clamping both size and position against the monitor's work area
-/// (`rcWork`), without shrinking below `min_size`, so bottom-anchored or right-anchored resizes
-/// never jump between separate resize and move calls.
+/// Atomically applies a window origin, size, and/or centring request on Windows in one
+/// `SetWindowPos`, honouring `anchor` (when no explicit `origin` is supplied) and clamping both
+/// size and position against the target monitor's work area (`rcWork`), without shrinking below
+/// `min_size`, so combined move+resize calls never tear between separate Win32 calls.
 pub(crate) fn apply_window_frame(
     window: &winit::window::Window,
+    origin: Option<(f32, f32)>,
     size: Option<(f32, f32)>,
     min_size: (f32, f32),
     center: bool,
@@ -83,10 +111,10 @@ pub(crate) fn apply_window_frame(
     aspect_ratio: Option<(f32, f32)>,
 ) -> Option<Win32WindowPosPlan> {
     let hwnd = super::hwnd(window)?;
-    let scale = window.scale_factor();
+    let scale = crate::window::handle::sanitize_scale(window.scale_factor());
     // SAFETY: Win32 queries and `SetWindowPos` on a live window owned by this thread.
     unsafe {
-        let was_zoomed = size.is_some() && IsZoomed(hwnd) != 0;
+        let was_zoomed = (size.is_some() || origin.is_some()) && IsZoomed(hwnd) != 0;
         if was_zoomed {
             ShowWindow(hwnd, SW_RESTORE);
         }
@@ -100,9 +128,23 @@ pub(crate) fn apply_window_frame(
         let borders = super::frame::restored_borders(hwnd, dpi);
         let outer = size.map(|size| outer_size_for_content(size, scale, borders));
         let min_outer = outer_size_for_content(min_size, scale, borders);
+        let outer_origin = if center {
+            None
+        } else {
+            origin.map(|(ox, oy)| (
+                (f64::from(ox) * scale).round() as i32 - borders.left,
+                (f64::from(oy) * scale).round() as i32 - borders.top,
+            ))
+        };
         let mut info: MONITORINFO = std::mem::zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let monitor = if let Some((ox, oy)) = outer_origin {
+            let (ow, oh) = outer.unwrap_or((current[2], current[3]));
+            let target_rect = RECT { left: ox, top: oy, right: ox + ow, bottom: oy + oh };
+            MonitorFromRect(&target_rect, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        };
         let visible = if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
             let w = info.rcWork;
             [w.left, w.top, (w.right - w.left).max(1), (w.bottom - w.top).max(1)]
@@ -111,12 +153,15 @@ pub(crate) fn apply_window_frame(
         };
         let chrome = ((borders.left + borders.right).max(0) as f32, (borders.top + borders.bottom).max(0) as f32);
         let aspect = aspect_ratio.map(|ratio| crate::window::frame::AspectConstraint { ratio, chrome });
-        let mut plan = plan_window_pos(current, outer, min_outer, center, visible, anchor, aspect);
+        let mut plan = plan_window_pos_with_origin(current, outer_origin, outer, min_outer, center, visible, anchor, aspect);
+        let cw = ((plan.cx - borders.left - borders.right).max(1) as f32 / scale as f32).max(min_size.0);
+        let ch = ((plan.cy - borders.top - borders.bottom).max(1) as f32 / scale as f32).max(min_size.1);
+        let cx_pt = (plan.x + borders.left) as f32 / scale as f32;
+        let cy_pt = (plan.y + borders.top) as f32 / scale as f32;
         if size.is_some() {
-            let cw = (plan.cx - borders.left - borders.right).max(1) as f32 / scale as f32;
-            let ch = (plan.cy - borders.top - borders.bottom).max(1) as f32 / scale as f32;
-            plan.content_size = Some((cw.max(min_size.0), ch.max(min_size.1)));
+            plan.content_size = Some((cw, ch));
         }
+        plan.content_frame = Some([cx_pt, cy_pt, cw, ch]);
         if plan.moved || plan.resized {
             SetWindowPos(hwnd, std::ptr::null_mut(), plan.x, plan.y, plan.cx, plan.cy, plan.flags);
         }
@@ -151,6 +196,39 @@ pub(crate) fn restore_frame(window: &winit::window::Window) -> Option<((i32, i32
         let height = (r.bottom - r.top - b.top - b.bottom).max(1) as u32;
         Some(((r.left, r.top), (width, height)))
     }
+}
+
+/// Outer top-left, client top-left in screen coordinates, and client pixel size for `hwnd`,
+/// returning `None` instead of panicking when `hwnd` is null or has already been destroyed
+/// (`IsWindow`, `GetWindowRect`, `ClientToScreen`, or `GetClientRect` returns `0`).
+pub(crate) fn hwnd_placement_rects(hwnd: HWND) -> Option<((i32, i32), (i32, i32), (u32, u32))> {
+    if !super::is_live_hwnd(hwnd) {
+        return None;
+    }
+    let mut outer = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut inner = POINT { x: 0, y: 0 };
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: `hwnd` passed `IsWindow`; each Win32 query writes only to its local stack
+    // out-parameter and returns `0` if the handle is no longer valid.
+    unsafe {
+        if GetWindowRect(hwnd, &mut outer) == 0
+            || ClientToScreen(hwnd, &mut inner) == 0
+            || GetClientRect(hwnd, &mut client) == 0
+        {
+            return None;
+        }
+    }
+    let width = (client.right - client.left).max(0) as u32;
+    let height = (client.bottom - client.top).max(0) as u32;
+    Some(((outer.left, outer.top), (inner.x, inner.y), (width, height)))
+}
+
+/// Fallible Win32 wrapper for `sample_native_placement`; avoids `winit`'s panicking
+/// `GetWindowRect` / `ClientToScreen` / `GetClientRect` assertions after window destruction.
+pub(crate) fn window_placement_rects(
+    window: &winit::window::Window,
+) -> Option<((i32, i32), (i32, i32), (u32, u32))> {
+    super::hwnd(window).and_then(hwnd_placement_rects)
 }
 
 /// The window's current outer frame size in logical points (`GetWindowRect / scale_factor`),
@@ -189,7 +267,7 @@ pub(crate) fn plan_outer_frame(
     if !resized {
         flags |= SWP_NOSIZE;
     }
-    Win32WindowPosPlan { x, y, cx, cy, flags, moved, resized, content_size: None }
+    Win32WindowPosPlan { x, y, cx, cy, flags, moved, resized, content_size: None, content_frame: None }
 }
 
 /// Atomically moves and resizes `window`'s outer frame to logical `position` and `size` in a
@@ -217,15 +295,108 @@ pub(crate) fn set_outer_frame(
             SetWindowPos(hwnd, std::ptr::null_mut(), plan.x, plan.y, plan.cx, plan.cy, plan.flags);
         }
         let new_scale = crate::window::handle::sanitize_scale(window.scale_factor());
-        let inner = window.inner_size();
-        if inner.width > 0 && inner.height > 0 {
-            plan.content_size = Some((
-                (f64::from(inner.width) / new_scale) as f32,
-                (f64::from(inner.height) / new_scale) as f32,
-            ));
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(hwnd, &mut client) != 0 {
+            let width = (client.right - client.left).max(0) as u32;
+            let height = (client.bottom - client.top).max(0) as u32;
+            if width > 0 && height > 0 {
+                plan.content_size = Some((
+                    (f64::from(width) / new_scale) as f32,
+                    (f64::from(height) / new_scale) as f32,
+                ));
+            }
         }
         plan.resized |= was_zoomed;
         Some(plan)
+    }
+}
+
+/// Single `ShowWindow` command for restoring a minimized Win32 window without losing
+/// `WPF_RESTORETOMAXIMIZED` placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Win32RestoreAction {
+    /// Window is not iconic and already in its expected normal or maximized state.
+    None,
+    /// Window is iconic (`IsIconic != 0`): issue one `ShowWindow(hwnd, SW_RESTORE)` so Windows
+    /// honours `WPF_RESTORETOMAXIMIZED` for maximized windows and restores normal windows to
+    /// `rcNormalPosition`.
+    Restore,
+    /// Window was minimized from maximized before a hidden `OrderIn` (`set_visible(true)` ->
+    /// `SW_SHOWNOACTIVATE`) unminimized it to normal bounds; issue `ShowWindow(hwnd, SW_MAXIMIZE)`
+    /// while the window is still DWM-cloaked so maximized placement is preserved.
+    Maximize,
+}
+
+/// Whether Win32 `WINDOWPLACEMENT.flags` on an iconic window records `WPF_RESTORETOMAXIMIZED`.
+pub(crate) const fn placement_restores_to_maximized(is_iconic: bool, placement_flags: u32) -> bool {
+    is_iconic && (placement_flags & WPF_RESTORETOMAXIMIZED) != 0
+}
+
+/// Decides which single `ShowWindow` command restores a Win32 window without `winit`'s
+/// multi-`ShowWindow` `set_minimized(false)` sequence stripping maximized placement.
+pub(crate) const fn plan_win32_restore(
+    is_iconic: bool,
+    is_zoomed: bool,
+    was_minimized_from_maximized: bool,
+) -> Win32RestoreAction {
+    if is_iconic {
+        Win32RestoreAction::Restore
+    } else if was_minimized_from_maximized && !is_zoomed {
+        Win32RestoreAction::Maximize
+    } else {
+        Win32RestoreAction::None
+    }
+}
+
+/// Whether `window` is currently minimized (`IsIconic`) with `WPF_RESTORETOMAXIMIZED` set in its
+/// Win32 `WINDOWPLACEMENT`, meaning restoring it should return it maximized.
+pub(crate) fn is_minimized_from_maximized(window: &winit::window::Window) -> bool {
+    let Some(hwnd) = super::hwnd(window) else { return false };
+    // SAFETY: Read-only Win32 queries on a live top-level window owned by this thread;
+    // `WINDOWPLACEMENT::length` is initialized before calling `GetWindowPlacement`.
+    unsafe {
+        if IsIconic(hwnd) == 0 {
+            return false;
+        }
+        let mut p: WINDOWPLACEMENT = std::mem::zeroed();
+        p.length = size_of::<WINDOWPLACEMENT>() as u32;
+        GetWindowPlacement(hwnd, &mut p) != 0 && placement_restores_to_maximized(true, p.flags)
+    }
+}
+
+/// Unminimizes `window` on Windows via a single `ShowWindow(hwnd, SW_RESTORE)` so Windows
+/// respects `WPF_RESTORETOMAXIMIZED` (returning a window minimized from maximized back to
+/// maximized) and restores normal windows to `rcNormalPosition`.
+///
+/// Avoids calling `winit::window::Window::set_minimized(false)` while iconic because Rune creates
+/// Windows windows with `active(false)` and `winit`'s `WindowFlags::apply_diff` mutates
+/// `MARKER_ACTIVATE` only on a by-value copy, causing `ShowWindow(SW_SHOWNOACTIVATE)` (or
+/// `ShowWindow(SW_MAXIMIZE)`) to run before `ShowWindow(SW_RESTORE)` and strip maximized state.
+/// Windows updates `winit`'s `WindowFlags::MAXIMIZED` synchronously via `WM_SIZE`; once
+/// `IsIconic(hwnd) == 0`, calling `set_minimized(false)` clears `winit`'s cached
+/// `WindowFlags::MINIMIZED` in place with an empty diff (zero extra `ShowWindow` calls).
+pub(crate) fn restore_minimized(window: &winit::window::Window, was_minimized_from_maximized: bool) {
+    let Some(hwnd) = super::hwnd(window) else { return };
+    // SAFETY: `IsIconic`, `IsZoomed`, and `ShowWindow` target a live top-level window owned by
+    // the event-loop thread.
+    let still_iconic = unsafe {
+        match plan_win32_restore(
+            IsIconic(hwnd) != 0,
+            IsZoomed(hwnd) != 0,
+            was_minimized_from_maximized,
+        ) {
+            Win32RestoreAction::None => {}
+            Win32RestoreAction::Restore => {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            Win32RestoreAction::Maximize => {
+                ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+        IsIconic(hwnd) != 0
+    };
+    if !still_iconic {
+        window.set_minimized(false);
     }
 }
 

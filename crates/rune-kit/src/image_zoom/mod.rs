@@ -28,7 +28,7 @@
 //! # ;
 //! ```
 
-mod controls;
+pub(crate) mod controls;
 mod frame;
 pub mod gesture;
 mod glide;
@@ -42,7 +42,7 @@ use std::time::Duration;
 use rune::{Color, Cursor, Drag, El, Icon, Key, KeyEvent, Live, Phase, Tx, el};
 
 use crate::{Button, IconButton, Kit};
-use controls::{BAND, ControlsBind, ControlsConfig, PAD};
+use controls::{ControlsBind, ControlsConfig, PAD, band};
 #[cfg(test)]
 use controls::default_icons;
 use gesture::{Effect, Event, Gesture, State};
@@ -188,9 +188,9 @@ impl ImageZoom {
     /// Measures the preview for a `window` of points showing an image of `natural` pixels
     /// (a pixel a point, shrunk to fit and never grown) and holds the view inside the new
     /// bounds. Returns the body's rect and the fitted size.
-    fn measure(&self, window: [f32; 2], natural: [f32; 2]) -> ([f32; 4], [f32; 2]) {
+    fn measure(&self, window: [f32; 2], natural: [f32; 2], band: f32) -> ([f32; 4], [f32; 2]) {
         let side = (window[0] * 0.03).clamp(8.0, 36.0);
-        let body = [side, BAND, (window[0] - 2.0 * side).max(1.0), (window[1] - 2.0 * BAND).max(1.0)];
+        let body = [side, band, (window[0] - 2.0 * side).max(1.0), (window[1] - 2.0 * band).max(1.0)];
         let [nw, nh] = natural.map(|v| v.max(1.0));
         let k = ((body[2] - 2.0 * PAD).max(1.0) / nw).min((body[3] - 2.0 * PAD).max(1.0) / nh).min(1.0);
         let fitted = [nw * k, nh * k];
@@ -317,22 +317,22 @@ struct PreviewHandlers<S> {
 impl<S: 'static> ControlsBind for PreviewHandlers<S> {
     fn zoom_out(&self, b: IconButton) -> IconButton {
         let lens = self.lens.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).zoom_out(tx))
+        b.on_press(move |s: &mut S, tx: &mut Tx| lens(s).zoom_out(tx))
     }
 
     fn zoom_in(&self, b: IconButton) -> IconButton {
         let lens = self.lens.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).zoom_in(tx))
+        b.on_press(move |s: &mut S, tx: &mut Tx| lens(s).zoom_in(tx))
     }
 
     fn fit(&self, b: Button) -> Button {
         let lens = self.lens.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| lens(s).fit(tx))
+        b.on_press(move |s: &mut S, tx: &mut Tx| lens(s).fit(tx))
     }
 
     fn close(&self, b: IconButton) -> IconButton {
         let close = self.close.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| if let Some(c) = &close { c(s, tx); })
+        b.on_press(move |s: &mut S, tx: &mut Tx| if let Some(c) = &close { c(s, tx); })
     }
 }
 
@@ -389,7 +389,7 @@ impl PreviewCore {
 
     fn build(self, zoom: &ImageZoom, k: &Kit, window: [f32; 2], reduced_motion: bool, bind: &dyn PreviewBind) -> El {
         zoom.reduced_motion.set(reduced_motion);
-        let (body, fitted) = zoom.measure(window, self.natural);
+        let (body, fitted) = zoom.measure(window, self.natural, band(k));
         let [x, y, w, h] = zoom.image_base_rect(body, fitted);
         let level = (self.format)(zoom.level());
         let bar_row = self.controls.build_row(Some(level), k, bind);

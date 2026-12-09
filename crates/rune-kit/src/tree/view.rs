@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
-use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, PointerPress, ScrollSpec, Span, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, PointerPress, ScrollSpec, Span, TextStyle, Tx, TxHandler, col, el, icon, rich, row, text};
 
 use crate::list_nav::allows_list_mods;
 use crate::{Checkbox, Kit, ScrollBarStyle};
@@ -113,12 +113,10 @@ impl TreeItem {
     pub fn build(self, k: &Kit, r: &TreeRow, style: &TreeStyle) -> El {
         let c = &k.c;
         let pad = style.padding;
-        let chevron_w = 16.0;
-        let mut e = row()
-            .role("treeitem")
-            .label(self.label.clone())
-            .level(r.depth + 1)
-            .focus_selected(r.selected)
+        let chevron_w = k.text_size(16.0);
+        let mut e = rune_headless::tree::TreeItemAria::from_row(r)
+            .label(&self.label)
+            .apply(row())
             .w_full()
             .h(style.row_height)
             .pl(pad + r.depth as f32 * style.indent)
@@ -127,9 +125,6 @@ impl TreeItem {
             .center_y()
             .radius(style.radius)
             .motion(k.motion.control);
-        if let Some(open) = r.expanded {
-            e = e.expanded(open);
-        }
         // What the trailing counts and badge show, said in words; the glyphs and dot stay out.
         let mut said = Vec::new();
         if let Some((add, del)) = self.changes {
@@ -139,7 +134,7 @@ impl TreeItem {
         said.extend(self.badge.clone());
         e = e.description(said.join(", "));
         e = if r.selected { e.fill(style.selected) } else { k.apply_hover_motion(e.hover(style.hover)) };
-        if r.cursor && r.multi {
+        if r.cursor && r.is_multi() {
             e = e.outline(1.0, -1.0, c.border_focus);
         }
         if style.guides {
@@ -160,7 +155,7 @@ impl TreeItem {
         if let Some(open) = r.expanded {
             e = e.child(
                 chevron.child(
-                    icon(style.chevron.unwrap_or(k.glyph.chevron_down), 16.0)
+                    icon(style.chevron.unwrap_or(k.glyph.chevron_down), chevron_w)
                         .key("glyph")
                         .color(if r.selected { style.chevron_selected } else { style.chevron_rest })
                         .icon_rotation(if open { 0.0 } else { -FRAC_PI_2 })
@@ -177,7 +172,7 @@ impl TreeItem {
             e = e.child(leading_slot(leading));
         }
         if let Some(i) = self.icon.filter(|_| !(style.chevron_only && folder)) {
-            e = e.child(icon(i, 16.0).key("icon").color(self.icon_color.unwrap_or(c.icon_muted)).a11y_hidden());
+            e = e.child(icon(i, k.text_size(16.0)).key("icon").color(self.icon_color.unwrap_or(c.icon_muted)).a11y_hidden());
         }
         let color = self.label_color.unwrap_or(if r.selected { style.label_selected } else { style.label_rest });
         let font = style.label;
@@ -224,7 +219,7 @@ fn leading_slot(leading: El) -> El {
         .key("leading")
         .role("none")
         .center_y()
-        .on_press_tx_any(|tx| tx.live_only())
+        .on_press(TxHandler::any(|tx| tx.live_only()))
         .focusable(false)
         .preserve_focus_on_press(true)
         .child(leading)
@@ -279,8 +274,8 @@ pub struct TreeStyle {
 impl TreeStyle {
     pub fn from_kit(k: &Kit) -> TreeStyle {
         TreeStyle {
-            row_height: 24.0,
-            indent: 14.0,
+            row_height: k.text_size(24.0),
+            indent: k.text_size(14.0),
             padding: 6.0,
             guides: true,
             guide: k.c.border_muted,
@@ -438,14 +433,14 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             // A click selects the row (Shift extends and Cmd toggles, in a multi-select tree);
             // on a folder it also opens or closes it, as a file tree's does.
             let (pick, sel, toggle, get_mut) = (id.clone(), sel.clone(), toggle.clone(), get_mut.clone());
-            e = e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            e = e.on_press(move |s: &mut S, tx: &mut Tx| {
                 let toggled = get_mut(s).meta.click_row(&pick, openable, tx.mods());
                 if let Some(f) = &sel { f(s, &pick, tx); }
                 if let (Some(f), Some(open)) = (&toggle, toggled) { f(s, &pick, open, tx); }
             });
             if !openable && let Some(f) = open.clone() {
                 let target = id.clone();
-                e = e.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &target, tx));
+                e = e.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &target, tx));
             }
             if let Some(f) = menu.clone() {
                 e = e.on_secondary_press(move |s: &mut S, p: PointerPress, tx: &mut Tx| f(s, &id, p, tx));
@@ -497,10 +492,10 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             }
             let m = get_mut(s);
             m.set_right_to_left(rtl);
-            let before = m.meta.cursor;
+            let before = m.meta.cursor_index();
             let before_open = before.map(|c| m.meta.open(c));
             let out = m.handle_key(ev, |t| label(t), tx);
-            let moved = (before != m.meta.cursor).then(|| m.cursor().map(str::to_owned)).flatten();
+            let moved = (before != m.meta.cursor_index()).then(|| m.cursor().map(str::to_owned)).flatten();
             let toggled = before.and_then(|c| {
                 let now = m.meta.open(c);
                 (before_open != Some(now)).then(|| (m.meta.id_of(c).to_owned(), now))
@@ -558,22 +553,26 @@ impl TreeCore {
             TreeScrollBar::Kit => crate::ScrollBar::scroll_bar_styled(viewport, ScrollBarStyle::from_kit(k)),
             TreeScrollBar::Styled(bar) => crate::ScrollBar::scroll_bar_styled(viewport, bar),
         };
-        let mut root = col().key(tree_key).role("tree").focusable(true).w_full();
-        if let Some(n) = self.name {
-            root = root.label(n);
-        }
+        // Focus stays on the tree; the row under the cursor is what a screen reader follows.
+        let mut root = rune_headless::tree::aria_tree(
+            col().key(tree_key),
+            self.name.as_deref(),
+            false,
+            cursor.as_deref(),
+        )
+        .w_full();
         if style.guides_hover.is_some() {
             root = k.apply_hover_motion(root.hover_group());
-        }
-        // Focus stays on the tree; the row under the cursor is what a screen reader follows.
-        if let Some(id) = cursor {
-            root = root.active_descendant(id);
         }
         bind.bind_root_key(root, self.rtl).child(viewport)
     }
 }
 
 /// A virtualised tree over a [`TreeModel`] in the app's state `S`.
+///
+/// Inside a [`crate::Sidebar`], pass the built tree to [`crate::Sidebar::body`] (or mount it
+/// directly in [`crate::shell::SplitView::sidebar`]) instead of [`crate::Sidebar::child`], whose
+/// outer scroll column collapses the tree's viewport.
 pub struct Tree<S, T> {
     core: TreeCore,
     handlers: TreeHandlers<S, T>,
@@ -740,10 +739,11 @@ impl<S: 'static, T: 'static> Tree<S, T> {
     /// ([`TreeModel::set_right_to_left`]).
     pub fn right_to_left(mut self, on: bool) -> Self { self.core.rtl = on; self }
 
-    /// The tree, filling the height its parent gives it (set one with `.h(..)` or `.grow(..)`).
+    /// The tree, filling the height its parent gives it (set one with `.h(..)`, `.grow(..)`,
+    /// or [`crate::Sidebar::body`]).
     pub fn build(self, s: &S, k: &Kit) -> El {
         let model = (self.handlers.get)(s);
-        let (key, count, cursor) = (model.meta.key.clone(), model.visible_len(), model.cursor().map(str::to_owned));
+        let (key, count, cursor) = (model.meta.key_str().to_owned(), model.visible_len(), model.cursor().map(str::to_owned));
         self.core.build(key, count, cursor, k, &self.handlers)
     }
 }

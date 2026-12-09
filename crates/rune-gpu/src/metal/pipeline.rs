@@ -11,7 +11,7 @@ use objc2::rc::Retained;
 use objc2_metal::{
     MTLBinaryArchive, MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLCullMode, MTLDepthClipMode, MTLDepthStencilDescriptor,
     MTLDepthStencilState, MTLDevice, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLStencilDescriptor, MTLStencilOperation, MTLTriangleFillMode, MTLVertexDescriptor, MTLVertexFormat,
+    MTLRenderPipelineState, MTLStencilDescriptor, MTLStencilOperation, MTLTriangleFillMode, MTLVertexDescriptor,
     MTLVertexStepFunction, MTLWinding,
 };
 use wgpu::custom::*;
@@ -19,9 +19,10 @@ use wgpu::naga;
 
 use super::cache::PipelineCache;
 use super::derive::{self, Use};
+use super::format::{try_pixel_format, try_vertex_format};
 use super::layout::{LayoutRaw, PipelineLayout};
-use super::resource::{Live, compare, pixel_format};
-use super::shader::{Stage, compile};
+use super::resource::{Live, compare};
+use super::shader::{CompileError, Stage, compile};
 use super::{Obj, Shared, send_sync};
 
 /// Metal's buffer slots per stage; vertex buffers count down from the last.
@@ -29,6 +30,7 @@ const MAX_BUFFERS: usize = 31;
 
 #[derive(Debug)]
 pub(crate) struct RenderPipeline {
+    pub(super) shared: Arc<Shared>,
     pub(super) raw: Arc<PipelineRaw>,
 }
 
@@ -43,43 +45,31 @@ pub(crate) struct PipelineRaw {
     pub(super) winding: MTLWinding,
     pub(super) fill: MTLTriangleFillMode,
     pub(super) depth_clip: MTLDepthClipMode,
-    /// Per stage, the bindings whose lengths its sizes buffer holds.
-    pub(super) sized: [Vec<naga::ResourceBinding>; 2],
+    /// Attachment formats and sample count for render-bundle compatibility checks.
+    pub(super) pass_context: crate::bundle_check::PassContext,
+    pub(super) writes_depth: bool,
+    pub(super) writes_stencil: bool,
+    /// Per stage, the `(binding, array_index)` entries whose lengths its sizes buffer holds.
+    pub(super) sized: [Vec<(naga::ResourceBinding, u32)>; 2],
     _live: Option<Live>,
 }
 send_sync!(PipelineRaw);
 
 pub(super) fn vertex_slot(index: u32) -> usize { MAX_BUFFERS - 1 - index as usize }
 
-fn vertex_format(format: wgpu::VertexFormat) -> MTLVertexFormat {
-    use MTLVertexFormat as M;
-    use wgpu::VertexFormat as V;
-    match format {
-        V::Float32 => M::Float,
-        V::Float32x2 => M::Float2,
-        V::Float32x3 => M::Float3,
-        V::Float32x4 => M::Float4,
-        V::Uint32 => M::UInt,
-        V::Uint32x2 => M::UInt2,
-        V::Uint32x3 => M::UInt3,
-        V::Uint32x4 => M::UInt4,
-        V::Sint32 => M::Int,
-        V::Sint32x2 => M::Int2,
-        V::Sint32x3 => M::Int3,
-        V::Sint32x4 => M::Int4,
-        V::Float16x2 => M::Half2,
-        V::Float16x4 => M::Half4,
-        V::Unorm8x2 => M::UChar2Normalized,
-        V::Unorm8x4 => M::UChar4Normalized,
-        V::Uint8x2 => M::UChar2,
-        V::Uint8x4 => M::UChar4,
-        V::Unorm16x2 => M::UShort2Normalized,
-        V::Unorm16x4 => M::UShort4Normalized,
-        V::Uint16x2 => M::UShort2,
-        V::Uint16x4 => M::UShort4,
-        V::Snorm16x2 => M::Short2Normalized,
-        V::Snorm16x4 => M::Short4Normalized,
-        other => super::unsupported!("vertex format {other:?}"),
+struct PipelineError {
+    validation: bool,
+    message: String,
+}
+
+impl PipelineError {
+    fn validation(message: String) -> Self { Self { validation: true, message } }
+    fn internal(message: String) -> Self { Self { validation: false, message } }
+    fn from_compile(err: CompileError) -> Self {
+        match err {
+            CompileError::Validation(msg) => Self::validation(msg),
+            CompileError::Internal(msg) => Self::internal(msg),
+        }
     }
 }
 
@@ -137,13 +127,28 @@ fn topology(topology: wgpu::PrimitiveTopology) -> (MTLPrimitiveTopologyClass, MT
     }
 }
 
-fn vertex_descriptor(buffers: &[Option<wgpu::VertexBufferLayout<'_>>]) -> Option<objc2::rc::Retained<MTLVertexDescriptor>> {
-    if buffers.iter().all(Option::is_none) { return None }
+fn vertex_descriptor(
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+) -> Result<Option<objc2::rc::Retained<MTLVertexDescriptor>>, String> {
+    if buffers.len() > MAX_BUFFERS {
+        return Err(super::unsupported_message(format_args!("more than {MAX_BUFFERS} vertex buffers")));
+    }
+    if buffers.iter().all(Option::is_none) { return Ok(None) }
+    for vb in buffers.iter().flatten() {
+        for a in vb.attributes {
+            if a.shader_location as usize >= MAX_BUFFERS {
+                return Err(super::unsupported_message(format_args!("vertex attribute location {}", a.shader_location)));
+            }
+            if try_vertex_format(a.format).is_none() {
+                return Err(super::unsupported_message(format_args!("vertex format {:?}", a.format)));
+            }
+        }
+    }
     let d = MTLVertexDescriptor::new();
     for (i, vb) in buffers.iter().enumerate() {
         let Some(vb) = vb else { continue };
         let slot = vertex_slot(i as u32);
-        // SAFETY: slots and locations are within Metal's 31 buffers and attributes.
+        // SAFETY: `buffers.len() <= MAX_BUFFERS` and every `a.shader_location < MAX_BUFFERS`, checked above.
         unsafe {
             let layout = d.layouts().objectAtIndexedSubscript(slot);
             if vb.array_stride == 0 {
@@ -159,14 +164,15 @@ fn vertex_descriptor(buffers: &[Option<wgpu::VertexBufferLayout<'_>>]) -> Option
                 });
             }
             for a in vb.attributes {
+                let Some(fmt) = try_vertex_format(a.format) else { continue };
                 let attribute = d.attributes().objectAtIndexedSubscript(a.shader_location as usize);
-                attribute.setFormat(vertex_format(a.format));
+                attribute.setFormat(fmt);
                 attribute.setBufferIndex(slot);
                 attribute.setOffset(a.offset as usize);
             }
         }
     }
-    Some(d)
+    Ok(Some(d))
 }
 
 fn stencil_op(op: wgpu::StencilOperation) -> MTLStencilOperation {
@@ -209,15 +215,38 @@ fn depth_stencil_descriptor(state: &wgpu::DepthStencilState) -> Retained<MTLDept
     d
 }
 
-pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>) -> RenderPipeline {
+pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor<'_>) -> RenderPipeline {
     let label = desc.label.unwrap_or("pipeline");
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
-        Some(layout) => Ok(layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone()),
+        Some(layout) => match layout.as_custom::<PipelineLayout>() {
+            Some(pl) if pl.raw.invalid => {
+                return RenderPipeline {
+                    shared: shared.clone(),
+                    raw: Arc::new(PipelineRaw {
+                        state: None,
+                        depth_stencil: None,
+                        layout: PipelineLayout::empty(),
+                        primitive: topology(desc.primitive.topology).1,
+                        cull: MTLCullMode::None,
+                        winding: MTLWinding::CounterClockwise,
+                        fill: MTLTriangleFillMode::Fill,
+                        depth_clip: MTLDepthClipMode::Clip,
+                        pass_context: crate::bundle_check::PassContext::default(),
+                        writes_depth: false,
+                        writes_stencil: false,
+                        sized: [Vec::new(), Vec::new()],
+                        _live: None,
+                    }),
+                };
+            }
+            Some(pl) => Ok(pl.raw.clone()),
+            None => Err("pipeline layout does not belong to Rune's Metal backend".into()),
+        },
         None => {
             let vertex = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
             let fragment = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
-            derive::layout(label, &[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>())
+            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>(), shared.device_features, shared.binding_array_limits, shared.ray_query_limits)
         }
     };
     let (class, primitive) = topology(desc.primitive.topology);
@@ -225,27 +254,35 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
     let d = MTLRenderPipelineDescriptor::new();
     #[cfg(debug_assertions)]
     if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
-    // A validation error, as wgpu reports it, never an internal one (`built`'s errors otherwise are).
-    let too_many_targets = desc.fragment.as_ref().is_some_and(|f| f.targets.len() > 4);
-    type Built = (Obj<dyn MTLRenderPipelineState>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<naga::ResourceBinding>; 2]);
-    let built = layout.and_then(|layout| (|| -> Result<Built, String> {
+    let max_targets = shared.max_color_attachments;
+    type Built = (Obj<dyn MTLRenderPipelineState>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<(naga::ResourceBinding, u32)>; 2]);
+    let built = layout.map_err(PipelineError::validation).and_then(|layout| (|| -> Result<Built, PipelineError> {
         let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants,
             kind: naga::ShaderStage::Vertex };
-        let vs = compile(shared, &vertex, &layout.stages[0], points)?;
+        let vs = compile(shared, &vertex, &layout, 0, points).map_err(PipelineError::from_compile)?;
+        let mut used_builtin = vs.from_builtin;
         d.setVertexFunction(Some(&vs.function));
         let mut sized = [vs.sized, Vec::new()];
         if let Some(fragment) = &desc.fragment {
             let stage = Stage { module: fragment.module, entry: fragment.entry_point, constants: fragment.compilation_options.constants,
                 kind: naga::ShaderStage::Fragment };
-            let fs = compile(shared, &stage, &layout.stages[1], points)?;
+            let fs = compile(shared, &stage, &layout, 1, points).map_err(PipelineError::from_compile)?;
+            used_builtin |= fs.from_builtin;
             d.setFragmentFunction(Some(&fs.function));
             sized[1] = fs.sized;
-            if fragment.targets.len() > 4 { return Err(super::unsupported_message(format_args!("more than four color targets"))) }
+            if fragment.targets.len() > max_targets {
+                return Err(PipelineError::validation(super::unsupported_message(format_args!("more than {max_targets} color targets"))));
+            }
             for (i, target) in fragment.targets.iter().enumerate() {
-                // SAFETY: at most four attachments, checked above.
+                // SAFETY: `i < fragment.targets.len() <= max_targets <= 8`, within Metal's color attachment array.
                 let attachment = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
                 let Some(target) = target else { attachment.setPixelFormat(MTLPixelFormat::Invalid); continue };
-                attachment.setPixelFormat(pixel_format(target.format));
+                if target.format.is_compressed() {
+                    return Err(PipelineError::validation(format!("compressed texture format {:?} cannot be used as a color attachment", target.format)));
+                }
+                let fmt = try_pixel_format(target.format)
+                    .ok_or_else(|| PipelineError::validation(super::unsupported_message(format_args!("texture format {:?}", target.format))))?;
+                attachment.setPixelFormat(fmt);
                 attachment.setWriteMask(write_mask(target.write_mask));
                 if let Some(blend) = target.blend {
                     attachment.setBlendingEnabled(true);
@@ -263,7 +300,11 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         }
         let depth_stencil = match &desc.depth_stencil {
             Some(ds) => {
-                let fmt = pixel_format(ds.format);
+                if ds.format.is_compressed() {
+                    return Err(PipelineError::validation(format!("compressed texture format {:?} cannot be used as a depth-stencil attachment", ds.format)));
+                }
+                let fmt = try_pixel_format(ds.format)
+                    .ok_or_else(|| PipelineError::validation(super::unsupported_message(format_args!("texture format {:?}", ds.format))))?;
                 if ds.format.has_depth_aspect() {
                     d.setDepthAttachmentPixelFormat(fmt);
                 }
@@ -272,33 +313,77 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
                 }
                 let ds_desc = depth_stencil_descriptor(ds);
                 let ds_state = shared.device.newDepthStencilStateWithDescriptor(&ds_desc)
-                    .ok_or_else(|| "Metal refused depth stencil state".to_owned())?;
+                    .ok_or_else(|| PipelineError::internal("Metal refused depth stencil state".to_owned()))?;
                 Some((ds_state, ds.bias))
             }
             None => None,
         };
-        d.setVertexDescriptor(vertex_descriptor(desc.vertex.buffers).as_deref());
+        let vdesc = vertex_descriptor(desc.vertex.buffers).map_err(PipelineError::validation)?;
+        d.setVertexDescriptor(vdesc.as_deref());
         // SAFETY: the class matches the primitive type every draw with this pipeline uses.
         unsafe { d.setInputPrimitiveTopology(class) };
         d.setRasterSampleCount(desc.multisample.count.max(1) as usize);
         d.setAlphaToCoverageEnabled(desc.multisample.alpha_to_coverage_enabled);
-        let make = |options| shared.device.newRenderPipelineStateWithDescriptor_options_reflection_error(&d, options, None);
-        let state = match PipelineCache::of(desc.cache) {
-            Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addRenderPipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
-            None => make(MTLPipelineOption::empty()),
-        }.map_err(|e| e.localizedDescription().to_string())?;
+        let make_state = || {
+            let make = |options| shared.device.newRenderPipelineStateWithDescriptor_options_reflection_error(&d, options, None);
+            match PipelineCache::of(desc.cache) {
+                Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addRenderPipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
+                None => make(MTLPipelineOption::empty()),
+            }.map_err(|e| e.localizedDescription().to_string())
+        };
+        let state = match make_state() {
+            Ok(state) => state,
+            Err(err) if used_builtin => {
+                shared.disable_builtin();
+                let vs = compile(shared, &vertex, &layout, 0, points).map_err(PipelineError::from_compile)?;
+                d.setVertexFunction(Some(&vs.function));
+                sized[0] = vs.sized;
+                if let Some(fragment) = &desc.fragment {
+                    let stage = Stage { module: fragment.module, entry: fragment.entry_point, constants: fragment.compilation_options.constants,
+                        kind: naga::ShaderStage::Fragment };
+                    let fs = compile(shared, &stage, &layout, 1, points).map_err(PipelineError::from_compile)?;
+                    d.setFragmentFunction(Some(&fs.function));
+                    sized[1] = fs.sized;
+                }
+                make_state().map_err(|retry_err| PipelineError::internal(format!("{retry_err} (after builtin metallib failed: {err})")))?
+            }
+            Err(err) => return Err(PipelineError::internal(err)),
+        };
         Ok((state, depth_stencil, sized))
     })().map(|built| (built, layout)));
     let ((state, depth_stencil, sized), layout) = match built {
         Ok(((state, depth_stencil, sized), layout)) => ((Some(state), depth_stencil, sized), layout),
         Err(error) => {
-            let msg = format!("{label}: {error}");
-            if too_many_targets || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
+            let msg = format!("{label}: {}", error.message);
+            if error.validation || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
                 shared.report(wgpu::ErrorFilter::Validation, msg);
             }
             ((None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())
         }
     };
+    let mut color_buf = [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
+    let color_len = desc.fragment.as_ref().map_or(0, |f| {
+        let n = f.targets.len().min(color_buf.len());
+        for (dst, src) in color_buf[..n].iter_mut().zip(&f.targets[..n]) {
+            *dst = src.as_ref().map(|t| t.format);
+        }
+        n
+    });
+    let pass_context = crate::bundle_check::PassContext::new(
+        &color_buf[..color_len],
+        desc.depth_stencil.as_ref().map(|ds| ds.format),
+        desc.multisample.count.max(1),
+        desc.multiview_mask,
+        false,
+        false,
+    );
+    let writes_depth = desc
+        .depth_stencil
+        .as_ref()
+        .is_some_and(|ds| ds.format.has_depth_aspect() && !ds.is_depth_read_only());
+    let writes_stencil = desc.depth_stencil.as_ref().is_some_and(|ds| {
+        ds.format.has_stencil_aspect() && !ds.is_stencil_read_only(desc.primitive.cull_mode)
+    });
     let _live = state.is_some().then(|| Live::new(&shared.render_pipelines));
     let raw = PipelineRaw {
         state,
@@ -323,14 +408,17 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         } else {
             MTLDepthClipMode::Clip
         },
+        pass_context,
+        writes_depth,
+        writes_stencil,
         sized,
         _live,
     };
-    RenderPipeline { raw: Arc::new(raw) }
+    RenderPipeline { shared: shared.clone(), raw: Arc::new(raw) }
 }
 
 impl RenderPipelineInterface for RenderPipeline {
     fn get_bind_group_layout(&self, index: u32) -> DispatchBindGroupLayout {
-        self.raw.layout.group(index)
+        self.raw.layout.group(&self.shared, index)
     }
 }

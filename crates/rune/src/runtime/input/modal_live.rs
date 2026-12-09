@@ -16,7 +16,7 @@ fn named(nodes: &[Node], keys: &[String]) -> Vec<bool> {
     loop {
         let mut changed = false;
         for (i, n) in nodes.iter().enumerate() {
-            if !live[i] && n.parent.is_some_and(|p| live[p]) {
+            if !live[i] && n.parent().is_some_and(|p| live[p]) {
                 live[i] = true;
                 changed = true;
             }

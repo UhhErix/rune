@@ -21,7 +21,7 @@ fn para_link_spans_match(src: &str) {
                 .spans
                 .iter()
                 .filter(|(_, _, st)| matches!(st, Style::Link))
-                .map(|&(a, b, _)| (a, b))
+                .map(|&(a, b, _)| (a as usize, b as usize))
                 .collect();
             let from_links: Vec<(usize, usize)> = inl.links.iter().map(|&(a, b, _)| (a, b)).collect();
             assert_eq!(from_spans, from_links, "Style::Link spans match links order for {src:?}");
@@ -227,6 +227,10 @@ fn autolinks_in_headings_lists_quotes_tables_and_halfwidth_cjk() {
 fn streaming_autolink_false_appends_parse_only_tail_and_keep_settled_blocks_memoised() {
     use rune::{Cx, Env, Runtime};
 
+    // Establish a live commit so Budget treats the active 4,096-block stream (> STREAM_BYTES) as on screen.
+    let mut commit_rt = Runtime::new((), |_: &(), _: &mut Cx<()>| rune::el(), (10.0, 10.0), Env::default());
+    commit_rt.invalidate();
+    commit_rt.frame(0.01);
     let kit = Kit::neutral(true);
     let measure = |autolink: bool, para: &str| -> ((usize, usize), usize, usize) {
         let mut src = para.repeat(4096);
@@ -325,7 +329,7 @@ fn cached_doc_and_stream_match_uncached_across_all_option_combinations() {
             let (ws_blocks, ws_sources, ws_tasks, _, ws_starts, ws_maps) = parse_streaming_with(src, dialect);
             assert_eq!(*s_blocks, ws_blocks, "stream blocks mismatch ({dialect:?}) for {src:?}");
             assert_eq!(
-                (&*s_sources, &*s_tasks, &*s_starts, &*s_maps),
+                (&s_sources[..], &s_tasks[..], &s_starts[..], &s_maps[..]),
                 (&ws_sources[..], &ws_tasks[..], &ws_starts[..], &ws_maps[..]),
                 "stream metadata/maps mismatch ({dialect:?}) for {src:?}"
             );
@@ -334,7 +338,7 @@ fn cached_doc_and_stream_match_uncached_across_all_option_combinations() {
             let (wd_blocks, wd_sources, wd_tasks, _, wd_starts, wd_maps) = parse_doc_with(src, dialect);
             assert_eq!(*d_blocks, wd_blocks, "doc blocks mismatch ({dialect:?}) for {src:?}");
             assert_eq!(
-                (&*d_sources, &*d_tasks, &*d_starts, &*d_maps),
+                (&d_sources[..], &d_tasks[..], &d_starts[..], &d_maps[..]),
                 (&wd_sources[..], &wd_tasks[..], &wd_starts[..], &wd_maps[..]),
                 "doc metadata/maps mismatch ({dialect:?}) for {src:?}"
             );
@@ -450,7 +454,7 @@ fn autolink_false_late_reference_definition_falls_back_to_full_parse() {
     assert_eq!((p1.0 - p0.0, p1.1 - p0.1), (1, 0), "late reference definition triggers whole parse in STREAMS");
     let (ws_blocks, ws_sources, ws_tasks, _, ws_starts, ws_maps) = parse_streaming_with(&full, no_auto);
     assert_eq!(*s_blocks, ws_blocks);
-    assert_eq!((&*s_sources, &*s_tasks, &*s_starts, &*s_maps), (&ws_sources[..], &ws_tasks[..], &ws_starts[..], &ws_maps[..]));
+    assert_eq!((&s_sources[..], &s_tasks[..], &s_starts[..], &s_maps[..]), (&ws_sources[..], &ws_tasks[..], &ws_starts[..], &ws_maps[..]));
     let Block::Para(p) = &s_blocks[0] else { panic!("{s_blocks:?}") };
     assert_eq!(
         p.links.iter().map(|(a, z, u)| (&p.text[*a..*z], u.as_str())).collect::<Vec<_>>(),
@@ -466,5 +470,5 @@ fn autolink_false_late_reference_definition_falls_back_to_full_parse() {
     assert_eq!((p1.0 - p0.0, p1.1 - p0.1), (1, 0), "late reference definition triggers whole parse in CACHE");
     let (wd_blocks, wd_sources, wd_tasks, _, wd_starts, wd_maps) = parse_doc_with(&full, no_auto);
     assert_eq!(*d_blocks, wd_blocks);
-    assert_eq!((&*d_sources, &*d_tasks, &*d_starts, &*d_maps), (&wd_sources[..], &wd_tasks[..], &wd_starts[..], &wd_maps[..]));
+    assert_eq!((&d_sources[..], &d_tasks[..], &d_starts[..], &d_maps[..]), (&wd_sources[..], &wd_tasks[..], &wd_starts[..], &wd_maps[..]));
 }

@@ -131,16 +131,13 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     assert!(!recorded.is_empty(), "builtin_table.rs SOURCES must not be empty");
 
     let clip = include_str!("../shaders/clip.wgsl");
-    let shader = include_str!("../shaders/shader.wgsl");
-    let springs = include_str!("../../../rune-gpu/src/springs.wgsl");
-    let rune_shaders: [(&str, String); 7] = [
+    let rune_shaders: [(&str, String); 6] = [
         ("rune/uber (classic)", super::super::uber_wgsl::classic().to_owned()),
         ("rune/backdrop_blur.wgsl", include_str!("../shaders/backdrop_blur.wgsl").to_owned()),
         ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../shaders/backdrop_composite.wgsl"))),
         ("rune/layer_blur.wgsl", include_str!("../shaders/layer_blur.wgsl").to_owned()),
         ("rune-media/video.wgsl", include_str!("../../../rune-media/src/native_surface/video.wgsl").to_owned()),
         ("rune/surface_alpha.wgsl", include_str!("../shaders/surface_alpha.wgsl").to_owned()),
-        ("rune/uber+springs", format!("{clip}\n{shader}\n{springs}")),
     ];
     for (name, wgsl) in &rune_shaders {
         let hash = super::super::builtin_wgsl_hash(wgsl);
@@ -161,7 +158,10 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     changed[0].visibility = wgpu::ShaderStages::VERTEX;
     assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
     changed = entries;
-    changed[0].binding = 4;
+    changed[0].binding = 9;
+    assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
+    changed = entries;
+    changed[4].ty = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering);
     assert_ne!(layout_hash(&changed, &vertex, primitive), baseline);
     let mut changed_vertex = uber_vertex_layout();
     changed_vertex.array_stride += 16;
@@ -180,12 +180,11 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     changed_primitive = primitive;
     changed_primitive.topology = wgpu::PrimitiveTopology::TriangleList;
     assert_ne!(layout_hash(&entries, &vertex, changed_primitive), baseline);
-    let groups = [None, None];
-    let mut layout = uber_pipeline_layout(&groups, false);
+    let groups = [None];
+    let mut layout = uber_pipeline_layout(&groups);
     layout.immediate_size = 16;
     assert_ne!(descriptor_hash(&entries, &vertex, primitive, layout.bind_group_layouts.len(), layout.immediate_size), baseline);
-    let layout = uber_pipeline_layout(&groups, true);
-    assert_ne!(descriptor_hash(&entries, &vertex, primitive, layout.bind_group_layouts.len(), layout.immediate_size), baseline);
+    assert_ne!(descriptor_hash(&entries, &vertex, primitive, 2, 0), baseline);
     // Labels, comments, and unrelated Rust source are deliberately not inputs.
     assert_eq!(layout_hash(&entries, &vertex, primitive), baseline);
     #[cfg(target_os = "macos")]
@@ -317,7 +316,8 @@ fn metallib_and_wgsl_render_identical_pixels() {
     #[cfg(target_os = "windows")]
     use super::super::dxbc::with_dxbc_enabled as with_precompiled;
     use super::super::{
-        Blend, Gpu, Instance, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL,
+        Blend, ClipCurve, Gpu, Instance, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET,
+        KIND_RADIAL,
         KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, LayerSpec, NO_CLIP,
         OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, pack_fade,
     };
@@ -467,6 +467,7 @@ fn metallib_and_wgsl_render_identical_pixels() {
                     blend: Blend::PlusLighter,
                     blur: 0.0,
                     clip_radius: 6.0,
+                    clip_curve: ClipCurve::Circular,
                 },
             ));
             instances.push(Instance {

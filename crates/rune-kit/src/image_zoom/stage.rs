@@ -290,7 +290,7 @@ impl<S: 'static> StageBind for StageHandlers<S> {
 
     fn action(&self, b: IconButton, f: fn(&mut StageZoom, &mut Tx)) -> IconButton {
         let lens = self.0.clone();
-        b.on_press_tx(move |s: &mut S, tx: &mut Tx| f(lens(s), tx))
+        b.on_press(move |s: &mut S, tx: &mut Tx| f(lens(s), tx))
     }
 }
 
@@ -340,7 +340,7 @@ impl StageCore {
             "Preview controls".into(),
         ]);
         let glyphs = self.icons.unwrap_or_else(|| default_icons(k));
-        let divider = || el().size(0.5, 20.0).mx(4.0).fill(k.c.border_base).a11y_hidden();
+        let divider = || el().size(0.5, k.text_size(20.0)).mx(4.0).fill(k.c.border_base).a11y_hidden();
         let button = |glyph: &'static Icon, label: String, disabled: bool, f: fn(&mut StageZoom, &mut Tx)| {
             bind.action(
                 IconButton::new(glyph)

@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use psychoscript::{Clock, Limits};
 use rustc_hash::FxHashMap;
@@ -15,24 +15,59 @@ use crate::handle::JsObj;
 use crate::require::ModuleLoader;
 use crate::sources::Compiled;
 use crate::task::{self, Sched};
-use crate::ui::host::{HostNode, install_host_nodes};
-use crate::ui::nodes::install_builtins;
+use crate::ui::host::HostNode;
+use crate::ui::nodes::{install_builtins, install_host_nodes};
 use crate::ui::view::{view_handler, view_memo};
 use crate::workers::Shared;
 use crate::{Completer, Data, ErrorKind, LogLevel, ScriptError};
 
 const PRELUDE: &str = include_str!("prelude.js");
 
-fn prelude_module() -> Result<&'static psychoscript::CompiledModule, ScriptError> {
-    static COMPILED: OnceLock<Result<psychoscript::CompiledModule, String>> = OnceLock::new();
-    match COMPILED.get_or_init(|| {
-        psychoscript::Runtime::make()
+/// Base `psychoscript::Runtime` holding `prelude.js` as a precompiled boot module.
+///
+/// Cloning this base and applying per-script [`Limits`] preserves the shared `BootImage` cache
+/// inside `psychoscript::Runtime`, so `prelude.js` is compiled once per process, its lazy
+/// built-in `console` slot is retired once at boot, and all VMs share its immutable
+/// `Arc<FuncProto>` bytecode while instantiating mutable prelude objects per VM above
+/// `snapshot_base.heap`.
+fn prelude_base_runtime() -> Result<&'static psychoscript::Runtime, ScriptError> {
+    static BASE: OnceLock<Result<psychoscript::Runtime, String>> = OnceLock::new();
+    match BASE.get_or_init(|| {
+        let compiled = psychoscript::Runtime::make()
             .compile_module(PRELUDE, "=rune-psychoscript")
-            .map_err(|d| d.message_lossy())
+            .map_err(|d| d.message_lossy())?;
+        Ok(psychoscript::Runtime::make().boot_modules([compiled]))
     }) {
-        Ok(m) => Ok(m),
+        Ok(rt) => Ok(rt),
         Err(msg) => Err(ScriptError::new(ErrorKind::Runtime, msg.clone())),
     }
+}
+
+fn prelude_runtime(
+    memory_limit: usize,
+    slice_ms: u64,
+) -> Result<psychoscript::Runtime, ScriptError> {
+    static CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime>>> = OnceLock::new();
+    let max_heap_bytes = memory_limit.max(1) as u64;
+    let slice_ms = slice_ms.max(1);
+    let cache = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+    {
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = map.get(&(max_heap_bytes, slice_ms)) {
+            return Ok(rt.clone());
+        }
+    }
+    let rt = prelude_base_runtime()?.clone().limits(Limits {
+        clock: Clock::ThreadCpu,
+        max_heap_bytes: Some(max_heap_bytes),
+        slice_ms: Some(slice_ms),
+        ..Default::default()
+    });
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 64 {
+        map.clear();
+    }
+    Ok(map.entry((max_heap_bytes, slice_ms)).or_insert(rt).clone())
 }
 
 pub(crate) struct Vm {
@@ -43,6 +78,7 @@ pub(crate) struct Vm {
     pub(crate) last_dark: Cell<Option<bool>>,
     pub(crate) last_reduced_motion: Cell<Option<bool>>,
     pub(crate) templates: Rc<RefCell<crate::ui::Templates>>,
+    pub(crate) colors: Rc<RefCell<crate::ui::ColorCache>>,
     signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
     pub(crate) run_task: FnHandle,
     dispose_abort: FnHandle,
@@ -63,6 +99,7 @@ pub struct Host<'a> {
     prelude_signal: FnHandle,
     prelude_script_signal: FnHandle,
     dispose_signal: ValHandle,
+    touched_ui: Cell<bool>,
 }
 
 impl<'a> Host<'a> {
@@ -73,6 +110,9 @@ impl<'a> Host<'a> {
 
     /// Registers a module so `require(name)` returns `value` (e.g. `"@app/host"`, `"@app/state"`).
     pub fn register_module(&mut self, name: &str, value: Val) {
+        if name == "@rune/ui" {
+            self.touched_ui.set(true);
+        }
         let handle = self.ctx.pin_val(value);
         if let Some(old) = self.modules.borrow_mut().insert(name.to_owned(), handle) {
             self.ctx.unpin_val(old);
@@ -81,6 +121,9 @@ impl<'a> Host<'a> {
 
     /// Returns a previously registered module's value (e.g. `"@rune/ui"`).
     pub fn get_module(&self, name: &str) -> Option<Val> {
+        if name == "@rune/ui" {
+            self.touched_ui.set(true);
+        }
         let h = self.modules.borrow().get(name).copied()?;
         Some(self.ctx.get_val(h))
     }
@@ -169,18 +212,12 @@ pub(crate) struct Base {
 
 impl Base {
     pub(crate) fn new(setup: Setup) -> Result<Base, ScriptError> {
-        let mut session = Session::start(Limits {
-            clock: Clock::ThreadCpu,
-            max_heap_bytes: Some(setup.memory_limit.max(1) as u64),
-            slice_ms: Some(setup.slice_ms.max(1)),
-            ..Default::default()
-        })
-        .map_err(ScriptError::from)?;
+        let rt = prelude_runtime(setup.memory_limit, setup.slice_ms)?;
+        let mut session = Session::start_with_runtime(&rt).map_err(ScriptError::from)?;
 
         let id = session.vm_id();
         session.set_user_data(Sched::new(setup.shared, 0.0));
 
-        let prelude_mod = prelude_module()?;
         let modules: Rc<RefCell<FxHashMap<String, ValHandle>>> = Rc::default();
         let signals: Rc<RefCell<FxHashMap<String, FnHandle>>> = Rc::default();
 
@@ -192,12 +229,16 @@ impl Base {
         let (view, run_task, dispose_abort) = session
             .with_ctx(
                 |ctx| -> Result<(Option<ValHandle>, FnHandle, FnHandle), ScriptError> {
-                    let prelude_factory = ctx
-                        .eval_compiled(prelude_mod)
-                        .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+                    // `prelude.js` bytecode is shared via `BootImage`; clear its factory global
+                    // immediately and instantiate this VM's mutable prelude objects above
+                    // `snapshot_base.heap` so heap metering and GC track script mutations.
+                    let init_fn = ctx.get_global("__rune_prelude_init").ok_or_else(|| {
+                        ScriptError::new(ErrorKind::Runtime, "prelude.__rune_prelude_init missing")
+                    })?;
+                    ctx.set_global("__rune_prelude_init", Val::UNDEFINED);
                     let bridge = task::build_host_bridge(ctx, log_fn);
                     let prelude = ctx
-                        .call_fn_val(prelude_factory, Val::UNDEFINED, &[bridge])
+                        .call_fn_val(init_fn, Val::UNDEFINED, &[bridge])
                         .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
 
                     let get = |ctx: &HostCtx<'_>, k: &str| {
@@ -216,6 +257,7 @@ impl Base {
                     let sig_val = get(ctx, "signal");
                     let script_sig_val = get(ctx, "scriptSignal");
                     let async_val = get(ctx, "asyncFn");
+                    let install_lazy_val = get(ctx, "installLazyHostNodes");
                     let make_jsx_val = get(ctx, "makeJsx");
                     let run_task_val = get(ctx, "runTask");
 
@@ -251,34 +293,42 @@ impl Base {
                     let ssf = ctx.get_fn(script_sig_fn);
                     ctx.obj_set_str(signal_mod, "new", ssf);
 
-                    let view = if ui_enabled {
+                    let (view, orig_ui_pin, orig_ui_id, host_node_state) = if ui_enabled {
                         let ui_mod = ctx.new_object(18 + nodes.len());
                         install_builtins(ctx, ui_mod);
-                        install_host_nodes(ctx, ui_mod, &nodes);
+                        let lazy_state = install_host_nodes(ctx, ui_mod, install_lazy_val, &nodes)?;
 
                         let view_obj = ctx.new_object(4);
-                        let memo_fn = ctx.new_local_fn("Memo", view_memo);
-                        let handler_fn = ctx.new_local_fn("Handler", view_handler);
+                        let memo_fn = ctx.new_static_fn("Memo", view_memo);
+                        let handler_fn = ctx.new_static_fn("Handler", view_handler);
                         ctx.obj_set_str(view_obj, "Memo", memo_fn);
                         ctx.obj_set_str(view_obj, "Handler", handler_fn);
                         ctx.obj_set_str(view_obj, "dark", Val::bool(false));
                         ctx.obj_set_str(view_obj, "reducedMotion", Val::bool(false));
 
                         let ui_handle = ctx.pin_val(ui_mod);
+                        let ui_identity_pin = ctx.pin_val(ui_mod);
+                        let ui_id = ctx.obj_id(ui_mod);
                         {
                             let mut m = modules.borrow_mut();
                             m.insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
                             m.insert("@rune/ui".to_owned(), ui_handle);
                         }
-                        Some(ctx.pin_val(view_obj))
+                        (
+                            Some(ctx.pin_val(view_obj)),
+                            Some(ui_identity_pin),
+                            ui_id,
+                            lazy_state,
+                        )
                     } else {
                         modules
                             .borrow_mut()
                             .insert("@rune/signal".to_owned(), ctx.pin_val(signal_mod));
-                        None
+                        (None, None, None, Val::NULL)
                     };
 
-                    if let Some(host_setup) = host_setup {
+                    let mut touched_ui = false;
+                    let setup_res = if let Some(host_setup) = host_setup {
                         let mut host = Host {
                             ctx: ctx.reborrow(),
                             modules: &modules,
@@ -286,15 +336,42 @@ impl Base {
                             prelude_signal: sig_fn,
                             prelude_script_signal: script_sig_fn,
                             dispose_signal,
+                            touched_ui: Cell::new(false),
                         };
-                        host_setup(&mut host)?;
+                        let res = host_setup(&mut host);
+                        touched_ui = host.touched_ui.get();
+                        res
+                    } else {
+                        Ok(())
+                    };
+                    // Release bootstrap-only roots; `signal_mod` and `task.signal` keep live refs.
+                    ctx.unpin_fn(sig_fn);
+                    ctx.unpin_fn(script_sig_fn);
+                    ctx.unpin_val(dispose_signal);
+                    if let Err(err) = setup_res {
+                        if let Some(pin) = orig_ui_pin {
+                            ctx.unpin_val(pin);
+                        }
+                        return Err(err.into());
                     }
 
-                    if ui_enabled && let Some(active_ui) = modules.borrow().get("@rune/ui").copied()
-                    {
-                        let ui_live = ctx.get_val(active_ui);
+                    let active_ui_live = ui_enabled
+                        .then(|| modules.borrow().get("@rune/ui").copied())
+                        .flatten()
+                        .map(|h| ctx.get_val(h));
+                    let same_ui = active_ui_live
+                        .is_some_and(|v| orig_ui_id.is_some() && orig_ui_id == ctx.obj_id(v));
+                    if let Some(pin) = orig_ui_pin {
+                        ctx.unpin_val(pin);
+                    }
+                    if let Some(ui_live) = active_ui_live {
+                        let state_arg = if same_ui { host_node_state } else { Val::NULL };
                         let jsx_pair = ctx
-                            .call_fn_val(make_jsx_val, Val::UNDEFINED, &[ui_live])
+                            .call_fn_val(
+                                make_jsx_val,
+                                Val::UNDEFINED,
+                                &[ui_live, state_arg, Val::bool(touched_ui)],
+                            )
                             .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
                         let jsx_fn = ctx.obj_get_str(jsx_pair, "h").unwrap_or(Val::UNDEFINED);
                         let frag_val = ctx
@@ -321,6 +398,30 @@ impl Base {
             dispose_abort,
         })
     }
+
+    /// Aborts this prewarmed base's disposal `AbortSignal` (`task.signal`) when discarded without
+    /// being promoted into a live [`Vm`].
+    pub(crate) fn abort_dispose(&mut self, reason: &str) -> Vec<ScriptError> {
+        abort_dispose_session(&mut self.session, self.dispose_abort, reason)
+    }
+}
+
+fn abort_dispose_session(
+    session: &mut Session,
+    dispose_abort: FnHandle,
+    reason: &str,
+) -> Vec<ScriptError> {
+    session
+        .with_ctx(|ctx| {
+            let f = ctx.get_fn(dispose_abort);
+            let msg = ctx.new_str(reason);
+            ctx.call_fn_val(f, Val::UNDEFINED, &[msg]).ok();
+        })
+        .ok();
+    task::clear_defers(session);
+    session
+        .with_user_data_mut::<Sched, _>(|s| std::mem::take(&mut s.errors))
+        .unwrap_or_default()
 }
 
 impl Vm {
@@ -355,6 +456,7 @@ impl Vm {
             last_dark: Cell::new(None),
             last_reduced_motion: Cell::new(None),
             templates: Rc::default(),
+            colors: Rc::default(),
             signals,
             run_task,
             dispose_abort,
@@ -372,17 +474,7 @@ impl Vm {
         let Ok(mut session) = self.session.try_borrow_mut() else {
             return Vec::new();
         };
-        let abort_fn = self.dispose_abort;
-        session
-            .with_ctx(|ctx| {
-                let f = ctx.get_fn(abort_fn);
-                let msg = ctx.new_str(reason);
-                ctx.call_fn_val(f, Val::UNDEFINED, &[msg]).ok();
-            })
-            .ok();
-        session
-            .with_user_data_mut::<Sched, _>(|s| std::mem::take(&mut s.errors))
-            .unwrap_or_default()
+        abort_dispose_session(&mut session, self.dispose_abort, reason)
     }
 
     /// Accepts what `init.js` / `init.ts` returned (inside an active `HostCtx`): an exports object,
@@ -460,6 +552,22 @@ impl Vm {
 
     pub(crate) fn module_handle(&self) -> Option<ValHandle> {
         *self.module.borrow()
+    }
+
+    /// Shrinks host-side per-VM caches and lookup tables with 2× hysteresis.
+    pub(crate) fn trim_host_tables(&self, dark: bool, reduced_motion: bool) {
+        if let Ok(mut templates) = self.templates.try_borrow_mut() {
+            templates.trim(dark, reduced_motion);
+        }
+        if let Ok(mut colors) = self.colors.try_borrow_mut() {
+            colors.trim();
+        }
+        if let Ok(mut signals) = self.signals.try_borrow_mut() {
+            let cap = signals.len().saturating_mul(2).max(8);
+            if signals.capacity() > cap {
+                signals.shrink_to(cap);
+            }
+        }
     }
 
     pub(crate) fn module_obj(&self) -> Option<JsObj> {
@@ -545,3 +653,7 @@ mod tests;
 #[cfg(test)]
 #[path = "abort_tests.rs"]
 mod abort_tests;
+
+#[cfg(test)]
+#[path = "vm_boot_tests.rs"]
+mod boot_tests;

@@ -29,8 +29,15 @@ use crate::PluralCategory;
 /// A web build keeps the source locale's messages in its module and loads the one a page shows
 /// at run time (`Catalog::load_json`), as [`generate_later`] does for any target.
 pub fn generate(dir: &Path, out_dir: &Path) -> io::Result<()> {
-    let web = std::env::var_os("CARGO_CFG_TARGET_ARCH").is_some_and(|arch| arch == "wasm32");
-    write(dir, out_dir, web)
+    let arch = std::env::var_os("CARGO_CFG_TARGET_ARCH");
+    let os = std::env::var_os("CARGO_CFG_TARGET_OS");
+    write(dir, out_dir, is_browser_target(arch.as_deref(), os.as_deref()))
+}
+
+/// Returns `true` only for browser WebAssembly (`wasm32-unknown-unknown`), excluding WASI and
+/// other non-browser `wasm32` targets.
+fn is_browser_target(arch: Option<&std::ffi::OsStr>, os: Option<&std::ffi::OsStr>) -> bool {
+    arch.is_some_and(|a| a == "wasm32") && os.is_some_and(|o| o == "unknown")
 }
 
 /// As [`generate`], with only the source locale's messages in the program: every other locale
@@ -88,7 +95,7 @@ fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
         // A right-to-left locale's missing message is the source's left-to-right one, isolated, so an
         // untranslated English sentence keeps its words and its full stop in order in an Arabic row.
         let isolate = (locale.rtl && !locales[0].rtl).then_some(source);
-        let (text, spans) = blob(&keys, map, isolate);
+        let (text, spans) = blob(&keys, &plurals, map, isolate);
         fs::write(blobs.join(format!("{}.txt", locale.id)), text)?;
         fs::write(blobs.join(format!("{}.spans", locale.id)), spans)?;
     }
@@ -120,9 +127,19 @@ fn locales(manifest: &Value) -> io::Result<Vec<Locale>> {
         .collect()
 }
 
-fn blob<'a>(keys: &[&str], map: &BTreeMap<String, String>, isolate: Option<&'a BTreeMap<String, String>>) -> (String, Vec<u8>) {
+fn blob<'a>(
+    keys: &[&str],
+    plurals: &[&str],
+    map: &BTreeMap<String, String>,
+    isolate: Option<&'a BTreeMap<String, String>>,
+) -> (String, Vec<u8>) {
     let source = |key: &str| isolate.and_then(|source| source.get(key)).map(String::as_str);
-    crate::catalog::blob(keys, |key| map.get(key).map(String::as_str), isolate.map(|_| &source as &crate::catalog::Isolate<'_, 'a>))
+    crate::catalog::blob(
+        keys,
+        plurals,
+        |key| map.get(key).map(String::as_str),
+        isolate.map(|_| &source as &crate::catalog::Isolate<'_, 'a>),
+    )
 }
 
 macro_rules! ln {
@@ -179,4 +196,22 @@ fn read_json(path: &Path) -> io::Result<Value> {
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::is_browser_target;
+
+    #[test]
+    fn browser_target_matches_only_wasm32_unknown() {
+        assert!(is_browser_target(Some(OsStr::new("wasm32")), Some(OsStr::new("unknown"))));
+        assert!(!is_browser_target(Some(OsStr::new("wasm32")), Some(OsStr::new("wasi"))));
+        assert!(!is_browser_target(Some(OsStr::new("wasm32")), Some(OsStr::new("emscripten"))));
+        assert!(!is_browser_target(Some(OsStr::new("wasm32")), None));
+        assert!(!is_browser_target(Some(OsStr::new("x86_64")), Some(OsStr::new("linux"))));
+        assert!(!is_browser_target(Some(OsStr::new("aarch64")), Some(OsStr::new("macos"))));
+        assert!(!is_browser_target(None, None));
+    }
 }

@@ -41,7 +41,7 @@ impl El {
     pub fn set_nowrap(&mut self) -> &mut Self {
         if let Some(t) = &mut self.text {
             t.wrap = false;
-            t.wrap_anywhere = false;
+            t.set_wrap_anywhere(false);
         }
         self
     }
@@ -55,7 +55,7 @@ impl El {
         }
         if let Some(t) = &mut self.text {
             t.wrap = true;
-            t.wrap_anywhere = true;
+            t.set_wrap_anywhere(true);
         }
         self
     }
@@ -118,7 +118,7 @@ impl El {
                     false
                 }
             });
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }
@@ -221,7 +221,7 @@ impl El {
         if self.cold.input.is_some() { return self; }
         self.set_one_line(|t| {
             t.truncate = true;
-            t.elide = Elide::Middle;
+            t.set_elide(Elide::Middle);
             t.truncate_fade = false;
             set_middle_truncate_cold(t, options);
         });
@@ -238,7 +238,7 @@ impl El {
         if self.cold.input.is_some() { return; }
         self.set_one_line(|t| {
             t.truncate = true;
-            t.elide = elide;
+            t.set_elide(elide);
             t.truncate_fade = false;
             clear_middle_truncate_cold(t);
         });
@@ -251,7 +251,7 @@ impl El {
     fn set_one_line(&mut self, cut: impl FnOnce(&mut TextSpec)) {
         if let Some(t) = &mut self.text {
             t.wrap = false;
-            t.wrap_anywhere = false;
+            t.set_wrap_anywhere(false);
             t.max_lines = 0;
             cut(t);
         }
@@ -273,7 +273,7 @@ impl El {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
             t.wrap = true;
-            t.max_lines = lines;
+            t.max_lines = lines.min(u32::MAX as usize) as u32;
             t.truncate = false;
             t.truncate_fade = false;
         }
@@ -297,7 +297,7 @@ impl El {
     pub fn elide_middle(mut self) -> Self {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
-            t.elide = Elide::Middle;
+            t.set_elide(Elide::Middle);
             clear_middle_truncate_cold(t);
         }
         self
@@ -311,7 +311,7 @@ impl El {
     pub fn elide_middle_with(mut self, options: crate::text::MiddleTruncate) -> Self {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
-            t.elide = Elide::Middle;
+            t.set_elide(Elide::Middle);
             set_middle_truncate_cold(t, options);
         }
         self
@@ -334,20 +334,21 @@ impl El {
     pub fn elide_head(mut self) -> Self {
         if self.cold.input.is_some() { return self; }
         if let Some(t) = &mut self.text {
-            t.elide = Elide::Head;
+            t.set_elide(Elide::Head);
             clear_middle_truncate_cold(t);
         }
         self
     }
-    /// One line, clipped with a 1.5 em trailing fade only when it overflows. No ellipsis. Sets
-    /// `flex-shrink: 1` and lowers an automatic `min-width` to `0` while preserving any explicit
-    /// [`El::min_w`] and leaving `min-height` untouched.
+    /// One line, clipped horizontally with a 1.5 em trailing fade only when it overflows. No
+    /// ellipsis. Sets `flex-shrink: 1` and lowers an automatic `min-width` to `0` while preserving
+    /// any explicit [`El::min_w`] and leaving `min-height` untouched. A [`text_input`] ignores it.
     pub fn truncate_fade(self) -> Self {
         self.truncate_fade_width(TRUNCATE_FADE_EM)
     }
     /// [`El::truncate_fade`] with a fade `em` ems wide. Preserves any explicit [`El::min_w`] and
-    /// leaves `min-height` untouched.
+    /// leaves `min-height` untouched. A [`text_input`] ignores it.
     pub fn truncate_fade_width(self, em: f32) -> Self {
+        if self.cold.input.is_some() { return self; }
         self.one_line(|t| {
             t.truncate = false;
             t.truncate_fade = true;
@@ -362,6 +363,27 @@ impl El {
     pub fn reveal(mut self, word_fade: f32) -> Self {
         if let Some(t) = &mut self.text {
             t.reveal = word_fade.max(0.0);
+        }
+        self
+    }
+    /// Selects what streaming reveal ([`Self::reveal`]) schedules fade starts for:
+    /// whitespace-delimited words (default) or Unicode extended grapheme clusters
+    /// ([`RevealUnit::Grapheme`](crate::RevealUnit::Grapheme)). Order-independent with
+    /// [`Self::reveal`].
+    pub fn reveal_unit(mut self, unit: crate::el::RevealUnit) -> Self {
+        if let Some(t) = &mut self.text {
+            t.reveal_unit = unit;
+        }
+        self
+    }
+    /// Streaming grapheme-cluster reveal: each non-whitespace Unicode extended grapheme cluster
+    /// (UAX #29) that arrives after mount fades in over `grapheme_fade` seconds, keeping combining
+    /// marks and joined emoji intact and accelerating through long bursts. Shorthand for
+    /// `.reveal(grapheme_fade).reveal_unit(RevealUnit::Grapheme)`.
+    pub fn reveal_graphemes(mut self, grapheme_fade: f32) -> Self {
+        if let Some(t) = &mut self.text {
+            t.reveal = grapheme_fade.max(0.0);
+            t.reveal_unit = crate::el::RevealUnit::Grapheme;
         }
         self
     }
@@ -393,10 +415,10 @@ impl El {
             dropped.extend(i.line_widgets.drain(..).map(|w| w.child as usize));
             if let Some(t) = &mut self.text {
                 t.wrap = false;
-                t.wrap_anywhere = false;
+                t.set_wrap_anywhere(false);
                 if !t.cold.line_widgets.is_empty() {
                     t.cold.line_widgets.clear();
-                    t.shape = None;
+                    t.clear_shape();
                 }
                 if i.edit.is_masked() {
                     t.replace_content(i.edit.display().0);

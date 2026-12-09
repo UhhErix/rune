@@ -41,6 +41,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "runtime")]
+mod absent;
+#[cfg(feature = "runtime")]
 pub mod bridge;
 #[cfg(feature = "runtime")]
 mod card;
@@ -51,6 +53,8 @@ mod error;
 mod functions;
 #[cfg(feature = "runtime")]
 mod handle;
+#[cfg(feature = "runtime")]
+mod lifecycle;
 #[cfg(feature = "runtime")]
 mod options;
 #[cfg(feature = "runtime")]
@@ -112,6 +116,8 @@ pub use options::ScriptOptions;
 pub use options::Shadows;
 pub use psychoscript;
 #[cfg(feature = "runtime")]
+pub use psychoscript::AllocatedBytes;
+#[cfg(feature = "runtime")]
 pub use script::LogLevel;
 #[cfg(feature = "runtime")]
 pub use script::LogLine;
@@ -147,6 +153,14 @@ pub use ui::props::prop_names;
 #[cfg(feature = "runtime")]
 pub use vm::Host;
 #[cfg(feature = "runtime")]
+pub use workers::BudgetExceeded;
+#[cfg(feature = "runtime")]
+pub use workers::CompleteError;
+#[cfg(feature = "runtime")]
 pub use workers::Completer;
+#[cfg(feature = "runtime")]
+pub use workers::CompletionLimits;
+#[cfg(feature = "runtime")]
+pub use workers::CompletionUsage;
 #[cfg(feature = "runtime")]
 pub use workers::spawn_blocking;

@@ -49,7 +49,7 @@ impl TextLink {
 type TextLinkFind = Rc<dyn Fn(&str) -> Vec<TextLink>>;
 type Edit = (Range<usize>, Range<usize>);
 type Edits = Box<[Edit]>;
-type LinkedDoc = (Rc<Vec<Block>>, Rc<[BlockMap]>, Meta);
+type LinkedDoc = (Rc<Vec<Block>>, Rc<Vec<BlockMap>>, Meta);
 type RowRes = (Vec<Inline>, PreRow, Box<[Edits]>);
 
 pub(super) struct TextLinksWire {
@@ -168,11 +168,11 @@ enum CachedRow {
 
 struct DocEntry {
     orig_blocks: Weak<Vec<Block>>,
-    orig_maps: Weak<[BlockMap]>,
-    orig_meta: Weak<[Rc<PreBlock>]>,
+    orig_maps: Weak<Vec<BlockMap>>,
+    orig_meta: Weak<Vec<Rc<PreBlock>>>,
     wire_id: (u64, u64),
     blocks: Rc<Vec<Block>>,
-    maps: Rc<[BlockMap]>,
+    maps: Rc<Vec<BlockMap>>,
     meta: Meta,
 }
 
@@ -186,8 +186,8 @@ impl TextLinksCache {
     fn new() -> Self {
         rune::register_thread_rest_hook(rest_cache);
         Self {
-            blocks: Budget::new(BLOCK_CACHE_BYTES),
-            rows: Budget::new(ROW_CACHE_BYTES),
+            blocks: Budget::with_gauge(BLOCK_CACHE_BYTES, &super::cache::MARKDOWN_GAUGE),
+            rows: Budget::with_gauge(ROW_CACHE_BYTES, &super::cache::MARKDOWN_GAUGE),
             docs: VecDeque::new(),
         }
     }
@@ -201,7 +201,7 @@ impl TextLinksCache {
     fn get_doc(
         &mut self,
         blocks: &Rc<Vec<Block>>,
-        maps: &Rc<[BlockMap]>,
+        maps: &Rc<Vec<BlockMap>>,
         meta: &Meta,
         wire_id: (u64, u64),
     ) -> Option<LinkedDoc> {
@@ -219,7 +219,7 @@ impl TextLinksCache {
 
     fn remember_doc(
         &mut self,
-        (orig_blocks, orig_maps, orig_meta): (&Rc<Vec<Block>>, &Rc<[BlockMap]>, &Meta),
+        (orig_blocks, orig_maps, orig_meta): (&Rc<Vec<Block>>, &Rc<Vec<BlockMap>>, &Meta),
         wire_id: (u64, u64),
         (blocks, maps, meta): LinkedDoc,
     ) {
@@ -263,7 +263,7 @@ fn cache_key(tag: u8, digest: (u64, u64), wire_id: (u64, u64)) -> (u64, u64) {
 
 fn inline_bytes(inl: &Inline) -> usize {
     inl.text.len()
-        + inl.spans.len() * size_of::<(usize, usize, Style)>()
+        + inl.spans.len() * size_of::<(u32, u32, Style)>()
         + inl.links.iter().map(|(_, _, u)| u.len() + size_of::<(usize, usize, String)>()).sum::<usize>()
         + 48
 }
@@ -299,10 +299,10 @@ fn block_bytes(root: &Block) -> usize {
 /// per-block and per-row results under `(digest, wire.id)`.
 pub(super) fn apply(
     blocks: &Rc<Vec<Block>>,
-    maps: &Rc<[BlockMap]>,
+    maps: &Rc<Vec<BlockMap>>,
     meta: &Meta,
     wire: &TextLinksWire,
-) -> (Rc<Vec<Block>>, Rc<[BlockMap]>, Meta) {
+) -> (Rc<Vec<Block>>, Rc<Vec<BlockMap>>, Meta) {
     if blocks.is_empty() {
         return (blocks.clone(), maps.clone(), meta.clone());
     }
@@ -336,7 +336,7 @@ pub(super) fn apply(
     }
 
     let (res_blocks, res_maps, res_meta) = match (out_blocks, out_maps, out_meta) {
-        (Some(ob), Some(om), Some(op)) => (Rc::new(ob), Rc::from(om), Rc::from(op)),
+        (Some(ob), Some(om), Some(op)) => (Rc::new(ob), Rc::new(om), Rc::new(op)),
         _ => (blocks.clone(), maps.clone(), meta.clone()),
     };
     CACHE.with_borrow_mut(|c| {
@@ -728,7 +728,7 @@ fn transform_table(
         }
     }
     let new_table = Table { align: t.align.clone(), head: new_head, rows: new_rows, open: t.open };
-    let new_pre = memo::rebuild_table_meta(&new_table, new_head_pre, new_row_pres.into_boxed_slice());
+    let new_pre = memo::rebuild_table_meta(&new_table, new_head_pre, new_row_pres);
     let new_b = Block::Table(new_table);
     let block_edits = if any_edits {
         BlockEdits::Table { head: head_edits, rows: row_edits.into_boxed_slice() }
@@ -761,7 +761,7 @@ struct AppliedLink {
 /// no valid text links were produced.
 pub(super) fn link_inline(
     inl: &Inline,
-    images: &[(usize, usize)],
+    images: &[(u32, u32)],
     find: &dyn Fn(&str) -> Vec<TextLink>,
 ) -> Option<(Inline, Vec<Edit>)> {
     if inl.text.is_empty() {
@@ -771,9 +771,9 @@ pub(super) fn link_inline(
         .spans
         .iter()
         .filter(|(_, _, st)| matches!(st, Style::Code | Style::CodePad | Style::Link | Style::Math))
-        .map(|&(a, b, _)| (a, b))
+        .map(|&(a, b, _)| (a as usize, b as usize))
         .chain(inl.links.iter().map(|&(a, b, _)| (a, b)))
-        .chain(images.iter().copied())
+        .chain(images.iter().map(|&(a, b)| (a as usize, b as usize)))
         .collect();
     excluded.sort_unstable_by_key(|&(a, _)| a);
 
@@ -830,8 +830,9 @@ pub(super) fn link_inline(
     if !has_replacement {
         let mut out = inl.clone();
         for item in applied {
-            out.links.push((item.old.start, item.old.end, item.target));
-            out.spans.push((item.old.start, item.old.end, Style::Link));
+            if push_span(&mut out.spans, item.old.start, item.old.end, Style::Link) {
+                out.links.push((item.old.start, item.old.end, item.target));
+            }
         }
         sync_link_order(&mut out);
         return Some((out, Vec::new()));
@@ -863,23 +864,18 @@ pub(super) fn link_inline(
 
     let mut spans = Vec::with_capacity(inl.spans.len() + added_links.len());
     for &(a, b, st) in &inl.spans {
-        let na = map_start(a, &edits);
-        let nb = map_end(b, &edits);
-        if na < nb {
-            spans.push((na, nb, st));
-        }
+        let (na, nb) = (map_start(a as usize, &edits), map_end(b as usize, &edits));
+        if na < nb { push_span(&mut spans, na, nb, st); }
     }
     let mut links = Vec::with_capacity(inl.links.len() + added_links.len());
     for (a, b, url) in &inl.links {
-        let na = map_start(*a, &edits);
-        let nb = map_end(*b, &edits);
-        if na < nb {
-            links.push((na, nb, url.clone()));
-        }
+        let (na, nb) = (map_start(*a, &edits), map_end(*b, &edits));
+        if na < nb { links.push((na, nb, url.clone())); }
     }
     for (a, b, target) in added_links {
-        links.push((a, b, target));
-        spans.push((a, b, Style::Link));
+        if push_span(&mut spans, a, b, Style::Link) {
+            links.push((a, b, target));
+        }
     }
     let mut out = Inline { text: new_text, spans, links };
     sync_link_order(&mut out);
@@ -890,8 +886,10 @@ fn sync_link_order(inl: &mut Inline) {
     inl.links.sort_by_key(|l| (l.0, l.1));
     let mut k = 0;
     for sp in &mut inl.spans {
-        if matches!(sp.2, Style::Link) {
-            (sp.0, sp.1) = (inl.links[k].0, inl.links[k].1);
+        if matches!(sp.2, Style::Link) && k < inl.links.len() {
+            if let (Ok(a), Ok(b)) = (u32::try_from(inl.links[k].0), u32::try_from(inl.links[k].1)) {
+                (sp.0, sp.1) = (a, b);
+            }
             k += 1;
         }
     }
@@ -926,8 +924,8 @@ fn sub_src(src: &Range<usize>, out: &Range<usize>, sub: &Range<usize>) -> Range<
     } else if src.len() == out.len() {
         src.start + (sub.start - out.start)..src.start + (sub.end - out.start)
     } else {
-        let s0 = src.start + ((sub.start - out.start) * src.len()) / out.len();
-        let s1 = src.start + ((sub.end - out.start) * src.len()).div_ceil(out.len());
+        let s0 = src.start + (((sub.start - out.start) as u64 * src.len() as u64) / out.len() as u64) as usize;
+        let s1 = src.start + (((sub.end - out.start) as u64 * src.len() as u64).div_ceil(out.len() as u64)) as usize;
         s0.clamp(src.start, src.end)..s1.clamp(src.start, src.end)
     }
 }
@@ -942,38 +940,30 @@ pub(super) fn remap_span_map(map: &SpanMap, edits: &[(Range<usize>, Range<usize>
     let mut ei = 0usize;
     let mut delta = 0isize;
 
-    for (src, out) in &map.0 {
+    for entry in &map.0 {
+        let (src, out) = (entry.src(), entry.out());
         while ei < edits.len() && edits[ei].0.end <= out.start {
             delta = edits[ei].1.end as isize - edits[ei].0.end as isize;
             ei += 1;
         }
-        let mut pos = out.start;
-        let mut cur_ei = ei;
-        let mut cur_delta = delta;
-
+        let (mut pos, mut cur_ei, mut cur_delta) = (out.start, ei, delta);
         while pos < out.end {
             if cur_ei >= edits.len() || edits[cur_ei].0.start >= out.end {
                 let sub = pos..out.end;
-                let s = sub_src(src, out, &sub);
-                let o0 = (sub.start as isize + cur_delta) as usize;
-                let o1 = (sub.end as isize + cur_delta) as usize;
-                out_map.push(s, o0..o1);
+                let s = sub_src(&src, &out, &sub);
+                out_map.push(s, (sub.start as isize + cur_delta) as usize..(sub.end as isize + cur_delta) as usize);
                 break;
             }
             let (e_old, e_new) = &edits[cur_ei];
             if pos < e_old.start {
                 let sub = pos..e_old.start;
-                let s = sub_src(src, out, &sub);
-                let o0 = (sub.start as isize + cur_delta) as usize;
-                let o1 = (sub.end as isize + cur_delta) as usize;
-                out_map.push(s, o0..o1);
+                let s = sub_src(&src, &out, &sub);
+                out_map.push(s, (sub.start as isize + cur_delta) as usize..(sub.end as isize + cur_delta) as usize);
                 pos = e_old.start;
             }
             let ov_end = out.end.min(e_old.end);
             if pos < ov_end {
-                let sub = pos..ov_end;
-                let s = sub_src(src, out, &sub);
-                out_map.push(s, e_new.clone());
+                out_map.push(sub_src(&src, &out, &(pos..ov_end)), e_new.clone());
                 pos = ov_end;
             }
             if pos >= e_old.end {

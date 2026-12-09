@@ -6,20 +6,48 @@
 //! (`ui/src/context/dialog-machine.ts`): the top modal holds the trap, opens on its content and
 //! hands focus back to where it was before it opened.
 use std::any::Any;
+use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune::{Anim, Color, Cursor, Direction, Drag, El, Icon, Phase, TextStyle, Tx, col, el, icon, row, text};
-use super::overlay::scrim_key;
+use rune::{Anim, Color, Cursor, Direction, Drag, El, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
-type ClosePolicy = Box<dyn FnOnce(El, bool, bool) -> El>;
+type CloseAttach = Box<dyn FnOnce(crate::headless::Dialog) -> crate::headless::Dialog>;
 type MoveFn = Rc<dyn Fn(&mut dyn Any, [f32; 2])>;
+type MoveAttach = Box<dyn FnOnce(El, Rc<RefCell<ActiveDrags>>, String) -> El>;
 type ResizeAttach = Box<dyn FnOnce(El, [f32; 2], Option<([f32; 2], MoveFn)>) -> El>;
+
+const MAX_ACTIVE_DRAGS: usize = 64;
+
+#[derive(Default)]
+struct ActiveDrags(Vec<String>);
+
+fn active_drags() -> Rc<RefCell<ActiveDrags>> {
+    rune::runtime_slot(ActiveDrags::default, None)
+}
+
+fn is_dragging(drags: &RefCell<ActiveDrags>, key: &str) -> bool {
+    drags.borrow().0.iter().any(|k| k == key)
+}
+
+fn set_dragging(drags: &RefCell<ActiveDrags>, key: &str, active: bool) {
+    let mut drags = drags.borrow_mut();
+    if active {
+        if drags.0.len() >= MAX_ACTIVE_DRAGS {
+            drags.0.clear();
+        }
+        if !drags.0.iter().any(|k| k == key) {
+            drags.0.push(key.to_owned());
+        }
+    } else {
+        drags.0.retain(|k| k != key);
+    }
+}
 
 struct Movable {
     offset: [f32; 2],
     on_move: MoveFn,
-    attach: Box<dyn FnOnce(El) -> El>,
+    attach: MoveAttach,
 }
 
 struct Resizable {
@@ -45,13 +73,10 @@ fn sanitize_size([w, h]: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
 
 const DEFAULT_WIDTH: f32 = 480.0;
 const DEFAULT_HEIGHT: f32 = 368.0;
+const DEFAULT_LAYER_MARGIN: f32 = 16.0;
 const RESIZE_HANDLE_SIZE: f32 = 16.0;
 
-static RESIZE_GRIP: Icon = Icon {
-    name: "kit-dialog-resize-grip",
-    view: 16.0,
-    body: r#"<path d="M5.5 13L13 5.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><path d="M9.5 13L13 9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
-};
+use crate::glyphs::RESIZE_GRIP;
 
 #[derive(Clone, Copy)]
 enum DialogHeight {
@@ -69,25 +94,31 @@ pub struct Dialog {
     outside: bool,
     width: f32,
     height: DialogHeight,
+    layer_margin: f32,
+    body_padded: bool,
+    body_scrollable: bool,
     header: bool,
     close_label: Option<String>,
     close_disabled: bool,
-    close: Option<ClosePolicy>,
+    close: Option<CloseAttach>,
     button: Option<Box<dyn FnOnce(El) -> El>>,
     close_button: bool,
     close_variant: IconButtonVariant,
     footer: Option<El>,
     footer_fill: Option<Color>,
+    preserve_focus_on_body_press: bool,
     movable: Option<Movable>,
     resizable: Option<Resizable>,
 }
 impl Dialog {
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
-            modal: true, outside: true, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT), header: true,
+            modal: true, outside: true, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT),
+            layer_margin: DEFAULT_LAYER_MARGIN, body_padded: false, body_scrollable: false, header: true,
             close_label: None, close_disabled: false, close: None, button: None,
             close_button: true, close_variant: IconButtonVariant::Ghost,
-            footer: None, footer_fill: None, movable: None, resizable: None }
+            footer: None, footer_fill: None, preserve_focus_on_body_press: true,
+            movable: None, resizable: None }
     }
     pub fn open(mut self, open: bool) -> Self { self.open = open; self }
     /// Whether the dialog opens as a modal (`true` by default). With `false`, it opens without a
@@ -112,11 +143,13 @@ impl Dialog {
     /// Draws the panel `offset` points from its centred place and lets the user drag it by its
     /// header. Non-finite components of `offset` count as `0.0`.
     ///
-    /// The header shows [`Cursor::Grab`]; dragging it calls `on_move` with the offset at the press
-    /// plus pointer travel (`[start_x + dx, start_y + dy]`), and the panel moves there immediately
-    /// without a spring. A cancelled drag (Escape, window focus loss) calls `on_move` with the
-    /// offset the drag began at. The app owns the offset (and may clamp it to the viewport) and
-    /// passes it back on the next build. Works on both modal and non-modal dialogs.
+    /// The draggable header area shows [`Cursor::Grab`] when idle and switches to
+    /// [`Cursor::Grabbing`] while a drag is held (leaving the header's close button with the
+    /// normal button cursor when not dragging); dragging it calls `on_move` with the offset at
+    /// the press plus pointer travel (`[start_x + dx, start_y + dy]`), and the panel moves there
+    /// immediately without a spring. A cancelled drag (Escape, window focus loss) calls `on_move`
+    /// with the offset the drag began at. The app owns the offset (and may clamp it to the
+    /// viewport) and passes it back on the next build. Works on both modal and non-modal dialogs.
     ///
     /// ```
     /// # use rune_kit::{Dialog, Kit};
@@ -147,19 +180,26 @@ impl Dialog {
         self.movable = Some(Movable {
             offset: start,
             on_move: move_any,
-            attach: Box::new(move |header| {
-                header.cursor(Cursor::Grab).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
-                    Phase::Down => d.set_data_xy(start),
+            attach: Box::new(move |handle, drags, key| {
+                let cursor = if is_dragging(&drags, &key) { Cursor::Grabbing } else { Cursor::Grab };
+                handle.cursor(cursor).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| match d.phase {
+                    Phase::Down => {
+                        set_dragging(&drags, &key, true);
+                        d.set_data_xy(start);
+                    }
                     Phase::Move => {
                         let [ox, oy] = d.data_xy();
                         tx.instant();
                         move_header(s, sanitize_offset([ox + d.dx, oy + d.dy]));
                     }
                     Phase::Up if d.cancelled() => {
+                        set_dragging(&drags, &key, false);
                         tx.instant();
                         move_header(s, d.data_xy());
                     }
-                    Phase::Up => {}
+                    Phase::Up => {
+                        set_dragging(&drags, &key, false);
+                    }
                 })
             }),
         });
@@ -248,8 +288,9 @@ impl Dialog {
     pub fn child(mut self, body: El) -> Self { self.body.push(body); self }
     pub fn width(mut self, width: f32) -> Self { self.width = width; self }
     /// Fixes the panel height in points in place of the standard 368 point height, clamped to
-    /// the window's height less its 16 point margin just like the default. The body grows to
-    /// fill the remaining height; give a scrolling child `.grow(1.0).shrink().min_h(0.0)`.
+    /// the window's height less its layer margin (`16.0` points by default; see
+    /// [`Self::layer_margin`]) just like the default. The body grows to fill the remaining height;
+    /// enable [`Self::body_scrollable`] or give a scrolling child `.grow(1.0).shrink().min_h(0.0)`.
     /// Mutually exclusive with [`Self::fit`] (the last call wins); non-finite values are
     /// ignored and negative values clamp to `0.0`.
     ///
@@ -274,10 +315,81 @@ impl Dialog {
     }
     /// Sizes the panel to its header and body instead of a fixed height (368 points by default),
     /// for short dialogs such as a confirmation. The panel is capped at the window's height less
-    /// its 16 point margin and its body shrinks; give a growing child a scroll view with
+    /// its layer margin (`16.0` points by default; see [`Self::layer_margin`]) and its body
+    /// shrinks; enable [`Self::body_scrollable`] or give a growing child a scroll view with
     /// `.shrink().min_h(0.0)` so it takes what is left and scrolls. Mutually exclusive with
     /// [`Self::height`] (the last call wins).
     pub fn fit(mut self) -> Self { self.height = DialogHeight::Fit; self }
+    /// Sets the uniform outer viewport edge margin in points around the dialog panel (`16.0` by
+    /// default). Non-finite values are ignored (preserving the previous margin) and negative
+    /// values clamp to `0.0`.
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("compact", "Preferences")
+    ///     .open(s.open)
+    ///     .layer_margin(8.0)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn layer_margin(mut self, margin: f32) -> Self {
+        if margin.is_finite() {
+            self.layer_margin = if margin > 0.0 { margin } else { 0.0 };
+        }
+        self
+    }
+    /// Applies standard header-aligned padding from
+    /// [`DialogMetrics::padding`](crate::DialogMetrics::padding) to the dialog's built-in body
+    /// container (`false` by default, leaving callers edge-to-edge control).
+    ///
+    /// When the built-in header is shown ([`Self::header`] is `true`), the header already carries
+    /// `DialogMetrics::padding` on every side, so the body adds horizontal and bottom padding
+    /// (`px` and `pb`) without doubling the vertical gap beneath the header. When
+    /// [`Self::header`] is `false`, all four sides are padded with `DialogMetrics::padding`.
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("prefs", "Preferences")
+    ///     .open(s.open)
+    ///     .body_padded(true)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn body_padded(mut self, padded: bool) -> Self {
+        self.body_padded = padded;
+        self
+    }
+    /// Turns the dialog's built-in body container into a vertical scroll viewport
+    /// (`ScrollSpec { stick_bottom: false }`; `false` by default). Keeps the header and any
+    /// [`Self::footer`] pinned while overflowing body content scrolls in both fixed-height
+    /// ([`Self::height`]) and [`Self::fit`] dialogs. Composes cleanly with [`Self::body_padded`].
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("notes", "Release notes")
+    ///     .open(s.open)
+    ///     .fit()
+    ///     .body_padded(true)
+    ///     .body_scrollable(true)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn body_scrollable(mut self, scrollable: bool) -> Self {
+        self.body_scrollable = scrollable;
+        self
+    }
     /// Shows the built-in header row (title, optional description, and close button) — the
     /// default. `false` omits the header row (and its [`Self::movable`] drag handle, while still
     /// applying the panel offset) so the body starts at the panel's top edge, keeping `title`
@@ -378,6 +490,33 @@ impl Dialog {
     /// ([`DialogMetrics::radius`](crate::DialogMetrics::radius)). Ignored when no footer is set;
     /// without it the band shows the panel's own fill.
     pub fn footer_fill(mut self, fill: Color) -> Self { self.footer_fill = Some(fill); self }
+    /// Keeps the currently focused control (such as a [`TextInput`](crate::TextInput)) focused when
+    /// pressing non-interactive areas of the dialog panel, header, body, or footer — `true` by
+    /// default, so clicking static labels or whitespace inside a modal dialog does not blur the
+    /// field and trigger modal focus rescue onto the header's close button. Also preserves focus
+    /// when dragging a [`Self::movable`] header or [`Self::resizable`] grip. Focusable controls,
+    /// `on_key` containers, focusable scroll views, and selectable text inside the dialog still
+    /// take focus and selection normally.
+    ///
+    /// Pass `false` to restore blur-on-empty-press (which triggers modal focus rescue on modal
+    /// dialogs, or clears focus on non-modal dialogs).
+    ///
+    /// ```
+    /// # use rune_kit::{Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("rename", "Rename layer")
+    ///     .open(s.open)
+    ///     .preserve_focus_on_body_press(false)
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn preserve_focus_on_body_press(mut self, preserve: bool) -> Self {
+        self.preserve_focus_on_body_press = preserve;
+        self
+    }
     /// Requests to dismiss the dialog: the header's close button, Escape, and outside clicks
     /// (when [`Self::modal`] and [`Self::click_outside`] are true). Without it a modal dialog
     /// still opens with its focus trap, leaves out the close button, and closes only from its
@@ -386,17 +525,15 @@ impl Dialog {
         let button = f.clone();
         self.button = Some(Box::new(move |e| e.on_press(button)));
         // The modal vs non-modal policy is applied at build time, regardless of builder call order.
-        self.close = Some(Box::new(move |e, modal, outside| {
-            if modal {
-                e.modal(outside, f)
-            } else {
-                e.on_escape(move |s: &mut S, _: &mut Tx| f(s))
-            }
-        }));
+        self.close = Some(Box::new(move |d| d.on_close(f)));
         self
     }
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) {
-        if !self.open { return; }
+        let drags = active_drags();
+        if !self.open {
+            set_dragging(&drags, &self.key, false);
+            return;
+        }
         let dm = k.dialog_metrics();
         let fallback_w = sanitize_dim(self.width, DEFAULT_WIDTH);
         let fallback_h = match self.height {
@@ -410,27 +547,65 @@ impl Dialog {
             }
             None => (self.width, self.height, None),
         };
-        let body = col().key("body").w_full().shrink().min_h(0.0).children(self.body);
+        let pad_body = |el: El| {
+            let el = el.px(dm.padding).pb(dm.padding);
+            if self.header { el } else { el.pt(dm.padding) }
+        };
+        let body = col().key("body").w_full().shrink().min_h(0.0);
+        let body = match (self.body_padded, self.body_scrollable) {
+            (false, false) => body.children(self.body),
+            (true, false) => pad_body(body).children(self.body),
+            (false, true) => body.scroll(ScrollSpec { stick_bottom: false }).children(self.body),
+            // Keep padding on an inner column so bottom padding is included in the scroll extent
+            // and reachable at max scroll, while wheel events over the side gutters still scroll.
+            (true, true) => body
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(pad_body(col().w_full()).children(self.body)),
+        };
         let (mut panel, body) = match height {
             DialogHeight::Fit => (col(), body),
             DialogHeight::Fixed(h) => (col().h(h), body.grow(1.0)),
         };
+        if self.preserve_focus_on_body_press {
+            // Full-panel sibling shield below header/body/footer (shared headless primitive from #3857).
+            panel = panel.child(crate::headless::Dialog::focus_shield());
+        }
         let movable_state = self.movable.as_ref().map(|m| (m.offset, Rc::clone(&m.on_move)));
         let offset = movable_state.as_ref().map(|(o, _)| *o);
+        if !self.header || self.movable.is_none() {
+            set_dragging(&drags, &self.key, false);
+        }
         if self.header {
             let title_font = dm.title.unwrap_or_else(|| {
-                if self.description.is_some() { TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0) }
-                else { k.ty.ui_medium.lh(16.0) }
+                if self.description.is_some() { TextStyle { size: k.text_size(15.0), tracking: k.text_size(-0.13), ..k.ty.ui_medium }.lh(k.text_size(20.0)) }
+                else { k.ty.ui_medium.lh(k.text_size(16.0)) }
             });
             // The title wraps, as the description does: a long one (a translation, a file's name) takes
             // a second line instead of running under the close button beside it.
             let mut title = col().grow(1.0).shrink().gap(4.0).child(text(self.title.clone())
                 .font(title_font).color(k.c.text_base).wrap().w_full());
             if let Some(description) = self.description.clone() {
-                title = title.child(text(description).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
+                title = title.child(text(description).font(k.ty.ui.lh(k.text_size(20.0))).color(k.c.text_muted).wrap().w_full());
             }
             let is_movable = self.movable.is_some();
-            let mut header = row().key("header").w_full().padding(dm.padding).items_start().child(title);
+            let mut header = row().key("header").w_full().padding(dm.padding).items_start();
+            if let Some(movable) = self.movable {
+                if self.preserve_focus_on_body_press {
+                    header = header.preserve_focus_on_press(true);
+                }
+                // Full-header sibling below title and close button: covers title, description, and
+                // header padding as the drag handle without making `close` inherit its `Grab`
+                // cursor, so `close` keeps normal button cursor rules (including `Cx::press_cursor`
+                // and `Cx::disabled_cursor`).
+                let handle = el()
+                    .key("header-drag")
+                    .role("none")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .a11y_hidden()
+                    .focusable(false);
+                header = header.child((movable.attach)(handle, drags, self.key.clone()));
+            }
+            header = header.child(title);
             if let Some(button) = self.button.filter(|_| self.close_button) {
                 let close_label = self.close_label
                     .filter(|l| !l.trim().is_empty())
@@ -443,11 +618,8 @@ impl Dialog {
                 } else {
                     button(dismiss)
                 }
-                .size(20.0, 20.0).mt(-2.0).mr(-2.0);
+                .size(k.text_size(20.0), k.text_size(20.0)).mt(-2.0).mr(-2.0);
                 header = header.child(dismiss);
-            }
-            if let Some(movable) = self.movable {
-                header = (movable.attach)(header);
             }
             panel = panel.child(header);
         }
@@ -467,36 +639,40 @@ impl Dialog {
             panel = panel.child(band);
         }
         if let (Some(resizable), Some(start_size)) = (self.resizable, resize_start) {
-            let handle = icon(&RESIZE_GRIP, RESIZE_HANDLE_SIZE)
+            let mut handle = icon(&RESIZE_GRIP, RESIZE_HANDLE_SIZE)
                 .key("resize")
                 .pin(None, None, Some(0.0), Some(0.0))
                 .color(k.c.icon_muted)
                 .cursor(Cursor::ResizeNwse)
                 .mirror_in_rtl()
                 .a11y_hidden();
+            if self.preserve_focus_on_body_press {
+                handle = handle.preserve_focus_on_press(true);
+            }
             panel = panel.child((resizable.attach)(handle, start_size, movable_state));
         }
-        panel = panel.description(self.description.unwrap_or_default());
-        let mut panel = k.elevate(panel.key(format!("{}-dialog", self.key)).role("dialog").label(self.title)
-            .w_full().max_w(width).shrink().min_h(0.0).radius(dm.radius).fill(k.c.layer_01)
-            .token_motion(k.motion.overlay), &k.elevation.overlay);
+        let mut panel = k.elevate(
+            panel.w_full().max_w(width).shrink().min_h(0.0).radius(dm.radius).fill(k.c.layer_01)
+                .token_motion(k.motion.overlay),
+            &k.elevation.overlay,
+        );
         if let Some([ox, oy]) = offset {
             panel = panel.offset(ox, oy).offset_motion(Anim::INSTANT);
         }
-        if self.modal {
-            panel = match (self.close, self.close_disabled) {
-                (Some(close), false) => close(panel, true, self.outside),
-                _ => panel.modal_trap(),
-            };
-            layer.push(el().key(scrim_key(&self.key)).absolute(0.0, 0.0).w_full().h_full()
-                .fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
-        } else {
-            panel = panel.hit();
-            if let (Some(close), false) = (self.close, self.close_disabled) {
-                panel = close(panel, false, false);
-            }
+        let mut dialog = crate::headless::Dialog::new(self.key)
+            .open(true)
+            .modal(self.modal)
+            .click_outside(self.outside)
+            .close_disabled(self.close_disabled)
+            .label(self.title)
+            .description(self.description.unwrap_or_default())
+            .scrim(el().fill(k.c.scrim).token_motion(k.motion.overlay))
+            .layer_box(col().padding(self.layer_margin).center())
+            .content(panel);
+        if let Some(close) = self.close {
+            dialog = close(dialog);
         }
-        layer.push(col().key(format!("{}-layer", self.key)).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
+        dialog.build(layer);
     }
 }
 
@@ -507,3 +683,15 @@ mod tests;
 #[cfg(test)]
 #[path = "dialog_footer_resize_tests.rs"]
 mod footer_resize_tests;
+
+#[cfg(test)]
+#[path = "dialog_focus_tests.rs"]
+mod focus_tests;
+
+#[cfg(test)]
+#[path = "dialog_cursor_tests.rs"]
+mod cursor_tests;
+
+#[cfg(test)]
+#[path = "dialog_layout_tests.rs"]
+mod layout_tests;

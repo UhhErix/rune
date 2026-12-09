@@ -401,7 +401,8 @@ fn spawn_compositor(
                         let buffer_id = u32_at(&payload, 0);
                         out.update(|s| s.events.push(WireEvent::SurfaceAttach { surface_id: sender_id, buffer_id }));
                     }
-                    4 if payload.len() >= 4 => {
+                    // wl_surface.set_input_region is opcode 5 (opcode 4 is set_opaque_region).
+                    5 if payload.len() >= 4 => {
                         let region_id = u32_at(&payload, 0);
                         let rects = region_rects.get(&region_id).cloned().unwrap_or_default();
                         out.update(|s| s.events.push(WireEvent::SurfaceInputRegion { surface_id: sender_id, rects }));
@@ -500,9 +501,12 @@ fn catcher_maps_after_own_configure_updates_holes_alone_and_destroys_in_order() 
     host_read_once(&host);
     let _ = layer.dispatch();
 
+    // Wait for the map commit (2nd catcher commit) so attach, set_destination, and input region
+    // have all been read by the mock compositor thread before inspecting s2 or counting commits.
     let s2 = log.wait_for(|s| {
-        s.events.iter().any(|e| matches!(e, WireEvent::SurfaceAttach { surface_id, buffer_id } if *surface_id == catcher_surface && *buffer_id != 0))
+        s.events.iter().filter(|e| **e == WireEvent::SurfaceCommit { surface_id: catcher_surface }).count() >= 2
     });
+    assert!(s2.events.iter().any(|e| matches!(e, WireEvent::SurfaceAttach { surface_id, buffer_id } if *surface_id == catcher_surface && *buffer_id != 0)));
     assert!(s2.events.iter().any(|e| matches!(e, WireEvent::CreateSinglePixel { rgba: [0, 0, 0, 0], .. })));
     assert!(s2.events.iter().any(|e| matches!(e, WireEvent::SetDestination { width: 1920, height: 1080, .. })));
 
@@ -819,7 +823,7 @@ fn catcher_follows_overlay_exclusive_zone_updates_live_and_subtracts_bands() -> 
         let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
         let (display, _) = display_for(&host);
         let opts = OverlayOptions { placement: opt_placement, ..Default::default() };
-        let cfg = WaylandLayerConfig { layer: WaylandLayer::Top, exclusive_zone: zone_policy, span_edge: false };
+        let cfg = WaylandLayerConfig { layer: WaylandLayer::Top, exclusive_zone: zone_policy, span_edge: false, span_insets: None };
         let mut layer = LayerSurface::new_with_layer_config(display, "card", placement(), true, &opts, cfg, Some(3), false)
             .expect("overlay layer");
         layer.configure_outside("card-catcher".into(), Some(OutsideArea::default()));
@@ -853,7 +857,7 @@ fn catcher_follows_overlay_exclusive_zone_updates_live_and_subtracts_bands() -> 
     let (display, _) = display_for(&host);
     let rect_place = Some(OverlayPlacement::Rect { x: 10.0, y: 10.0, width: 320.0, height: 240.0 });
     let opts = OverlayOptions { placement: rect_place, ..Default::default() };
-    let cfg = WaylandLayerConfig { layer: WaylandLayer::Top, exclusive_zone: ExclusiveZone::None, span_edge: false };
+    let cfg = WaylandLayerConfig { layer: WaylandLayer::Top, exclusive_zone: ExclusiveZone::None, span_edge: false, span_insets: None };
     let mut layer = LayerSurface::new_with_layer_config(display, "card", placement(), true, &opts, cfg, Some(3), false)
         .expect("overlay layer");
     layer.configure_outside("card-catcher".into(), Some(OutsideArea { holes: Vec::new(), bands: [0.0, 0.0, 10.0, 0.0] }));

@@ -259,6 +259,15 @@ pub(super) unsafe fn call_void_0(env: *mut JNIEnv, obj: jobject, method: jmethod
     }
 }
 
+pub(super) unsafe fn call_float_0(env: *mut JNIEnv, obj: jobject, method: jmethodID) -> Option<f32> {
+    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `()F` method.
+    unsafe {
+        let call = (**env).CallFloatMethodA?;
+        let val = call(env, obj, method, ptr::null());
+        if jni_clear_exception(env) { None } else { Some(val) }
+    }
+}
+
 pub(super) unsafe fn call_void_long(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: jlong) {
     let arg = jvalue { j: value };
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(J)V` method.
@@ -276,30 +285,6 @@ pub(super) unsafe fn call_void_bool(env: *mut JNIEnv, obj: jobject, method: jmet
     unsafe {
         if let Some(call) = (**env).CallVoidMethodA {
             call(env, obj, method, &arg);
-            jni_clear_exception(env);
-        }
-    }
-}
-
-pub(super) unsafe fn call_void_bool_bool_int_int(
-    env: *mut JNIEnv,
-    obj: jobject,
-    method: jmethodID,
-    first: bool,
-    second: bool,
-    third: jint,
-    fourth: jint,
-) {
-    let args = [
-        jvalue { z: if first { JNI_TRUE } else { JNI_FALSE } },
-        jvalue { z: if second { JNI_TRUE } else { JNI_FALSE } },
-        jvalue { i: third },
-        jvalue { i: fourth },
-    ];
-    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(ZZII)V` method.
-    unsafe {
-        if let Some(call) = (**env).CallVoidMethodA {
-            call(env, obj, method, args.as_ptr());
             jni_clear_exception(env);
         }
     }
@@ -463,7 +448,9 @@ unsafe extern "system" fn native_on_revision_changed(
 ) {
     jni_guard((), || {
         if revision > 0 {
-            CLIPBOARD_REVISION.store(revision as u64, Ordering::Release);
+            let rev = revision as u64;
+            CLIPBOARD_REVISION.store(rev, Ordering::Release);
+            crate::clipboard::watch::notify_external_revision(rev);
         }
     })
 }

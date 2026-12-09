@@ -7,7 +7,7 @@
 //!
 //! On wgpu's backend, other shaders stay on WGSL (Rune's own backend precompiles them too, in
 //! `gpu/metal/builtin.rs`):
-//! - `Renderer::with_springs`, `rune-fx`, and `rune-light` bind runtime-sized `var<storage>`
+//! - `rune-fx` and `rune-light` bind runtime-sized `var<storage>`
 //!   arrays (`_mslBufferSizes`), and `wgpu-hal` 30's `ShaderModuleSource::Passthrough` leaves
 //!   `CompiledShader::sized_bindings` empty.
 //! - `layer_blur` specializes WGSL `override` constants (`MODE`, `ADDITIVE`) per pipeline, which
@@ -63,29 +63,36 @@ pub(super) fn uber_wgsl_hash(wgsl: &str) -> blake3::Hash {
     blake3::hash(wgsl.as_bytes())
 }
 
-pub(super) const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
+pub(super) const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     let uniform = wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Uniform,
         has_dynamic_offset: false,
         min_binding_size: None,
     };
-    let texture = wgpu::BindingType::Texture {
+    let atlas = wgpu::BindingType::Texture {
         sample_type: wgpu::TextureSampleType::Float { filterable: false },
         view_dimension: wgpu::TextureViewDimension::D2,
         multisampled: false,
     };
+    let images = wgpu::BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        view_dimension: wgpu::TextureViewDimension::D2,
+        multisampled: false,
+    };
+    let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
     [
         wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
-        wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture, count: None },
-        wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: texture, count: None },
+        wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: atlas, count: None },
+        wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: images, count: None },
         wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
+        wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: sampler, count: None },
     ]
 }
 
-pub(super) fn uber_pipeline_layout<'a>(layouts: &'a [Option<&'a wgpu::BindGroupLayout>; 2], springs: bool) -> wgpu::PipelineLayoutDescriptor<'a> {
+pub(super) fn uber_pipeline_layout<'a>(layouts: &'a [Option<&'a wgpu::BindGroupLayout>; 1]) -> wgpu::PipelineLayoutDescriptor<'a> {
     wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &layouts[..if springs { 2 } else { 1 }],
+        bind_group_layouts: layouts,
         immediate_size: 0,
     }
 }
@@ -125,8 +132,7 @@ pub(super) const fn abi_hash_of(entries: &[wgpu::BindGroupLayoutEntry]) -> u64 {
 
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 const fn layout_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wgpu::VertexBufferLayout<'_>, primitive: wgpu::PrimitiveState) -> u64 {
-    // The normal uber pipeline has one group and no immediates; the springs pipeline has a
-    // second group and never uses the precompiled shaders.
+    // The uber pipeline has one bind group and no immediates.
     descriptor_hash(entries, vertex, primitive, 1, 0)
 }
 
@@ -153,6 +159,11 @@ const fn descriptor_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wgpu::
                     wgpu::TextureSampleType::Uint => 4,
                 })
                 .word(view_dimension as u64).word(multisampled as u64),
+            wgpu::BindingType::Sampler(ty) => h.word(3).word(match ty {
+                wgpu::SamplerBindingType::Filtering => 0,
+                wgpu::SamplerBindingType::NonFiltering => 1,
+                wgpu::SamplerBindingType::Comparison => 2,
+            }),
             _ => panic!("audit a new uber binding type before precompiling a shader for it"),
         };
         i += 1;
@@ -203,6 +214,20 @@ fn wgsl_shader(device: &wgpu::Device, wgsl: &str) -> wgpu::ShaderModule {
     })
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn try_classic_uber<T>(
+    device: &wgpu::Device,
+    mut make_pipeline: impl FnMut(&super::dxbc::Shaders) -> T,
+) -> Option<(super::dxbc::Shaders, T)> {
+    if metallib_enabled()
+        && let Some((shader, pipeline)) = try_uber_metallib(device, uber_metallib(device), UBER_WGSL_BLAKE3, |shader| make_pipeline(&super::dxbc::Shaders::one(shader.clone())))
+    {
+        METALLIB_LOADS.with(|n| n.set(n.get() + 1));
+        return Some((super::dxbc::Shaders::one(shader), pipeline));
+    }
+    None
+}
+
 pub(super) fn uber_shader_and_pipeline(
     device: &wgpu::Device,
     mut make_pipeline: impl FnMut(&super::dxbc::Shaders) -> wgpu::RenderPipeline,
@@ -213,11 +238,9 @@ pub(super) fn uber_shader_and_pipeline(
     let refuse_classic = false;
     #[cfg(target_os = "macos")]
     if !refuse_classic
-        && metallib_enabled()
-        && let Some((shader, pipeline)) = try_uber_metallib(device, uber_metallib(device), UBER_WGSL_BLAKE3, |shader| make_pipeline(&super::dxbc::Shaders::one(shader.clone())))
+        && let Some(pair) = try_classic_uber(device, &mut make_pipeline)
     {
-        METALLIB_LOADS.with(|n| n.set(n.get() + 1));
-        return Ok((super::dxbc::Shaders::one(shader), pipeline));
+        return Ok(pair);
     }
     #[cfg(test)]
     let wgsl = if refuse_classic { super::shader_check::INVALID_WGSL } else { uber_wgsl() };
@@ -381,11 +404,11 @@ fn uber_msl_with(wgsl_src: &str, bind_entries: &[wgpu::BindGroupLayoutEntry], at
     // Follow HAL's per-stage allocation, using the renderer's actual entries. Fail closed if
     // the shader gains storage/arrays: passthrough cannot provide their sized-binding metadata.
     let resources = |stage: wgpu::ShaderStages| {
-        let groups = [None, None];
-        let layout = uber_pipeline_layout(&groups, false);
+        let groups = [None];
+        let layout = uber_pipeline_layout(&groups);
         assert_eq!(layout.immediate_size, 0, "audit Metal immediate-data mapping before precompiling");
         let mut result = msl::EntryPointResources::default();
-        let (mut buffer, mut texture) = (0, 0);
+        let (mut buffer, mut texture, mut sampler) = (0, 0, 0);
         let mut entries = bind_entries.to_vec();
         entries.sort_by_key(|entry| entry.binding);
         for entry in entries {
@@ -400,6 +423,10 @@ fn uber_msl_with(wgsl_src: &str, bind_entries: &[wgpu::BindGroupLayoutEntry], at
                 wgpu::BindingType::Texture { .. } => {
                     target.texture = Some(texture);
                     texture += 1;
+                }
+                wgpu::BindingType::Sampler(_) => {
+                    target.sampler = Some(msl::BindSamplerTarget::Resource(sampler));
+                    sampler += 1;
                 }
                 _ => panic!("audit new uber binding type before precompiling"),
             }

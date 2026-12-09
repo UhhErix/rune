@@ -8,6 +8,9 @@ use rune_perf::live::RssTrend;
 
 const HISTORY_CAPACITY: usize = 24;
 
+/// Capacity of the lazily allocated process memory export ring (~4 min at 1 Hz).
+pub const EXPORT_MEMORY_CAPACITY: usize = 240;
+
 /// One point-in-time process memory reading stamped at acquisition time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemorySample {
@@ -68,17 +71,22 @@ pub(crate) mod native {
     enum RequestEffect {
         NoOp,
         Wake,
-        Spawn,
+        Spawn(u64),
     }
 
-    fn step_request(worker: &mut WorkerState, subscribers: usize) -> RequestEffect {
+    fn step_request(
+        worker: &mut WorkerState,
+        worker_gen: &mut u64,
+        subscribers: usize,
+    ) -> RequestEffect {
         if subscribers == 0 {
             return RequestEffect::NoOp;
         }
         match worker {
             WorkerState::Stopped => {
+                *worker_gen = worker_gen.wrapping_add(1);
                 *worker = WorkerState::Requested;
-                RequestEffect::Spawn
+                RequestEffect::Spawn(*worker_gen)
             }
             WorkerState::Idle => {
                 *worker = WorkerState::Requested;
@@ -96,6 +104,7 @@ pub(crate) mod native {
     struct State {
         subscribers: usize,
         generation: u64,
+        worker_gen: u64,
         worker: WorkerState,
         latest: Option<MemorySample>,
     }
@@ -132,25 +141,35 @@ pub(crate) mod native {
 
         pub(super) fn request(self: &Arc<Self>) {
             let effect = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let subscribers = st.subscribers;
-                let effect = step_request(&mut st.worker, subscribers);
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let st = &mut *guard;
+                let effect = step_request(&mut st.worker, &mut st.worker_gen, st.subscribers);
                 if effect == RequestEffect::Wake {
                     self.wake.notify_one();
                 }
                 effect
             };
 
-            if effect == RequestEffect::Spawn {
+            if let RequestEffect::Spawn(worker_gen) = effect {
                 let inner = Arc::clone(self);
                 let spawned = std::thread::Builder::new()
                     .name("rune-perf-memory".into())
-                    .spawn(move || worker_loop(inner));
+                    .spawn(move || worker_loop(inner, worker_gen));
                 if spawned.is_err() {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.worker = WorkerState::Stopped;
+                    self.reset_worker_if_current(worker_gen);
                 }
             }
+        }
+
+        fn reset_worker_if_current(&self, worker_gen: u64) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.worker_gen == worker_gen {
+                st.worker = WorkerState::Stopped;
+            }
+        }
+
+        pub(super) fn subscribers(&self) -> usize {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).subscribers
         }
 
         pub(super) fn latest(&self) -> Option<MemorySample> {
@@ -160,6 +179,31 @@ pub(crate) mod native {
         #[cfg(test)]
         pub(crate) fn generation(&self) -> u64 {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).generation
+        }
+
+        #[cfg(test)]
+        pub(crate) fn step_request_for_test(&self) -> Option<u64> {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let st = &mut *guard;
+            match step_request(&mut st.worker, &mut st.worker_gen, st.subscribers) {
+                RequestEffect::Spawn(worker_gen) => Some(worker_gen),
+                RequestEffect::NoOp | RequestEffect::Wake => None,
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn worker_state(&self) -> WorkerState {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).worker
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_worker_state_for_test(&self, worker: WorkerState) {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).worker = worker;
+        }
+
+        #[cfg(test)]
+        pub(crate) fn exit_guard_for_test(&self, worker_gen: u64) -> WorkerExitGuard<'_> {
+            WorkerExitGuard { inner: self, worker_gen }
         }
 
         /// Commits a completed read only if `read_gen` still matches the active subscriber
@@ -182,18 +226,21 @@ pub(crate) mod native {
     }
 
     /// Ensures a panic inside `MemorySample::read()` always marks the worker `Stopped` so
-    /// subsequent requests can spawn a fresh worker instead of wedging forever.
-    struct WorkerExitGuard<'a>(&'a Inner);
+    /// subsequent requests can spawn a fresh worker instead of wedging forever, while ignoring
+    /// drops from stale workers superseded by a newer `worker_gen`.
+    pub(crate) struct WorkerExitGuard<'a> {
+        inner: &'a Inner,
+        worker_gen: u64,
+    }
 
     impl Drop for WorkerExitGuard<'_> {
         fn drop(&mut self) {
-            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.worker = WorkerState::Stopped;
+            self.inner.reset_worker_if_current(self.worker_gen);
         }
     }
 
-    fn worker_loop(inner: Arc<Inner>) {
-        let _exit_guard = WorkerExitGuard(&inner);
+    fn worker_loop(inner: Arc<Inner>, worker_gen: u64) {
+        let _exit_guard = WorkerExitGuard { inner: &inner, worker_gen };
         loop {
             let read_gen = {
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -220,15 +267,36 @@ pub(crate) mod native {
 #[cfg(target_arch = "wasm32")]
 mod web {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::MemorySample;
 
     #[derive(Default)]
-    pub(super) struct Inner;
+    pub(super) struct Inner {
+        subscribers: AtomicUsize,
+    }
 
     impl Inner {
-        pub(super) fn subscribe(&self) {}
-        pub(super) fn unsubscribe(&self) {}
+        pub(super) fn subscribe(&self) {
+            self.subscribers.fetch_add(1, Ordering::Relaxed);
+        }
+        pub(super) fn unsubscribe(&self) {
+            let mut cur = self.subscribers.load(Ordering::Relaxed);
+            while cur > 0 {
+                match self.subscribers.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        pub(super) fn subscribers(&self) -> usize {
+            self.subscribers.load(Ordering::Relaxed)
+        }
         pub(super) fn request(self: &Arc<Self>) {}
         pub(super) fn latest(&self) -> Option<MemorySample> {
             None
@@ -262,6 +330,13 @@ impl ProcessSampler {
         SamplingLease { inner: Arc::clone(&self.inner) }
     }
 
+    /// Returns the number of currently active [`SamplingLease`] handles subscribed to this sampler.
+    ///
+    /// Returns `0` when every performance panel is hidden, frozen, or closed.
+    pub fn active_leases(&self) -> usize {
+        self.inner.subscribers()
+    }
+
     /// Returns the most recently acquired [`MemorySample`] (cheap copy, never blocks on OS I/O).
     pub fn latest(&self) -> Option<MemorySample> {
         self.inner.latest()
@@ -275,6 +350,26 @@ impl ProcessSampler {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn complete_read_for_test(&self, read_gen: u64, sample: MemorySample) {
         let _ = self.inner.complete_read(read_gen, sample);
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn step_request_for_test(&self) -> Option<u64> {
+        self.inner.step_request_for_test()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn worker_state_for_test(&self) -> native::WorkerState {
+        self.inner.worker_state()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn set_worker_state_for_test(&self, worker: native::WorkerState) {
+        self.inner.set_worker_state_for_test(worker);
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn exit_guard_for_test(&self, worker_gen: u64) -> native::WorkerExitGuard<'_> {
+        self.inner.exit_guard_for_test(worker_gen)
     }
 }
 
@@ -304,8 +399,55 @@ impl Drop for SamplingLease {
     }
 }
 
-/// Bounded per-process memory history shared across windows, with OLS resident memory trend and
-/// signed rest-reclaim delta tracking.
+#[derive(Clone, Debug)]
+struct ExportMemoryRing {
+    samples: Vec<MemorySample>,
+    head: usize,
+    len: usize,
+}
+
+impl ExportMemoryRing {
+    fn try_new() -> Option<Self> {
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(EXPORT_MEMORY_CAPACITY).ok()?;
+        Some(Self { samples, head: 0, len: 0 })
+    }
+
+    fn push(&mut self, sample: MemorySample) {
+        if self.len > 0 {
+            let back_idx = (self.head + self.len - 1) % self.samples.len();
+            let last = self.samples[back_idx];
+            if sample.at < last.at {
+                return;
+            }
+            if sample.at == last.at {
+                self.samples[back_idx] = sample;
+                return;
+            }
+        }
+        if self.samples.len() < EXPORT_MEMORY_CAPACITY {
+            self.samples.push(sample);
+            self.len = self.samples.len();
+        } else {
+            self.samples[self.head] = sample;
+            self.head = (self.head + 1) % EXPORT_MEMORY_CAPACITY;
+            self.len = EXPORT_MEMORY_CAPACITY;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+enum ExportMemoryState {
+    #[default]
+    Inactive,
+    Active(Box<ExportMemoryRing>),
+}
+
+/// Bounded per-process memory history shared across windows, with OLS resident memory trend,
+/// signed rest-reclaim delta tracking, and an opt-in lazily allocated 240-sample export ring.
+///
+/// The export ring starts [`ExportMemoryState::Inactive`] (zero heap bytes) until enabled via
+/// [`Self::set_export_recording`].
 #[derive(Clone, Debug)]
 pub struct ProcessHistory {
     samples: [Option<MemorySample>; HISTORY_CAPACITY],
@@ -314,6 +456,7 @@ pub struct ProcessHistory {
     origin: Option<Instant>,
     trend: RssTrend,
     last_rest: Option<RestReclaim>,
+    export: ExportMemoryState,
 }
 
 impl Default for ProcessHistory {
@@ -325,11 +468,27 @@ impl Default for ProcessHistory {
             origin: None,
             trend: RssTrend::new(Duration::from_secs(30), Duration::from_secs(2)),
             last_rest: None,
+            export: ExportMemoryState::Inactive,
         }
     }
 }
 
 impl ProcessHistory {
+    /// Enables (`active == true`) or disables (`active == false`) the lazily allocated 240-sample
+    /// export memory ring. Disabling frees its heap storage immediately; enabling uses fallible
+    /// `try_reserve_exact`. Subsequent [`Self::push`] calls never allocate while inactive.
+    pub fn set_export_recording(&mut self, active: bool) {
+        if active {
+            if matches!(self.export, ExportMemoryState::Inactive)
+                && let Some(ring) = ExportMemoryRing::try_new()
+            {
+                self.export = ExportMemoryState::Active(Box::new(ring));
+            }
+        } else {
+            self.export = ExportMemoryState::Inactive;
+        }
+    }
+
     pub fn push(&mut self, sample: MemorySample) {
         if self.len > 0 {
             let back_idx = (self.head + self.len - 1) % HISTORY_CAPACITY;
@@ -339,6 +498,9 @@ impl ProcessHistory {
                 }
                 if sample.at == last.at {
                     self.samples[back_idx] = Some(sample);
+                    if let ExportMemoryState::Active(exp) = &mut self.export {
+                        exp.push(sample);
+                    }
                     if let (Some(origin), Some(rss)) = (self.origin, sample.usage.resident) {
                         self.trend.push(sample.at.saturating_duration_since(origin), rss);
                     }
@@ -355,6 +517,9 @@ impl ProcessHistory {
             self.samples[idx] = Some(sample);
             self.len += 1;
         }
+        if let ExportMemoryState::Active(exp) = &mut self.export {
+            exp.push(sample);
+        }
         if let Some(rss) = sample.usage.resident {
             self.trend.push(sample.at.saturating_duration_since(origin), rss);
         }
@@ -362,6 +527,35 @@ impl ProcessHistory {
 
     pub fn samples(&self) -> impl Iterator<Item = &MemorySample> + '_ {
         HistoryIter { history: self, offset: 0 }
+    }
+
+    /// Chronological iterator over the opt-in 240-sample export history ring (empty when inactive).
+    pub fn export_samples(&self) -> impl Iterator<Item = &MemorySample> + '_ {
+        let ring = match &self.export {
+            ExportMemoryState::Active(r) => Some(r.as_ref()),
+            ExportMemoryState::Inactive => None,
+        };
+        ExportHistoryIter { ring, offset: 0 }
+    }
+
+    /// Number of deduplicated samples currently retained in the export history ring.
+    pub fn export_sample_count(&self) -> usize {
+        match &self.export {
+            ExportMemoryState::Active(r) => r.len,
+            ExportMemoryState::Inactive => 0,
+        }
+    }
+
+    /// Whether the opt-in export memory history ring currently holds allocated heap memory.
+    pub fn is_export_history_allocated(&self) -> bool {
+        matches!(self.export, ExportMemoryState::Active(_))
+    }
+
+    /// Transitions the export memory ring to inactive and frees its heap storage while leaving the
+    /// 24-sample live sparkline intact. Subsequent [`Self::push`] calls will not re-allocate until
+    /// [`Self::set_export_recording(true)`] is called again.
+    pub fn release_export_history(&mut self) {
+        self.export = ExportMemoryState::Inactive;
     }
 
     pub fn rss_bytes_per_second(&self) -> Option<f64> {
@@ -381,12 +575,39 @@ impl ProcessHistory {
         self.last_rest.map(|r| r.delta_bytes)
     }
 
+    /// Clears retained samples, trend, and rest-reclaim state across both the live sparkline and
+    /// export ring, preserving whether export recording is currently active (matching
+    /// [`crate::WindowMonitor::control`] with [`crate::Control::Clear`]).
     pub fn clear(&mut self) {
         self.head = 0;
         self.len = 0;
         self.origin = None;
         self.trend.clear();
         self.last_rest = None;
+        if let ExportMemoryState::Active(exp) = &mut self.export {
+            exp.samples.clear();
+            exp.head = 0;
+            exp.len = 0;
+        }
+    }
+}
+
+struct ExportHistoryIter<'a> {
+    ring: Option<&'a ExportMemoryRing>,
+    offset: usize,
+}
+
+impl<'a> Iterator for ExportHistoryIter<'a> {
+    type Item = &'a MemorySample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let ring = self.ring?;
+        if self.offset >= ring.len {
+            return None;
+        }
+        let idx = (ring.head + self.offset) % ring.samples.len();
+        self.offset += 1;
+        Some(&ring.samples[idx])
     }
 }
 

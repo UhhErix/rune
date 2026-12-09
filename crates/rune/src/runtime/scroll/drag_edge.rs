@@ -422,15 +422,18 @@ impl RuntimeCore {
         if held.drag_handler.is_none() {
             return false;
         }
-        let (path, d, at, button, activation) = (held.path.clone(), held.drag, held.at, held.button, held.activation);
-        let Some(i) = self.live_index(&path) else {
+        let (path, d, at, button, activation, velocity, time) = (held.path.clone(), held.drag, held.at, held.button, held.activation, self.sample_drag_velocity(&held.vel), self.sample_drag_time(&held.vel));
+        let (dx, dy) = (x - at.0, y - at.1);
+        let [lx, ly] = if let Some(i) = self.live_index(&path) {
+            if !self.drags_with(i, button) {
+                return false;
+            }
+            self.to_local(i, x, y)
+        } else if self.virtual_drag_alive(&path) {
+            [d.start_x + dx, d.start_y + dy]
+        } else {
             return false;
         };
-        if !self.drags_with(i, button) {
-            return false;
-        }
-        let (dx, dy) = (x - at.0, y - at.1);
-        let [lx, ly] = self.to_local(i, x, y);
         let drag = Drag {
             phase: Phase::Move,
             x: lx,
@@ -439,6 +442,8 @@ impl RuntimeCore {
             dy,
             window: [x, y],
             screen: self.screen_at(x, y),
+            velocity,
+            time,
             ..d
         };
         self.frame.queue.push_press(Action::Drag(path, drag, button), activation);
@@ -491,7 +496,7 @@ impl RuntimeCore {
                 .and_then(|key| self.wheel_scroll_viewport(i, key))
                 .filter(|&j| j != i);
             handed |= hand.is_some();
-            cur = hand.or_else(|| self.tree.nodes[i].parent);
+            cur = hand.or_else(|| self.tree.nodes[i].parent());
         }
         at_end_fallback
     }
@@ -519,7 +524,7 @@ impl RuntimeCore {
         let id = self.tree.nodes[i].id;
         let st = self.scroll.scrolls.get(&id)?;
         let clip = self
-            .screen_clip_of_parent(self.tree.nodes[i].parent)
+            .screen_clip_of_parent(self.tree.nodes[i].parent())
             .map(|v| v / self.env.scale);
         let [left, top, right, bottom] = intersect(
             intersect(self.drawn_edges(i), clip),

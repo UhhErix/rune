@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::{Block, BlockMap, Dialect, Highlight, HighlightItem, Markdown, PAD, Source, SpanMap, doc_cached_with_meta};
+use super::{Block, BlockMap, Dialect, Highlight, HighlightItem, InputTransform, Markdown, PAD, Source, SpanMap, doc_cached_with_transform};
 
 /// Case sensitivity for [`find`] (and [`Markdown::find`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -69,10 +69,33 @@ pub fn find(src: &str, query: &str, case: Case) -> Vec<Vec<Range<usize>>> {
 /// Use this when the view enables parse-time options such as [`Markdown::html_as_text`] or
 /// [`Markdown::hard_breaks`] so search matches the text that draws.
 pub fn find_with(src: &str, query: &str, case: Case, dialect: Dialect) -> Vec<Vec<Range<usize>>> {
+    find_impl(src, query, case, dialect, None)
+}
+
+/// [`find_with`] over `src` after applying `transform`, sharing the parse cache with [`Markdown`].
+///
+/// Returned ranges refer to UTF-8 bytes of the original un-transformed `src`.
+pub fn find_with_transform(
+    src: &str,
+    query: &str,
+    case: Case,
+    dialect: Dialect,
+    transform: &InputTransform,
+) -> Vec<Vec<Range<usize>>> {
+    find_impl(src, query, case, dialect, Some(transform))
+}
+
+fn find_impl(
+    src: &str,
+    query: &str,
+    case: Case,
+    dialect: Dialect,
+    transform: Option<&InputTransform>,
+) -> Vec<Vec<Range<usize>>> {
     if src.is_empty() || query.is_empty() {
         return Vec::new();
     }
-    let ((blocks, sources, _, _, maps), _) = doc_cached_with_meta(src, dialect);
+    let ((blocks, sources, _, _, maps), _) = doc_cached_with_transform(src, dialect, transform);
     let needle = Needle::new(query, case);
     let mut out = Vec::new();
     find_in_blocks(src, &blocks, &sources, &maps, &needle, &mut out);
@@ -88,6 +111,18 @@ impl Markdown {
     /// Finds non-overlapping matches of `query` in `src` parsed under `dialect` (see [`find_with`]).
     pub fn find_with(src: &str, query: &str, case: Case, dialect: Dialect) -> Vec<Vec<Range<usize>>> {
         find_with(src, query, case, dialect)
+    }
+
+    /// Finds non-overlapping matches of `query` in `src` parsed under `dialect` with `transform`
+    /// (see [`find_with_transform`]).
+    pub fn find_with_transform(
+        src: &str,
+        query: &str,
+        case: Case,
+        dialect: Dialect,
+        transform: &InputTransform,
+    ) -> Vec<Vec<Range<usize>>> {
+        find_with_transform(src, query, case, dialect, transform)
     }
 }
 
@@ -228,8 +263,7 @@ fn rest_supported() {
 
 #[cfg(feature = "mermaid")]
 thread_local! {
-    /// The last answers to whether a fence draws, by its source. Search runs again on every
-    /// keystroke, and parsing a diagram is the expensive half of asking.
+    // Pure font-independent Mermaid support memo shared across windows and keystroke search; rested when all runtimes rest.
     static SUPPORTED: RefCell<SupportedMemo> = RefCell::new(SupportedMemo::new());
 }
 
@@ -353,26 +387,28 @@ fn visible<'a>(src: &str, text: &'a str, map: &SpanMap) -> Option<(Cow<'a, str>,
     if text.is_empty() || map.0.is_empty() {
         return None;
     }
-    let contiguous = map.0[0].1.start == 0
-        && map.0[map.0.len() - 1].1.end == text.len()
-        && map.0.windows(2).all(|w| w[0].1.end == w[1].1.start);
+    let contiguous = map.0[0].out_start == 0
+        && map.0[map.0.len() - 1].out_end as usize == text.len()
+        && map.0.windows(2).all(|w| w[0].out_end == w[1].out_start);
 
     let mut segments = Vec::with_capacity(map.0.len());
     let vis = if contiguous {
-        for (src_r, out_r) in &map.0 {
-            let linear = is_linear_seg(src, text, src_r, out_r);
-            segments.push(Seg { src: src_r.clone(), out: out_r.clone(), linear });
+        for e in &map.0 {
+            let (src_r, out_r) = (e.src(), e.out());
+            let linear = is_linear_seg(src, text, &src_r, &out_r);
+            segments.push(Seg { src: src_r, out: out_r, linear });
         }
         Cow::Borrowed(text)
     } else {
         let mut owned_vis = String::with_capacity(text.len());
-        for (src_r, out_r) in &map.0 {
-            if let Some(slice) = text.get(out_r.clone()) && !slice.is_empty() {
+        for e in &map.0 {
+            let (src_r, out_r) = (e.src(), e.out());
+            if let Some(slice) = text.get(out_r) && !slice.is_empty() {
                 let start = owned_vis.len();
                 owned_vis.push_str(slice);
                 let new_out = start..owned_vis.len();
-                let linear = is_linear_seg(src, &owned_vis, src_r, &new_out);
-                segments.push(Seg { src: src_r.clone(), out: new_out, linear });
+                let linear = is_linear_seg(src, &owned_vis, &src_r, &new_out);
+                segments.push(Seg { src: src_r, out: new_out, linear });
             }
         }
         Cow::Owned(owned_vis)
@@ -406,7 +442,17 @@ impl Rendered {
 
     /// `src`'s rendered blocks parsed under `dialect`, sharing the parse cache with [`Markdown`].
     pub fn new_with(src: &str, dialect: Dialect) -> Self {
-        let ((blocks, sources, _, _, maps), _) = doc_cached_with_meta(src, dialect);
+        Self::new_impl(src, dialect, None)
+    }
+
+    /// `src`'s rendered blocks parsed under `dialect` with `transform`, sharing the parse cache
+    /// with [`Markdown`]. Source ranges map back to the original un-transformed `src`.
+    pub fn new_with_transform(src: &str, dialect: Dialect, transform: &InputTransform) -> Self {
+        Self::new_impl(src, dialect, Some(transform))
+    }
+
+    fn new_impl(src: &str, dialect: Dialect, transform: Option<&InputTransform>) -> Self {
+        let ((blocks, sources, _, _, maps), _) = doc_cached_with_transform(src, dialect, transform);
         let mut out = Vec::new();
         let mut next_source = 0usize;
         each_text(&blocks, &sources, &mut next_source, &maps, &mut |text, map| {
@@ -615,24 +661,24 @@ impl SpanMap {
             }
             &owned
         };
-        if qs[qs.len() - 1].end <= self.0[0].0.start
-            || self.0[self.0.len() - 1].0.end <= qs[0].start
+        if qs[qs.len() - 1].end <= self.0[0].src_start as usize
+            || (self.0[self.0.len() - 1].src_end as usize) <= qs[0].start
         {
             return Vec::new();
         }
         let mut mapped: Vec<Range<usize>> = Vec::new();
-        let mut idx = self.0.partition_point(|(src, _)| src.end <= qs[0].start);
+        let mut idx = self.0.partition_point(|e| (e.src_end as usize) <= qs[0].start);
         for q in qs {
-            while idx < self.0.len() && self.0[idx].0.end <= q.start {
+            while idx < self.0.len() && (self.0[idx].src_end as usize) <= q.start {
                 idx += 1;
             }
             if idx >= self.0.len() {
                 break;
             }
             let mut j = idx;
-            while j < self.0.len() && self.0[j].0.start < q.end {
-                let (src, out) = &self.0[j];
-                if let Some(r) = map_segment(q, src, out, out_text) {
+            while j < self.0.len() && (self.0[j].src_start as usize) < q.end {
+                let (src, out) = (self.0[j].src(), self.0[j].out());
+                if let Some(r) = map_segment(q, &src, &out, out_text) {
                     if let Some(prev) = mapped.last_mut()
                         && (prev.end >= r.start || is_pad_only(out_text.get(prev.end..r.start)))
                     {
@@ -671,12 +717,12 @@ fn map_segment(
         let a = if s0 <= src.start {
             out.start
         } else {
-            out.start + ((s0 - src.start) * out.len()) / src.len()
+            out.start + (((s0 - src.start) as u64 * out.len() as u64) / src.len() as u64) as usize
         };
         let b = if s1 >= src.end {
             out.end
         } else {
-            (out.start + ((s1 - src.start) * out.len()).div_ceil(src.len())).max(a + 1)
+            (out.start + (((s1 - src.start) as u64 * out.len() as u64).div_ceil(src.len() as u64)) as usize).max(a + 1)
         };
         (a, b)
     };

@@ -4,7 +4,7 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 /// The handler is process-wide, so tests that install one take turns and leave none behind.
-fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -121,6 +121,46 @@ fn windows_toast_xml_honors_sound_option() {
 
 #[cfg(target_os = "windows")]
 #[test]
+fn windows_toast_xml_strips_illegal_xml_1_0_chars() {
+    let note = Notification::new("n-xml", "Title\u{FFFE}\x00\tOK\r\n")
+        .body("Body\u{FFFF}\x0B\x0C\x1F\u{FFFD}&<>")
+        .action("act\u{FFFE}", "Open\u{FFFF}\x07")
+        .reply("rep\u{FFFE}", "Hint\u{FFFF}\x01", "Send\x08");
+    let xml = windows::xml(&note, None);
+    assert!(!xml.contains('\u{FFFE}'));
+    assert!(!xml.contains('\u{FFFF}'));
+    assert!(!xml.contains('\0'));
+    assert!(!xml.contains('\x0B'));
+    assert!(!xml.contains('\x0C'));
+    assert!(!xml.contains('\x1F'));
+    assert!(!xml.contains('\x07'));
+    assert!(!xml.contains('\x01'));
+    assert!(!xml.contains('\x08'));
+    assert!(xml.contains("<text>Title\tOK\r\n</text>"));
+    assert!(xml.contains("<text>Body\u{FFFD}&amp;&lt;&gt;</text>"));
+    assert!(xml.contains("content=\"Open\""));
+    assert!(xml.contains("placeHolderContent=\"Hint\""));
+    assert!(xml.contains("content=\"Send\""));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_set_click_retention_clamps_and_restores_default() {
+    let _exclusive = exclusive();
+    assert_eq!(set_click_retention(0), 1);
+    assert_eq!(set_click_retention(128), 128);
+    assert_eq!(set_click_retention(usize::MAX), MAX_CLICK_RETENTION);
+    assert_eq!(set_click_retention(DEFAULT_CLICK_RETENTION), DEFAULT_CLICK_RETENTION);
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn non_windows_set_click_retention_is_noop() {
+    assert_eq!(set_click_retention(128), 0);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn windows_notification_setting_maps_to_permission() {
     use ::windows::UI::Notifications::NotificationSetting;
     assert_eq!(windows::permission_from_setting(NotificationSetting::Enabled), Permission::Allowed);
@@ -129,6 +169,96 @@ fn windows_notification_setting_maps_to_permission() {
     assert_eq!(windows::permission_from_setting(NotificationSetting::DisabledByGroupPolicy), Permission::Denied);
     assert_eq!(windows::permission_from_setting(NotificationSetting::DisabledByManifest), Permission::Denied);
     assert_eq!(windows::permission_from_setting(NotificationSetting(99)), Permission::Unavailable);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_setting_error_maps_error_not_found_to_allowed() {
+    use ::windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND};
+    use ::windows::core::HRESULT;
+
+    assert_eq!(
+        windows::permission_from_setting_error(HRESULT::from_win32(ERROR_NOT_FOUND.0)),
+        Permission::Allowed
+    );
+    assert_eq!(
+        windows::permission_from_setting_error(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)),
+        Permission::Unavailable
+    );
+    assert_eq!(windows::permission_from_setting_error(E_ACCESSDENIED), Permission::Unavailable);
+    assert_eq!(windows::permission_from_setting_error(E_FAIL), Permission::Unavailable);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_enter_winrt_apartment_balances_fresh_mta_and_sta_threads() {
+    use ::windows::Win32::Foundation::{S_FALSE, S_OK};
+    use ::windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+    };
+
+    // 1. Fresh worker thread: enters MTA and tears it down cleanly on drop.
+    std::thread::spawn(|| {
+        let guard = windows::enter_winrt_apartment().expect("fresh thread enters WinRT MTA");
+        assert!(guard.needs_uninit());
+        drop(guard);
+        // SAFETY: dedicated thread whose MTA guard already dropped; verified STA init is balanced
+        // immediately below.
+        unsafe {
+            assert_eq!(
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED),
+                S_OK,
+                "dropping guard on a fresh thread must balance RoUninitialize"
+            );
+            CoUninitialize();
+        }
+    })
+    .join()
+    .expect("fresh thread panicked");
+
+    // 2. Already-MTA thread: S_FALSE is balanced without tearing down or leaking the outer MTA.
+    std::thread::spawn(|| {
+        // SAFETY: dedicated thread with no prior COM init; every successful call is balanced below.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_OK);
+        }
+        {
+            let guard = windows::enter_winrt_apartment().expect("MTA thread increments refcount");
+            assert!(guard.needs_uninit());
+        }
+        // SAFETY: verifies the outer MTA reference remains alive (S_FALSE) and no extra ref leaked.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_FALSE);
+            CoUninitialize();
+            CoUninitialize();
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+            CoUninitialize();
+        }
+    })
+    .join()
+    .expect("MTA thread panicked");
+
+    // 3. Already-STA thread: RPC_E_CHANGED_MODE reuses STA without calling RoUninitialize.
+    std::thread::spawn(|| {
+        // SAFETY: dedicated thread with no prior COM init; every successful call is balanced below.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_OK);
+        }
+        {
+            let guard = windows::enter_winrt_apartment().expect("STA thread reuses existing apartment");
+            assert!(!guard.needs_uninit());
+        }
+        // SAFETY: verifies STA was neither uninitialized nor leaked on RPC_E_CHANGED_MODE.
+        unsafe {
+            assert_eq!(CoInitializeEx(None, COINIT_APARTMENTTHREADED), S_FALSE);
+            CoUninitialize();
+            CoUninitialize();
+            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), S_OK);
+            CoUninitialize();
+        }
+    })
+    .join()
+    .expect("STA thread panicked");
 }
 
 #[cfg(target_os = "macos")]

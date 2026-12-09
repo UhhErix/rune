@@ -3,27 +3,25 @@
 //! ([`El::keeps_text_selection`]), a Close button, an optional slot for app-specific search
 //! toggles, and standard `Enter` / `Shift+Enter` / `Escape` keyboard routing.
 //!
-//! Designed to pair with [`crate::search::Fold`] and `rune_kit::markdown::find` without owning
-//! search state: callers keep their own [`TextEdit`] query buffer and match indices.
+//! Designed to pair with [`crate::search::Fold`], `rune_kit::markdown::find`, and
+//! [`Kit::find_highlight`] / [`Kit::find_highlight_colors`] ([`crate::FindHighlightColors`])
+//! without owning search state: callers keep their own [`TextEdit`] query buffer and match
+//! indices.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{
-    ClipboardContent, Direction, El, InputBudget, InputMode, Key, KeyEvent, Mods, TextEdit, Tx,
-    el, row, text,
+    BoolHandler, ClipboardContent, Direction, EditLens, El, InputBudget, InputMode,
+    InputPasteHandler, Key, KeyEvent, KeyHandler, Mods, StateAccess, TextEdit, Tx, TxHandler, el,
+    row, text,
 };
 
-use crate::controls::erased::{self, Erased, FocusFn, KeyFn, Typed, TxFn, downcast_state};
 use crate::{ControlSize, IconButton, IconButtonVariant, Kit, State, TextInput, nonblank};
 
 const DEFAULT_FLOATING_WIDTH: f32 = 340.0;
-const MIXED: &str = "FindBar: on_edit and callbacks must take the same state type";
 
-type LensFn = erased::LensFn<TextEdit>;
-type StepFn = Rc<dyn Fn(&mut Erased, bool, &mut Tx)>;
-type EnterFn = Rc<dyn Fn(&mut Erased, bool, &mut Tx) -> bool>;
-type PasteFn = Rc<dyn Fn(&mut Erased, &ClipboardContent, &mut Tx) -> bool>;
+type EnterFn = Rc<dyn Fn(StateAccess<'_>, bool, &mut Tx) -> bool>;
 
 #[derive(Clone, Copy, Default)]
 struct ReleaseGate {
@@ -33,23 +31,22 @@ struct ReleaseGate {
     escape: bool,
 }
 
-thread_local! {
-    static RELEASE_GATE: Cell<ReleaseGate> = const { Cell::new(ReleaseGate { enter: None, escape: false }) };
+fn release_gate() -> Rc<RefCell<ReleaseGate>> {
+    rune::runtime_slot(ReleaseGate::default, None)
 }
 
-fn update_gate<R>(f: impl FnOnce(&mut ReleaseGate) -> R) -> R {
-    RELEASE_GATE.with(|cell| {
-        let mut gate = cell.get();
-        let out = f(&mut gate);
-        cell.set(gate);
-        out
-    })
+fn note_enter_down(gate: &RefCell<ReleaseGate>, consumed: bool) {
+    gate.borrow_mut().enter = Some(consumed);
 }
-
-fn note_enter_down(consumed: bool) { update_gate(|g| g.enter = Some(consumed)); }
-fn note_escape_down() { update_gate(|g| g.escape = true); }
-fn take_enter_release() -> Option<bool> { update_gate(|g| g.enter.take()) }
-fn take_escape_release() -> bool { update_gate(|g| std::mem::replace(&mut g.escape, false)) }
+fn note_escape_down(gate: &RefCell<ReleaseGate>) {
+    gate.borrow_mut().escape = true;
+}
+fn take_enter_release(gate: &RefCell<ReleaseGate>) -> Option<bool> {
+    gate.borrow_mut().enter.take()
+}
+fn take_escape_release(gate: &RefCell<ReleaseGate>) -> bool {
+    std::mem::replace(&mut gate.borrow_mut().escape, false)
+}
 
 fn is_step_enter(ev: &KeyEvent) -> bool {
     ev.key == Key::Enter && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo
@@ -57,34 +54,6 @@ fn is_step_enter(ev: &KeyEvent) -> bool {
 
 fn is_plain_escape(ev: &KeyEvent) -> bool {
     ev.key == Key::Escape && ev.mods == Mods::default()
-}
-
-fn state<S: 'static>(s: &mut Erased) -> &mut S {
-    downcast_state::<S>(s, MIXED)
-}
-
-trait Bind {
-    fn edit(&self, t: TextInput, lens: LensFn) -> TextInput;
-    fn input_change(&self, t: TextInput, f: TxFn) -> TextInput;
-    fn input_key(&self, t: TextInput, f: KeyFn) -> TextInput;
-    fn input_paste(&self, t: TextInput, f: PasteFn) -> TextInput;
-    fn focus_lost(&self, t: TextInput, f: TxFn) -> TextInput;
-    fn focus_change(&self, t: TextInput, f: FocusFn) -> TextInput;
-    fn press(&self, b: IconButton, f: TxFn) -> IconButton;
-    fn key(&self, e: El, f: KeyFn) -> El;
-    fn key_up(&self, e: El, f: KeyFn) -> El;
-}
-
-impl<S: 'static> Bind for Typed<S> {
-    fn edit(&self, t: TextInput, lens: LensFn) -> TextInput { t.on_edit(move |s: &mut S| lens(s)) }
-    fn input_change(&self, t: TextInput, f: TxFn) -> TextInput { t.on_change(move |s: &mut S, tx| f(s, tx)) }
-    fn input_key(&self, t: TextInput, f: KeyFn) -> TextInput { t.on_key(move |s: &mut S, ev, tx| f(s, ev, tx)) }
-    fn input_paste(&self, t: TextInput, f: PasteFn) -> TextInput { t.on_input_paste(move |s: &mut S, c, tx| f(s, c, tx)) }
-    fn focus_lost(&self, t: TextInput, f: TxFn) -> TextInput { t.on_blur(move |s: &mut S, tx| f(s, tx)) }
-    fn focus_change(&self, t: TextInput, f: FocusFn) -> TextInput { t.on_focus_change(move |s: &mut S, on, tx| f(s, on, tx)) }
-    fn press(&self, b: IconButton, f: TxFn) -> IconButton { b.on_press_tx(move |s: &mut S, tx| f(s, tx)) }
-    fn key(&self, e: El, f: KeyFn) -> El { self.bind_key(e, f) }
-    fn key_up(&self, e: El, f: KeyFn) -> El { e.on_key_up(move |s: &mut S, ev, tx| f(s, ev, tx)) }
 }
 
 /// Visual presentation of a [`FindBar`].
@@ -120,27 +89,36 @@ pub(crate) fn format_status(
 }
 
 struct InputKeyHandlers {
-    lens: Option<LensFn>,
+    gate: Rc<RefCell<ReleaseGate>>,
+    lens: Option<EditLens>,
     snapshot_composing: bool,
-    user_key: Option<KeyFn>,
+    user_key: Option<KeyHandler>,
     on_enter: Option<EnterFn>,
-    on_step: Option<StepFn>,
-    on_close: Option<TxFn>,
+    on_step: Option<BoolHandler>,
+    on_close: Option<TxHandler>,
 }
 
 impl InputKeyHandlers {
-    fn handle(&self, s: &mut Erased, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    fn handle(&self, mut s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(user_key) = &self.user_key
-            && user_key(s, ev, tx)
+            && user_key.call(s.reborrow(), ev, tx)
         {
             if is_step_enter(ev) {
-                note_enter_down(true);
+                note_enter_down(&self.gate, true);
             } else if is_plain_escape(ev) {
-                note_escape_down();
+                note_escape_down(&self.gate);
             }
             return true;
         }
-        let composing = self.lens.as_ref().map_or(self.snapshot_composing, |lens| lens(s).preedit().is_some());
+        let composing = match &self.lens {
+            Some(lens) => {
+                let Some(edit) = lens.try_call(s.reborrow()) else {
+                    return false;
+                };
+                edit.preedit().is_some()
+            }
+            None => self.snapshot_composing,
+        };
         if composing {
             return false;
         }
@@ -148,12 +126,12 @@ impl InputKeyHandlers {
             let forward = !ev.mods.shift;
             if let Some(on_enter) = &self.on_enter {
                 let took = on_enter(s, forward, tx);
-                note_enter_down(took);
+                note_enter_down(&self.gate, took);
                 return took;
             }
             if let Some(on_step) = &self.on_step {
-                on_step(s, forward, tx);
-                note_enter_down(true);
+                on_step.call(s, forward, tx);
+                note_enter_down(&self.gate, true);
                 return true;
             }
             return false;
@@ -162,9 +140,9 @@ impl InputKeyHandlers {
             && let Some(on_close) = &self.on_close
         {
             if !tx.key_repeat() {
-                on_close(s, tx);
+                on_close.call(s, tx);
             }
-            note_escape_down();
+            note_escape_down(&self.gate);
             return true;
         }
         false
@@ -172,17 +150,18 @@ impl InputKeyHandlers {
 }
 
 fn handle_bar_key_up(
-    s: &mut Erased,
+    gate: &RefCell<ReleaseGate>,
+    s: StateAccess<'_>,
     ev: &KeyEvent,
     tx: &mut Tx,
-    user_key_up: &Option<KeyFn>,
+    user_key_up: &Option<KeyHandler>,
     has_enter: bool,
     has_close: bool,
 ) -> bool {
-    let pending_enter = is_step_enter(ev).then(take_enter_release).flatten();
-    let pending_escape = is_plain_escape(ev) && take_escape_release();
+    let pending_enter = if is_step_enter(ev) { take_enter_release(gate) } else { None };
+    let pending_escape = is_plain_escape(ev) && take_escape_release(gate);
     if let Some(f) = user_key_up
-        && f(s, ev, tx)
+        && f.call(s, ev, tx)
     {
         return true;
     }
@@ -212,25 +191,16 @@ struct Labels {
 
 #[derive(Default)]
 struct Hooks {
-    bind: Option<Rc<dyn Bind>>,
-    lens: Option<LensFn>,
-    on_change: Option<TxFn>,
-    on_step: Option<StepFn>,
+    lens: Option<EditLens>,
+    on_change: Option<TxHandler>,
+    on_step: Option<BoolHandler>,
     on_enter: Option<EnterFn>,
-    on_close: Option<TxFn>,
-    on_key: Option<KeyFn>,
-    on_key_up: Option<KeyFn>,
-    on_input_paste: Option<PasteFn>,
-    on_blur: Option<TxFn>,
-    on_focus_change: Option<FocusFn>,
-}
-
-impl Hooks {
-    fn bind_state<S: 'static>(&mut self) {
-        if self.bind.is_none() {
-            self.bind = Some(Rc::new(Typed::<S>::new()));
-        }
-    }
+    on_close: Option<TxHandler>,
+    on_key: Option<KeyHandler>,
+    on_key_up: Option<KeyHandler>,
+    on_input_paste: Option<InputPasteHandler>,
+    on_blur: Option<TxHandler>,
+    on_focus_change: Option<BoolHandler>,
 }
 
 fn icon_btn(
@@ -376,68 +346,64 @@ impl FindBar {
 
     /// Mutable lens to the caller's query [`TextEdit`].
     pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
-        self.hooks.bind_state::<S>();
-        self.hooks.lens = Some(erased::erase_lens(MIXED, f));
+        self.hooks.lens = Some(EditLens::new(f));
+        self
+    }
+    /// Fallible [`Self::on_edit`]: returning `None` drops events and focus sync when the query
+    /// [`TextEdit`] is gone.
+    pub fn on_edit_opt<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static) -> Self {
+        self.hooks.lens = Some(EditLens::new_opt(f));
         self
     }
     /// Called after an edit changes the query text.
     pub fn on_change<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.hooks.bind_state::<S>();
-        self.hooks.on_change = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self.hooks.on_change = Some(TxHandler::new(f));
         self
     }
     /// Called with `true` for Next (`Enter` or Next button) and `false` for Previous
     /// (`Shift+Enter` or Previous button). Consumes `Enter`/`Shift+Enter` key-down by default
     /// (skipped while IME composition `preedit()` is active).
     pub fn on_step<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.hooks.bind_state::<S>();
-        self.hooks.on_step = Some(Rc::new(move |s, forward, tx| f(state::<S>(s), forward, tx)));
+        self.hooks.on_step = Some(BoolHandler::new(f));
         self
     }
     /// Overrides `Enter` (`true`) / `Shift+Enter` (`false`) key-down routing on the query input.
     /// Return `true` to consume (and swallow the matching `Enter` key-up) or `false` to propagate
     /// (e.g. when no match was found). Previous/Next button clicks still invoke [`Self::on_step`].
     pub fn on_enter<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) -> bool + 'static) -> Self {
-        self.hooks.bind_state::<S>();
-        self.hooks.on_enter = Some(Rc::new(move |s, forward, tx| f(state::<S>(s), forward, tx)));
+        self.hooks.on_enter = Some(Rc::new(move |s, forward, tx| f(s.downcast::<S>(), forward, tx)));
         self
     }
     /// Called on the Close button press and bare `Escape` key-down inside the bar (non-repeating).
     /// The bar stays non-modal; restore focus inside this callback as appropriate for the pane.
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.hooks.bind_state::<S>();
-        self.hooks.on_close = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self.hooks.on_close = Some(TxHandler::new(f));
         self
     }
     /// Optional key-down interceptor on the query input; runs before built-in `Enter`/`Escape`.
     pub fn on_key<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.hooks.bind_state::<S>();
-        self.hooks.on_key = Some(Rc::new(move |s, ev, tx| f(state::<S>(s), ev, tx)));
+        self.hooks.on_key = Some(KeyHandler::new(f));
         self
     }
     /// Optional key-up hook on the bar container; runs before matching `Enter`/`Escape` swallowing.
     pub fn on_key_up<S: 'static>(mut self, f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.hooks.bind_state::<S>();
-        self.hooks.on_key_up = Some(Rc::new(move |s, ev, tx| f(state::<S>(s), ev, tx)));
+        self.hooks.on_key_up = Some(KeyHandler::new(f));
         self
     }
     /// Optional paste interceptor on the query input (`TextInput::on_input_paste`), e.g. to reject
     /// file pastes. Return `true` to consume or `false` for default plain-text insertion.
     pub fn on_input_paste<S: 'static>(mut self, f: impl Fn(&mut S, &ClipboardContent, &mut Tx) -> bool + 'static) -> Self {
-        self.hooks.bind_state::<S>();
-        self.hooks.on_input_paste = Some(Rc::new(move |s, content, tx| f(state::<S>(s), content, tx)));
+        self.hooks.on_input_paste = Some(InputPasteHandler::new(f));
         self
     }
     /// Forwarded to [`TextInput::on_blur`] on the query input.
     pub fn on_blur<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.hooks.bind_state::<S>();
-        self.hooks.on_blur = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self.hooks.on_blur = Some(TxHandler::new(f));
         self
     }
     /// Forwarded to [`TextInput::on_focus_change`] on the query input.
     pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.hooks.bind_state::<S>();
-        self.hooks.on_focus_change = Some(Rc::new(move |s, focused, tx| f(state::<S>(s), focused, tx)));
+        self.hooks.on_focus_change = Some(BoolHandler::new(f));
         self
     }
 
@@ -478,7 +444,7 @@ impl FindBar {
             .placeholder(placeholder)
             .label(input_label)
             .state(self.state);
-        if self.show_search_icon { field = field.leading_icon(k.glyph.search).leading_icon_size(14.0); }
+        if self.show_search_icon { field = field.leading_icon(k.glyph.search).leading_icon_size(k.text_size(14.0)); }
         if self.autofocus { field = field.autofocus(); }
         if let Some(n) = self.max_len { field = field.max_len(n); }
         if let Some(budget) = self.input_budget { field = field.input_budget(budget); }
@@ -488,36 +454,42 @@ impl FindBar {
         let mut next = icon_btn(k.glyph.chevron_down, self.control_size, resolve(labels.next, rune::Label::NextMatch), labels.next_shortcut, step_disabled);
         let mut close = icon_btn(k.glyph.close, self.control_size, resolve(labels.close, rune::Label::Close), labels.close_shortcut, disabled);
 
+        let gate = (!disabled && (hooks.on_key.is_some() || hooks.on_key_up.is_some() || has_enter || has_close))
+            .then(release_gate);
         let snapshot_composing = self.edit.preedit().is_some();
-        if let Some(bind) = &hooks.bind
-            && !disabled
-        {
-            if let Some(lens) = &hooks.lens { field = bind.edit(field, Rc::clone(lens)); }
-            if let Some(change) = &hooks.on_change { field = bind.input_change(field, Rc::clone(change)); }
-            if let Some(paste) = &hooks.on_input_paste { field = bind.input_paste(field, Rc::clone(paste)); }
-            if let Some(blur) = &hooks.on_blur { field = bind.focus_lost(field, Rc::clone(blur)); }
-            if let Some(fc) = &hooks.on_focus_change { field = bind.focus_change(field, Rc::clone(fc)); }
-            if hooks.on_key.is_some() || has_enter || has_close {
+        if !disabled {
+            if let Some(lens) = &hooks.lens { field = field.on_edit_lens(lens.clone()); }
+            if let Some(change) = hooks.on_change { field = field.on_change_handler(change); }
+            if let Some(paste) = hooks.on_input_paste { field = field.on_input_paste_handler(paste); }
+            if let Some(blur) = hooks.on_blur { field = field.on_blur_handler(blur); }
+            if let Some(fc) = hooks.on_focus_change { field = field.on_focus_change_handler(fc); }
+            if let Some(gate) = gate.as_ref().filter(|_| hooks.on_key.is_some() || has_enter || has_close) {
                 let handlers = InputKeyHandlers {
-                    lens: hooks.lens.clone(),
+                    gate: Rc::clone(gate),
+                    lens: hooks.lens,
                     snapshot_composing,
-                    user_key: hooks.on_key.clone(),
-                    on_enter: hooks.on_enter.clone(),
+                    user_key: hooks.on_key,
+                    on_enter: hooks.on_enter,
                     on_step: hooks.on_step.clone(),
                     on_close: hooks.on_close.clone(),
                 };
-                field = bind.input_key(field, Rc::new(move |s, ev, tx| handlers.handle(s, ev, tx)));
+                field = field.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                    handlers.handle(s, ev, tx)
+                }));
             }
             if !step_disabled
-                && let Some(step) = &hooks.on_step
+                && let Some(step) = hooks.on_step
             {
-                let step_prev = Rc::clone(step);
-                prev = bind.press(prev, Rc::new(move |s, tx| step_prev(s, false, tx)));
-                let step_next = Rc::clone(step);
-                next = bind.press(next, Rc::new(move |s, tx| step_next(s, true, tx)));
+                let step_prev = step.clone();
+                prev = prev.on_press(TxHandler::from_erased(move |s, tx| {
+                    step_prev.call(s, false, tx);
+                }));
+                next = next.on_press(TxHandler::from_erased(move |s, tx| {
+                    step.call(s, true, tx);
+                }));
             }
             if let Some(close_cb) = &hooks.on_close {
-                close = bind.press(close, Rc::clone(close_cb));
+                close = close.on_press(close_cb.clone());
             }
         }
 
@@ -580,32 +552,24 @@ impl FindBar {
             .child(next.build(k).key("next").keeps_text_selection().press_on_return())
             .child(close.build(k).key("close").press_on_return());
 
-        if let Some(bind) = &hooks.bind
-            && !disabled
-        {
+        if !disabled {
             // When focus is on a non-input control inside the bar (Previous/Next/Close/option
             // toggle), bare Escape closes the bar while Enter stays on the focused button.
-            if let Some(close_cb) = hooks.on_close {
-                bar = bind.key(
-                    bar,
-                    Rc::new(move |s, ev, tx| {
-                        if is_plain_escape(ev) {
-                            if !tx.key_repeat() { close_cb(s, tx); }
-                            note_escape_down();
-                            return true;
-                        }
-                        false
-                    }),
-                );
+            if let (Some(close_cb), Some(key_gate)) = (hooks.on_close, gate.clone()) {
+                bar = bar.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                    if is_plain_escape(ev) {
+                        if !tx.key_repeat() { close_cb.call(s, tx); }
+                        note_escape_down(&key_gate);
+                        return true;
+                    }
+                    false
+                }));
             }
-            if hooks.on_key_up.is_some() || has_enter || has_close {
+            if let Some(up_gate) = gate.filter(|_| hooks.on_key_up.is_some() || has_enter || has_close) {
                 let user_key_up = hooks.on_key_up;
-                bar = bind.key_up(
-                    bar,
-                    Rc::new(move |s, ev, tx| {
-                        handle_bar_key_up(s, ev, tx, &user_key_up, has_enter, has_close)
-                    }),
-                );
+                bar = bar.on_key_up_handler(KeyHandler::from_erased(move |s, ev, tx| {
+                    handle_bar_key_up(&up_gate, s, ev, tx, &user_key_up, has_enter, has_close)
+                }));
             }
         }
 

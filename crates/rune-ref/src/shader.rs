@@ -26,6 +26,16 @@ fn sd(p: [f32; 2], h: [f32; 2], radii: [f32; 4]) -> f32 {
     let b = q[1].max(0.0);
     q[0].max(q[1]).min(0.0) + sqrtf(a * a + b * b) - r
 }
+fn sd_slanted(p: [f32; 2], h: [f32; 2], radii: [f32; 4], slant: f32) -> f32 {
+    if slant == 0.0 || !slant.is_finite() || h[1] <= 0.0 {
+        return sd(p, h, radii);
+    }
+    let max_t = h[0] / h[1];
+    let t = slant.clamp(-max_t, max_t);
+    let hx = (h[0] - t.abs() * h[1]).max(0.0);
+    let c = 1.0 / sqrtf(1.0 + t * t);
+    sd([(p[0] + t * p[1]) * c, p[1]], [hx * c, h[1]], radii)
+}
 /// Apple's continuous corner: from (K·r, K·r) inside the corner, the curve lies K·r·g(u) away.
 fn sd_continuous(p: [f32; 2], h: [f32; 2], r: f32) -> f32 {
     let e = 1.528_664_8 * r;
@@ -228,6 +238,60 @@ fn dash_cov(s: f32, total: f32, d: [f32; 3]) -> f32 {
     clamp(dash * 0.5 - m.abs() + 0.5)
 }
 
+/// Analytic 1-quad coverage for styled text-decoration lines (`shader.wgsl` `deco_line_cov`).
+fn deco_line_cov(local: [f32; 2], size: [f32; 2], thickness: f32, uv: [f32; 4]) -> f32 {
+    if thickness <= 0.0 || size[0] <= 0.0 || size[1] <= 0.0 { return 0.0; }
+    let hx = clamp(size[0].min(local[0] + 0.5) - 0.0_f32.max(local[0] - 0.5));
+    if hx <= 0.0 { return 0.0; }
+    let period = uv[0].max(1.0);
+    let y_mid = local[1] - size[1] * 0.5;
+    let hw = thickness * 0.5;
+    let r = hw.max(0.5);
+    let weight = thickness.min(1.0);
+    if uv[3] < 1.5 {
+        let u = local[0] + uv[2];
+        let dx = u - (floorf(u / period) + 0.5) * period;
+        let d = sqrtf(dx * dx + y_mid * y_mid) - r;
+        return clamp(0.5 - d) * weight * hx;
+    }
+    if uv[3] < 2.5 {
+        let dash = uv[1].clamp(0.0, period);
+        let hy = clamp(hw.min(y_mid + 0.5) - (-hw).max(y_mid - 0.5));
+        if dash >= period { return hx * hy; }
+        let a = local[0] + uv[2] - dash * 0.5;
+        let m = a - period * floorf(a / period + 0.5);
+        let dh = dash * 0.5;
+        let cx = clamp(dh.min(m + 0.5) - (-dh).max(m - 0.5));
+        return cx * hx * hy;
+    }
+    let amp = uv[1].max(0.0);
+    let half_p = period * 0.5;
+    let quarter_p = period * 0.25;
+    let k = std::f32::consts::TAU / period;
+    let x = local[0] + uv[2];
+    let mut u = x - period * floorf(x / period);
+    let mut y = y_mid;
+    if u >= half_p { u -= half_p; y = -y; }
+    if u > quarter_p { u = half_p - u; }
+    let hm = quarter_p * 0.5;
+    let mut t = 0.0_f32;
+    let mut best = u * u + y * y;
+    let d45 = amp * std::f32::consts::FRAC_1_SQRT_2;
+    for (cand, sy) in [(hm, d45), (quarter_p, amp), (-hm, -d45)] {
+        let dy = sy - y;
+        let d2 = (cand - u) * (cand - u) + dy * dy;
+        if d2 < best { best = d2; t = cand; }
+    }
+    for _ in 0..2 {
+        let f = amp * sinf(k * t) - y;
+        let fp = amp * k * cosf(k * t);
+        t = (t - ((t - u) + f * fp) / (1.0 + fp * fp)).clamp(-quarter_p, quarter_p);
+    }
+    let dy = amp * sinf(k * t) - y;
+    let dist = sqrtf((t - u) * (t - u) + dy * dy);
+    clamp(0.5 - (dist - r)) * weight * hx
+}
+
 /// A border over its own background, as CSS paints one (shader.wgsl `border_over`).
 #[allow(clippy::too_many_arguments)]
 fn border_over(fill: [f32; 4], edge: [f32; 4], d: f32, inner_d: f32, soft: f32, bw: f32, opacity: f32, shrink: bool) -> [f32; 4] {
@@ -296,13 +360,15 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
     let mut col = [0.0; 4];
     match kind {
         0 => {
-            let d = sd(q, h, i.radii);
+            let slanted = i.uv[2] == 0.0 && i.uv[3] < 0.0;
+            let d = if slanted { sd_slanted(q, h, i.radii, i.uv[0]) } else { sd(q, h, i.radii) };
             let soft = i.params[2].max(0.5);
             let bw = i.params[0];
             if bw > 0.0 {
-                // Per-side widths (top, right, bottom, left) in `uv`; a band window has uv[2] < 0.
+                // Per-side widths (top, right, bottom, left) in `uv`; a band window has uv[2] < 0;
+                // a slanted rect carries `[tan, 0, 0, -1]`.
                 let w = i.uv;
-                let sides = w[2] >= 0.0 && w != [0.0; 4];
+                let sides = !slanted && w[2] >= 0.0 && w != [0.0; 4];
                 let inner_d = if sides {
                     let ih = [(h[0] - (w[1] + w[3]) * 0.5).max(0.0), (h[1] - (w[0] + w[2]) * 0.5).max(0.0)];
                     let at = [q[0] - (w[3] - w[1]) * 0.5, q[1] - (w[0] - w[2]) * 0.5];
@@ -311,7 +377,7 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
                 } else {
                     d + bw
                 };
-                col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params[3], !sides && i.radii != [0.0; 4]);
+                col = border_over(i.fill, i.border, d, inner_d, soft, bw, i.params[3], !sides && (slanted || i.radii != [0.0; 4]));
             } else {
                 col = i.fill.map(|c| c * clamp(0.5 - d / (soft * 2.0)));
             }
@@ -401,17 +467,26 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
             col = i.fill.map(|c| c * cov);
         }
         10 => {
-            let d = sd(q, h, i.radii);
-            let soft = i.params[2].max(0.5);
-            let ring = clamp(0.5 - d / (soft * 2.0)) - clamp(0.5 - (d + i.params[0]) / (soft * 2.0));
-            let t = clamp((p[1] - i.rect[1]) / i.rect[3].max(1.0));
             let local = [p[0] - i.rect[0], p[1] - i.rect[1]];
-            let (s, total) = ring_arc(local, [i.rect[2], i.rect[3]], i.radii, i.params[0]);
-            let cov = ring * dash_cov(s, total, [i.uv[0], i.uv[1], i.uv[2]]);
-            col = std::array::from_fn(|c| mix(i.fill[c], i.border[c], t) * cov);
+            if i.uv[3] > 0.5 {
+                let cov = deco_line_cov(local, [i.rect[2], i.rect[3]], i.params[0], i.uv);
+                col = i.fill.map(|c| c * cov);
+            } else {
+                let d = sd(q, h, i.radii);
+                let soft = i.params[2].max(0.5);
+                let ring = clamp(0.5 - d / (soft * 2.0)) - clamp(0.5 - (d + i.params[0]) / (soft * 2.0));
+                let t = clamp((p[1] - i.rect[1]) / i.rect[3].max(1.0));
+                let (s, total) = ring_arc(local, [i.rect[2], i.rect[3]], i.radii, i.params[0]);
+                let cov = ring * dash_cov(s, total, [i.uv[0], i.uv[1], i.uv[2]]);
+                col = std::array::from_fn(|c| mix(i.fill[c], i.border[c], t) * cov);
+            }
         }
         11 => {
-            let d = sd(q, h, i.radii);
+            let d = if i.uv[2] == 0.0 && i.uv[3] != 0.0 {
+                sd_slanted(q, h, i.radii, i.uv[3])
+            } else {
+                sd(q, h, i.radii)
+            };
             let soft = i.params[2].max(0.5);
             let cov = clamp(0.5 - d / (soft * 2.0));
             let t0_raw = i.params[0];
@@ -443,7 +518,7 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
 }
 
 pub(crate) fn layer_clip_coverage(i: &Primitive, screen: [f32; 2]) -> f32 {
-    clip_coverage(i, screen) * if i.params[3] == 0.0 { hole_alpha(screen, i.radii) } else { 1.0 }
+    clip_coverage(i, screen) * if i.params[3] != 1.0 { hole_alpha(screen, i.radii) } else { 1.0 }
 }
 
 /// A layer's round hole (`El::cutout_circle`): centre `h[0..2]`, clear within `h[2]`, whole from
@@ -456,11 +531,16 @@ fn hole_alpha(p: [f32; 2], h: [f32; 4]) -> f32 {
 
 /// Matches `instance.rs::pack_clip_radii` so CPU clipping sees the same packed quantization
 /// (`0.5` px / `2.0` px mixed steps, clamped to half the shorter clip side) as `clip.wgsl`.
+/// `NaN` corner radii and clips with non-positive or `NaN` extents clamp to `0.0`.
 pub(crate) fn pack_clip_radii(clip: [f32; 4], radii: [f32; 4]) -> u32 {
-    let half = ((clip[2] - clip[0]).min(clip[3] - clip[1]) * 0.5).max(0.0);
+    const UNIFORM_MAX: f32 = f32::from_bits(0x5fff_ffff);
+    let w = (clip[2] - clip[0]).max(0.0);
+    let h = (clip[3] - clip[1]).max(0.0);
+    let half = (w.min(h) * 0.5).min(UNIFORM_MAX);
     let clamped = radii.map(|radius| {
-        let r = radius.abs().min(half).min(f32::from_bits(0x5fff_ffff));
-        if radius < 0.0 && r > 0.0 { -r } else { r }
+        // Guard NaN before `.min(half)`: IEEE 754 `f32::min` returns the non-NaN operand (`half`).
+        let r = if radius.is_nan() { 0.0 } else { radius.abs().min(half) };
+        if r == 0.0 { 0.0 } else if radius < 0.0 { -r } else { r }
     });
     if clamped[0] == clamped[1] && clamped[1] == clamped[2] && clamped[2] == clamped[3] {
         return if clamped[0] == 0.0 { 0 } else { clamped[0].to_bits() };
@@ -508,7 +588,7 @@ fn clip_coverage(i: &Primitive, screen: [f32; 2]) -> f32 {
         else if offset > 0.0 { ramp(hard[edge], 0.0).min(ramp(hard[edge] + offset * width.abs(), width)) }
         else { ramp(hard[edge], width) }
     }).product();
-    let radii = if i.params[1] == 8.0 { i.clip_radii.unwrap_or(i.border) } else { i.clip_radii.unwrap_or([0.0; 4]) };
+    let radii = if i.params[1] == 8.0 && !matches!(i.params[3], 3.0 | 5.0) { i.clip_radii.unwrap_or(i.border) } else { i.clip_radii.unwrap_or([0.0; 4]) };
     let packed = pack_clip_radii(i.clip, radii);
     if packed != 0 {
         let half = [(i.clip[2] - i.clip[0]) * 0.5, (i.clip[3] - i.clip[1]) * 0.5];
@@ -616,10 +696,79 @@ mod tests {
     }
 
     #[test]
+    fn pack_clip_radii_clamps_nan_neg_zero_infinities_and_degenerate_clips() {
+        let clip = [0.0, 0.0, 40.0, 40.0];
+        let uniform_max = f32::from_bits(0x5fff_ffff);
+
+        for nan in [f32::NAN, f32::from_bits(0xffc0_0000), f32::from_bits(0x7f80_0001)] {
+            assert_eq!(pack_clip_radii(clip, [nan; 4]), 0);
+            assert_eq!(pack_clip_radii(clip, [nan, 0.0, 0.0, 0.0]), 0);
+        }
+        assert_eq!(
+            unpack_clip_radii(pack_clip_radii(clip, [f32::NAN, 8.0, 0.0, 4.5])),
+            [0.0, 8.0, 0.0, 4.5]
+        );
+        let mixed_neg = unpack_clip_radii(pack_clip_radii(clip, [f32::NAN, -8.0, 0.0, -4.5]));
+        assert_eq!(mixed_neg, [0.0, -8.0, 0.0, -4.5]);
+        assert_eq!(mixed_neg[0].to_bits(), 0);
+        assert_eq!(pack_clip_radii(clip, [-0.0; 4]), 0);
+        assert_eq!(pack_clip_radii(clip, [f32::INFINITY; 4]), 20.0_f32.to_bits());
+        assert_eq!(pack_clip_radii(clip, [f32::NEG_INFINITY; 4]), (-20.0_f32).to_bits());
+        assert_eq!(
+            pack_clip_radii([0.0, 0.0, 1e35, 1e35], [f32::INFINITY; 4]),
+            uniform_max.to_bits()
+        );
+        assert_eq!(
+            pack_clip_radii([0.0, 0.0, 1e35, 1e35], [f32::NEG_INFINITY; 4]),
+            (-uniform_max).to_bits()
+        );
+        for bad_clip in [
+            [f32::NAN, 0.0, 40.0, 40.0],
+            [0.0, 0.0, 40.0, f32::NAN],
+            [f32::INFINITY, 0.0, f32::INFINITY, 40.0],
+            [40.0, 0.0, 10.0, 40.0],
+            [0.0, 0.0, -0.0, 40.0],
+        ] {
+            assert_eq!(pack_clip_radii(bad_clip, [10.0; 4]), 0);
+            assert_eq!(pack_clip_radii(bad_clip, [-10.0; 4]), 0);
+        }
+        assert_eq!(pack_clip_radii([0.0, 0.0, f32::INFINITY, 40.0], [30.0; 4]), 20.0_f32.to_bits());
+        assert_eq!(
+            pack_clip_radii([0.0, 0.0, f32::INFINITY, f32::INFINITY], [f32::INFINITY; 4]),
+            uniform_max.to_bits()
+        );
+    }
+
+    #[test]
     fn inset_radius_keeps_zero_corners_square_under_negative_spread() {
         assert_eq!(inset_radius(0.0, -4.0), 0.0);
         assert_eq!(inset_radius(6.0, -4.0), 10.0);
         assert_eq!(inset_radius(-6.0, -4.0), -10.0);
         assert_eq!(inset_radius(-6.0, 8.0), -0.0);
+    }
+
+    #[test]
+    fn deco_line_cov_renders_dotted_dashed_and_wavy_in_one_quad() {
+        // Dotted 1 px: alternating crisp dots and clear gaps.
+        assert_eq!(deco_line_cov([0.5, 0.5], [10.0, 1.0], 1.0, [2.0, 0.0, 0.5, 1.0]), 1.0);
+        assert_eq!(deco_line_cov([1.5, 0.5], [10.0, 1.0], 1.0, [2.0, 0.0, 0.5, 1.0]), 0.0);
+        assert_eq!(deco_line_cov([2.5, 0.5], [10.0, 1.0], 1.0, [2.0, 0.0, 0.5, 1.0]), 1.0);
+        assert_eq!(deco_line_cov([10.5, 0.5], [10.0, 1.0], 1.0, [2.0, 0.0, 0.5, 1.0]), 0.0);
+
+        // Dashed 1 px: 3-on / 2-off.
+        let dash_row: Vec<f32> = (0..6)
+            .map(|x| deco_line_cov([x as f32 + 0.5, 0.5], [12.0, 1.0], 1.0, [5.0, 3.0, 0.0, 2.0]))
+            .collect();
+        assert_eq!(dash_row, vec![1.0, 1.0, 1.0, 0.0, 0.0, 1.0]);
+
+        // Wavy 2x (period 12, amp 2, thickness 2, height 6): hits trough at x=3, crest at x=9.
+        let uv_wave = [12.0, 2.0, 0.0, 3.0];
+        assert!(deco_line_cov([3.0, 5.0], [24.0, 6.0], 2.0, uv_wave) > 0.9);
+        assert!(deco_line_cov([3.0, 1.0], [24.0, 6.0], 2.0, uv_wave) < 0.05);
+        assert!(deco_line_cov([9.0, 1.0], [24.0, 6.0], 2.0, uv_wave) > 0.9);
+        assert!(deco_line_cov([9.0, 5.0], [24.0, 6.0], 2.0, uv_wave) < 0.05);
+
+        // Degenerate zero thickness draws nothing.
+        assert_eq!(deco_line_cov([3.0, 3.0], [24.0, 6.0], 0.0, uv_wave), 0.0);
     }
 }

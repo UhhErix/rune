@@ -2,22 +2,35 @@
 //! polygons with holes under a [`FillRule`]), in the element's own points with the origin at its
 //! top-left corner. For waveforms, meters, sparklines and other drawing that changes every frame.
 //!
-//! Shapes render in the uber-quad pass without the glyph atlas: a stroke is one capsule or box
-//! per segment (`KIND_SEGMENT`), a fill is triangulated into triangles (`KIND_TRIANGLE`) whose
-//! true contour-boundary edges are antialiased and whose interior and bridge edges are hard, so
-//! fills have no seams even when translucent. Translucent strokes blend twice where neighbouring
-//! segments overlap at a joint; draw translucent areas as fills. An element's opacity doesn't:
-//! while it is between 0 and 1, a shape of more than one piece paints through a layer that takes
-//! it once.
+//! Shapes render in the uber-quad pass without the glyph atlas: opaque solid butt/round strokes
+//! emit one capsule or box per segment (`KIND_SEGMENT`), while styled, square-capped, dashed, or
+//! translucent multi-segment strokes and fills triangulate into non-overlapping triangles
+//! (`KIND_TRIANGLE`) whose true boundary edges are antialiased and whose interior edges are hard,
+//! avoiding seams and joint alpha double-blending. While an element's opacity is between 0 and 1,
+//! a multi-piece shape paints through a layer that takes it once.
 
 mod area;
+mod diagram;
 mod gradient;
 mod planar;
+mod stroke;
 mod svg_path;
 mod triangulate;
 
 pub use area::Area;
+pub use diagram::{
+    DEFAULT_DIAGRAM_PATH_TOLERANCE, DiagramPaintKind, DiagramPathKey, DiagramPathSpec,
+    DiagramPathTransform, MAX_RECORD_OFFSET_TEXELS, PathBackendChoice, PathBudget, PathCommand,
+    PathFallbackReason,
+};
 pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
+pub use stroke::{
+    DEFAULT_MITER_LIMIT, LineJoin, MAX_MITER_LIMIT, MAX_STROKE_COORD, MAX_STROKE_DASH_ARRAY,
+    MAX_STROKE_DASH_SEGMENTS, MAX_STROKE_DASH_VALUE, MAX_STROKE_SPAN, MAX_STROKE_WIDTH,
+    StrokeStyle,
+};
+#[doc(hidden)]
+pub use stroke::expand_stroke;
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
@@ -25,13 +38,15 @@ pub use triangulate::{triangulate, triangulate_compound};
 
 use crate::color::Color;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum LineCap {
-    /// Segments end at their points.
+    /// Segments end flat at their points.
     Butt,
-    /// Half-discs past each end; also rounds every joint of a polyline.
+    /// Half-discs past each end; also rounds every joint of a polyline on unstyled strokes.
     #[default]
     Round,
+    /// Flat squares extending half the stroke width past each end.
+    Square,
 }
 
 /// Determines which regions of a compound or self-intersecting [`Path`] are filled, following the
@@ -68,18 +83,34 @@ pub enum Op {
         cap: LineCap,
         color: Color,
     },
+    StrokeStyled {
+        points: Vec<[f32; 2]>,
+        closed: bool,
+        width: f32,
+        style: Box<StrokeStyle>,
+        color: Color,
+    },
     Fill {
         points: Vec<[f32; 2]>,
         color: Color,
+        anti_alias: bool,
     },
     FillCompound {
         contours: Vec<Vec<[f32; 2]>>,
         rule: FillRule,
         color: Color,
+        anti_alias: bool,
     },
     FillArea {
         area: Area,
         color: Color,
+        anti_alias: bool,
+    },
+    FillDiagram {
+        spec: DiagramPathSpec,
+        offset: [f32; 2],
+        color: Color,
+        budget: Option<Box<PathBudget>>,
     },
     Rect {
         rect: [f32; 4],
@@ -138,6 +169,17 @@ impl Shape {
         Shape::default()
     }
 
+    /// Creates an empty [`Shape`] with room for at least `cap` operations pre-allocated.
+    pub fn with_capacity(cap: usize) -> Shape {
+        Shape { ops: Vec::with_capacity(cap), view_box: None }
+    }
+
+    /// Removes all operations and resets `view_box` while retaining the operation buffer's capacity.
+    pub fn clear(&mut self) {
+        self.ops.clear();
+        self.view_box = None;
+    }
+
     /// An open polyline through `points`, `width` points wide, with round caps and joints.
     pub fn stroke(self, points: impl Into<Vec<[f32; 2]>>, width: f32, color: Color) -> Shape {
         self.stroke_with(points, false, width, LineCap::Round, color)
@@ -170,13 +212,23 @@ impl Shape {
         self.stroke_with(vec![a, b], false, width, cap, color)
     }
 
-    /// The inside of the simple polygon through `points` (either winding; not self-intersecting).
-    pub fn fill(mut self, points: impl Into<Vec<[f32; 2]>>, color: Color) -> Shape {
+    fn push_fill(mut self, points: impl Into<Vec<[f32; 2]>>, color: Color, anti_alias: bool) -> Shape {
         let points = points.into();
         if points.len() >= 3 {
-            self.ops.push(Op::Fill { points, color });
+            self.ops.push(Op::Fill { points, color, anti_alias });
         }
         self
+    }
+
+    /// The inside of the simple polygon through `points` (either winding; not self-intersecting).
+    pub fn fill(self, points: impl Into<Vec<[f32; 2]>>, color: Color) -> Shape {
+        self.push_fill(points, color, true)
+    }
+
+    /// Like [`Self::fill`], with hard pixel-center edge coverage (no antialiasing, like SVG
+    /// `shape-rendering="crispEdges"`).
+    pub fn fill_crisp(self, points: impl Into<Vec<[f32; 2]>>, color: Color) -> Shape {
+        self.push_fill(points, color, false)
     }
 
     /// Paints ready-made triangles: every three points in `points` form one triangle, painted with
@@ -254,6 +306,19 @@ impl Shape {
         self.fill_path_with(path, FillRule::NonZero, color)
     }
 
+    fn push_fill_path(mut self, path: &Path, rule: FillRule, color: Color, anti_alias: bool) -> Shape {
+        let contours: Vec<Vec<[f32; 2]>> = path
+            .subpaths
+            .iter()
+            .filter(|sub| sub.points.len() >= 3)
+            .map(|sub| sub.points.clone())
+            .collect();
+        if !contours.is_empty() {
+            self.ops.push(Op::FillCompound { contours, rule, color, anti_alias });
+        }
+        self
+    }
+
     /// Fills all subpaths of `path` together as one compound region under `rule`
     /// ([`FillRule::NonZero`] or [`FillRule::EvenOdd`]). Nested subpaths leave transparent holes
     /// according to `rule`, and overlapping or self-intersecting contours resolve without
@@ -269,17 +334,20 @@ impl Shape {
     /// let shape = Shape::new().fill_path_with(&path, FillRule::EvenOdd, Color::WHITE);
     /// assert!(!shape.is_empty());
     /// ```
-    pub fn fill_path_with(mut self, path: &Path, rule: FillRule, color: Color) -> Shape {
-        let contours: Vec<Vec<[f32; 2]>> = path
-            .subpaths
-            .iter()
-            .filter(|sub| sub.points.len() >= 3)
-            .map(|sub| sub.points.clone())
-            .collect();
-        if !contours.is_empty() {
-            self.ops.push(Op::FillCompound { contours, rule, color });
-        }
-        self
+    pub fn fill_path_with(self, path: &Path, rule: FillRule, color: Color) -> Shape {
+        self.push_fill_path(path, rule, color, true)
+    }
+
+    /// Like [`Self::fill_path`], with hard pixel-center edge coverage (no antialiasing, like SVG
+    /// `shape-rendering="crispEdges"`).
+    pub fn fill_path_crisp(self, path: &Path, color: Color) -> Shape {
+        self.fill_path_crisp_with(path, FillRule::NonZero, color)
+    }
+
+    /// Like [`Self::fill_path_with`], with hard pixel-center edge coverage (no antialiasing, like
+    /// SVG `shape-rendering="crispEdges"`).
+    pub fn fill_path_crisp_with(self, path: &Path, rule: FillRule, color: Color) -> Shape {
+        self.push_fill_path(path, rule, color, false)
     }
 
     /// Fills `area`, triangulated when it was made, so drawing it again (a map kept in state,
@@ -298,7 +366,16 @@ impl Shape {
     /// ```
     pub fn fill_area(mut self, area: &Area, color: Color) -> Shape {
         if !area.is_empty() {
-            self.ops.push(Op::FillArea { area: area.clone(), color });
+            self.ops.push(Op::FillArea { area: area.clone(), color, anti_alias: true });
+        }
+        self
+    }
+
+    /// Like [`Self::fill_area`], with hard pixel-center edge coverage (no antialiasing, like SVG
+    /// `shape-rendering="crispEdges"`).
+    pub fn fill_area_crisp(mut self, area: &Area, color: Color) -> Shape {
+        if !area.is_empty() {
+            self.ops.push(Op::FillArea { area: area.clone(), color, anti_alias: false });
         }
         self
     }
@@ -331,6 +408,28 @@ impl Shape {
     pub fn fill_svg_with(self, d: &str, rule: FillRule, color: Color) -> Shape {
         let path = Path::from_svg(d);
         self.fill_path_with(&path, rule, color)
+    }
+
+    /// Like [`Self::fill_svg`], with hard pixel-center edge coverage (no antialiasing, like SVG
+    /// `shape-rendering="crispEdges"`) so binary grid artwork produces no gray fringe pixels at
+    /// fractional coordinates or backing scales.
+    ///
+    /// ```
+    /// use rune_core::Color;
+    /// use rune_core::shape::Shape;
+    ///
+    /// let grid = Shape::new().view_box(7.0, 7.0).fill_svg_crisp("M1 1H3V5H1Z M4 2H5V4H4Z", Color::BLACK);
+    /// assert!(!grid.is_empty());
+    /// ```
+    pub fn fill_svg_crisp(self, d: &str, color: Color) -> Shape {
+        self.fill_svg_crisp_with(d, FillRule::NonZero, color)
+    }
+
+    /// Like [`Self::fill_svg_with`], with hard pixel-center edge coverage (no antialiasing, like
+    /// SVG `shape-rendering="crispEdges"`).
+    pub fn fill_svg_crisp_with(self, d: &str, rule: FillRule, color: Color) -> Shape {
+        let path = Path::from_svg(d);
+        self.fill_path_crisp_with(&path, rule, color)
     }
 
     /// Parses SVG 2 path data `d` with [`Path::from_svg`] and strokes every subpath, closed
@@ -367,9 +466,11 @@ impl Shape {
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
-            Op::Fill { .. }
+            Op::StrokeStyled { .. }
+            | Op::Fill { .. }
             | Op::FillCompound { .. }
             | Op::FillArea { .. }
+            | Op::FillDiagram { .. }
             | Op::Rect { .. }
             | Op::Tris { .. }
             | Op::FillGradient { .. }
@@ -404,7 +505,10 @@ impl Shape {
             let open: f32 = points.windows(2).map(|w| dist(w[0], w[1])).sum();
             open + if closed && points.len() > 2 { dist(points[points.len() - 1], points[0]) } else { 0.0 }
         };
-        let total: f32 = self.ops.iter().map(|op| if let Op::Stroke { points, closed, .. } = op { len(points, *closed) } else { 0.0 }).sum();
+        let total: f32 = self.ops.iter().map(|op| match op {
+            Op::Stroke { points, closed, .. } | Op::StrokeStyled { points, closed, .. } => len(points, *closed),
+            _ => 0.0,
+        }).sum();
         let (from, at) = (start * total, t * total);
         let mut done = 0.0;
         let mut ops = Vec::new();
@@ -427,26 +531,73 @@ impl Shape {
                     }
                     done += l;
                 }
-                Op::Fill { points, color } => {
+                Op::StrokeStyled { points, closed, width, style, color } => {
+                    let l = len(points, *closed);
+                    let (lo, hi) = (from.max(done), at.min(done + l));
+                    if lo <= done && hi >= done + l {
+                        ops.push(op.clone());
+                    } else if hi > lo {
+                        let mut ring = points.clone();
+                        if *closed {
+                            ring.push(points[0]);
+                        }
+                        let cut = slice(&ring, lo - done, hi - done);
+                        if cut.len() >= 2 {
+                            let mut next_style = (**style).clone();
+                            if lo > done {
+                                next_style.advance_dash_offset(lo - done);
+                            }
+                            ops.push(Op::StrokeStyled {
+                                points: cut,
+                                closed: false,
+                                width: *width,
+                                style: Box::new(next_style),
+                                color: *color,
+                            });
+                        }
+                    }
+                    done += l;
+                }
+                Op::Fill { points, color, anti_alias } => {
                     let a = fill_fade(total, done, at, t);
                     if a > 0.0 {
-                        ops.push(Op::Fill { points: points.clone(), color: Color { a: color.a * a, ..*color } });
+                        ops.push(Op::Fill {
+                            points: points.clone(),
+                            color: Color { a: color.a * a, ..*color },
+                            anti_alias: *anti_alias,
+                        });
                     }
                 }
-                Op::FillCompound { contours, rule, color } => {
+                Op::FillCompound { contours, rule, color, anti_alias } => {
                     let a = fill_fade(total, done, at, t);
                     if a > 0.0 {
                         ops.push(Op::FillCompound {
                             contours: contours.clone(),
                             rule: *rule,
                             color: Color { a: color.a * a, ..*color },
+                            anti_alias: *anti_alias,
                         });
                     }
                 }
-                Op::FillArea { area, color } => {
+                Op::FillArea { area, color, anti_alias } => {
                     let a = fill_fade(total, done, at, t);
                     if a > 0.0 {
-                        ops.push(Op::FillArea { area: area.clone(), color: Color { a: color.a * a, ..*color } });
+                        ops.push(Op::FillArea {
+                            area: area.clone(),
+                            color: Color { a: color.a * a, ..*color },
+                            anti_alias: *anti_alias,
+                        });
+                    }
+                }
+                Op::FillDiagram { spec, offset, color, budget } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::FillDiagram {
+                            spec: spec.clone(),
+                            offset: *offset,
+                            color: Color { a: color.a * a, ..*color },
+                            budget: budget.clone(),
+                        });
                     }
                 }
                 Op::Rect { rect, radii, color } => {
@@ -506,7 +657,7 @@ impl Shape {
 pub const DRAW_RAMP: f32 = 8.0;
 
 /// The polyline `points` from `from` to `to` along its length (`from` < `to`).
-fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
+pub(crate) fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
     let lerp = |a: [f32; 2], b: [f32; 2], at: f32, d: f32| {
         let k = if d > 0.0 { (at / d).clamp(0.0, 1.0) } else { 0.0 };
         [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]
@@ -531,15 +682,15 @@ fn slice(points: &[[f32; 2]], from: f32, to: f32) -> Vec<[f32; 2]> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Subpath {
-    points: Vec<[f32; 2]>,
-    closed: bool,
+pub(crate) struct Subpath {
+    pub(crate) points: Vec<[f32; 2]>,
+    pub(crate) closed: bool,
 }
 
 /// A path built from lines and Bézier curves, flattened to polylines for [`Shape`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Path {
-    subpaths: Vec<Subpath>,
+    pub(crate) subpaths: Vec<Subpath>,
 }
 
 /// Flattening tolerance, in points: curves stay within this of their true position.
@@ -682,7 +833,7 @@ impl Path {
     }
 }
 
-fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+pub(crate) fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
     ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
 }
 

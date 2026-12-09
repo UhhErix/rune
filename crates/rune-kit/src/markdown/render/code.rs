@@ -41,48 +41,39 @@ impl OverflowCache {
     }
 }
 
-fn rest_code_caches() {
-    ASCII_METRICS.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.clear();
-            if c.capacity() > 32 { c.shrink_to(0); }
-        }
-    }).ok();
-    OVERFLOW_CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.map.clear();
-            c.order.clear();
-            if c.map.capacity() > 32 { c.map.shrink_to(0); }
-            if c.order.capacity() > 32 { c.order.shrink_to(0); }
-        }
-    }).ok();
+#[derive(Default)]
+struct CodeMetricCaches {
+    ascii: HashMap<u64, AsciiMetrics>,
+    overflow: OverflowCache,
 }
 
-thread_local! {
-    static ASCII_METRICS: RefCell<HashMap<u64, AsciiMetrics>> = {
-        rune::register_thread_rest_hook(rest_code_caches);
-        RefCell::new(HashMap::new())
-    };
-    static OVERFLOW_CACHE: RefCell<OverflowCache> = {
-        rune::register_thread_rest_hook(rest_code_caches);
-        RefCell::new(OverflowCache::default())
-    };
+fn rest_code_caches(c: &mut CodeMetricCaches, _commit_gen: u64) {
+    c.ascii.clear();
+    if c.ascii.capacity() > 32 { c.ascii.shrink_to(0); }
+    c.overflow.map.clear();
+    c.overflow.order.clear();
+    if c.overflow.map.capacity() > 32 { c.overflow.map.shrink_to(0); }
+    if c.overflow.order.capacity() > 32 { c.overflow.order.shrink_to(0); }
+}
+
+fn code_caches_slot() -> Rc<RefCell<CodeMetricCaches>> {
+    rune::runtime_slot(CodeMetricCaches::default, Some(rest_code_caches))
 }
 
 /// Cached printable-ASCII advances, widest advance, and `fixed_pitch` for `(font, font_epoch)`,
-/// sourced from `TextSystem::ascii_line` (no global mutex on hit).
+/// scoped per runtime and sourced from `TextSystem::ascii_line` (no global mutex on hit).
 fn ascii_metrics_cached(font: TextStyle, epoch: u64) -> AsciiMetrics {
     let key = hash_of((font, epoch));
-    if let Some(m) = ASCII_METRICS.with_borrow(|c| c.get(&key).copied()) {
+    let slot = code_caches_slot();
+    if let Some(m) = slot.borrow().ascii.get(&key).copied() {
         return m;
     }
     let m = rune::text::ascii_metrics(font);
-    ASCII_METRICS.with_borrow_mut(|c| {
-        if c.len() >= 64 {
-            c.clear();
-        }
-        c.insert(key, m);
-    });
+    let mut guard = slot.borrow_mut();
+    if guard.ascii.len() >= 64 {
+        guard.ascii.clear();
+    }
+    guard.ascii.insert(key, m);
     m
 }
 
@@ -228,7 +219,8 @@ pub(in crate::markdown) fn code_overflows_at(
         h.finish128()
     });
     let key = OverflowKey { digest, len: code.len(), font: hash_of(font), avail: avail.to_bits(), epoch };
-    if let Some(hit) = OVERFLOW_CACHE.with_borrow(|c| c.get(&key)) {
+    let caches = code_caches_slot();
+    if let Some(hit) = caches.borrow().overflow.get(&key) {
         return hit;
     }
     let ascii = ascii_metrics_cached(font, epoch);
@@ -244,7 +236,7 @@ pub(in crate::markdown) fn code_overflows_at(
             }
         }
     }
-    OVERFLOW_CACHE.with_borrow_mut(|c| c.insert(key, overflows));
+    caches.borrow_mut().overflow.insert(key, overflows);
     overflows
 }
 
@@ -357,18 +349,34 @@ impl Renderer<'_> {
     pub(in crate::markdown) fn syntax_spans(&self, code: &str, source: Option<&Source>) -> Vec<Span> {
         let Some(src) = source.filter(|_| self.s.highlight) else { return Vec::new() };
         let lang = src.lang.as_deref();
-        // The built-in highlighter leaves other languages plain; skip the cache for those.
+        // The built-in highlighter leaves other languages plain (and all languages plain without
+        // the `syntax` feature); skip the cache for those.
+        #[cfg(feature = "syntax")]
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
             return Vec::new();
         }
+        #[cfg(not(feature = "syntax"))]
+        if self.highlighter.is_builtin() {
+            return Vec::new();
+        }
         let Some(prefix) = code.get(..src.coloured) else { return Vec::new() };
-        self.s.syntax.spans(&self.highlighter.highlight(lang, prefix), 0)
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let highlights = if self.streaming && src.open {
+            self.highlighter.highlight_streaming(lang, prefix)
+        } else {
+            self.highlighter.highlight(lang, prefix)
+        };
+        self.s.syntax.spans(&highlights, 0)
     }
 
-    /// One row per line, so added and removed lines are tinted edge to edge.
+    /// One row per line, so added and removed lines are tinted opaquely edge to edge and text
+    /// colours meet the style's active contrast floor against the painted row fill.
     pub(in crate::markdown) fn diff(&self, src: &str, map: Option<&SpanMap>) -> El {
         let s = &self.s;
         let all_hl = self.text_highlights_for(src, map);
+        let base_fill = Color { a: 1.0, ..s.code_block_fill };
         let mut c = col().role("code").dir(rune::Direction::Ltr).w_full().py(s.code_block_pad[1]).radius(s.code_block_radius).fill(s.code_block_fill).border(0.5, s.code_block_border).border_layout().growth_card(s.code_block_pad[1], s.code_block_pad[1] * 2.0);
         let mut line_start = 0usize;
         let last = src.split('\n').count() - 1;
@@ -392,6 +400,8 @@ impl Renderer<'_> {
                 Some(b'-') => (Some(s.diff_remove), s.diff_remove_text),
                 _ => (None, s.text),
             };
+            let row_fill = tint.map(|t| crate::tokens::legible::opaque_over(t, base_fill));
+            let color = crate::legible(color, row_fill.unwrap_or(base_fill), s.text_floor);
             let shown = if line.is_empty() { " " } else { line };
             let mut line_text = tabbed(shown, Vec::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap().wrap_greedy();
             if self.wrap_anywhere {
@@ -403,7 +413,7 @@ impl Renderer<'_> {
                 .px(s.code_block_pad[0])
                 .child(self.select(self.with_reveal(line_text).w_full()
                     .copy_breaks(if n == 0 { 2 } else { 1 }, if n == last { 2 } else { 1 })));
-            if let Some(t) = tint {
+            if let Some(t) = row_fill {
                 r = r.fill(t);
             }
             c = c.child(r);
@@ -525,5 +535,107 @@ impl Renderer<'_> {
             start = if full.as_bytes().get(end) == Some(&b'\n') { end + 1 } else { end };
         }
         card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{BuildHasher, RandomState};
+
+    use rune::color::hex;
+    use rune::{Cx, El, Env, Runtime, col};
+
+    use crate::tokens::palette::contrast;
+    use crate::{Kit, Markdown, MarkdownStyle};
+
+    const SAMPLE_DIFF: &str = "```diff\n@@ -1,2 +1,2 @@\n context line\n-let old_val = 1; // comment\n+let new_val = 2; // comment\n```\n";
+
+    #[test]
+    fn markdown_diff_fences_hold_every_row_to_contrast_floor_across_modes() {
+        struct App {
+            style: MarkdownStyle,
+        }
+        fn view(s: &App, _: &mut Cx<App>) -> El {
+            col().w_full().child(Markdown::new(SAMPLE_DIFF).render(&s.style))
+        }
+
+        let low_add = hex("#76c893").unwrap();
+        let low_del = hex("#e5989b").unwrap();
+        let low_hunk = hex("#8e8e93").unwrap();
+
+        for dark in [false, true] {
+            for hc in [false, true] {
+                let base_kit = Kit::neutral(dark);
+                let k = if hc { base_kit.increased_contrast() } else { base_kit };
+                let floor = k.text_floor();
+                let variants = [
+                    ("default", MarkdownStyle::from_kit(&k)),
+                    ("tinted-0.5", MarkdownStyle::from_kit(&k).diff_text_tint(0.5)),
+                    ("tinted-1.0", MarkdownStyle::from_kit(&k).diff_text_tint(1.0)),
+                    (
+                        "custom-low-contrast",
+                        MarkdownStyle::from_kit(&k)
+                            .diff_text(low_add, low_del)
+                            .diff_hunk(low_hunk),
+                    ),
+                    (
+                        "translucent-rows",
+                        MarkdownStyle::from_kit(&k)
+                            .diff(hex("#22c55e").unwrap().alpha(0.25), hex("#ef4444").unwrap().alpha(0.25))
+                            .diff_text_tint(0.75),
+                    ),
+                ];
+
+                for (variant, style) in variants {
+                    let mut rt = Runtime::new(App { style }, view, (520.0, 260.0), Env::new(dark, 1.0));
+                    rt.set_srgb_blend(false);
+                    rt.frame(0.0);
+
+                    let els = rt.elements();
+                    let block_fill = els.iter().find(|e| e.key.as_deref() == Some("b0")).expect("diff card").fill;
+                    assert_eq!(block_fill.a, 1.0, "dark={dark} hc={hc} {variant}: card fill opaque");
+
+                    let row_fill = |key: &str| {
+                        let f = els.iter().find(|e| e.key.as_deref() == Some(key)).expect(key).fill;
+                        if f.a > 0.0 { f } else { block_fill }
+                    };
+                    let text_color = |needle: &str| {
+                        els.iter()
+                            .find(|e| e.text.as_deref() == Some(needle))
+                            .unwrap_or_else(|| panic!("missing line {needle:?}"))
+                            .text_color
+                            .expect("line text_color")
+                    };
+
+                    let add_fill = row_fill("l3");
+                    let del_fill = row_fill("l2");
+                    assert_eq!(add_fill.a, 1.0, "dark={dark} hc={hc} {variant}: add row must be opaque");
+                    assert_eq!(del_fill.a, 1.0, "dark={dark} hc={hc} {variant}: del row must be opaque");
+
+                    for (line_label, needle, bg) in [
+                        ("hunk", "@@ -1,2 +1,2 @@", block_fill),
+                        ("context", " context line", block_fill),
+                        ("removed", "-let old_val = 1; // comment", del_fill),
+                        ("added", "+let new_val = 2; // comment", add_fill),
+                    ] {
+                        let fg = text_color(needle);
+                        assert_eq!(fg.a, 1.0, "dark={dark} hc={hc} {variant} {line_label}: fg opaque");
+                        let ratio = contrast(fg, bg);
+                        assert!(
+                            ratio >= floor,
+                            "dark={dark} hc={hc} {variant} {line_label}: contrast {ratio} < {floor}",
+                        );
+                    }
+                }
+            }
+        }
+
+        // Toggling increased_contrast updates MarkdownStyle hash even when diff fills are overridden.
+        let hasher = RandomState::new();
+        let add = hex("#103020").unwrap();
+        let del = hex("#301018").unwrap();
+        let s_norm = MarkdownStyle::from_kit(&Kit::neutral(true)).diff(add, del);
+        let s_hc = MarkdownStyle::from_kit(&Kit::neutral(true).increased_contrast()).diff(add, del);
+        assert_ne!(hasher.hash_one(&s_norm), hasher.hash_one(&s_hc));
     }
 }

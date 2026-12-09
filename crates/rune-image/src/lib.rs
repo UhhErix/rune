@@ -20,9 +20,9 @@ mod freedesktop_tests;
 mod from_url;
 #[cfg(feature = "svg")]
 mod gzip;
-#[cfg_attr(not(any(test, target_arch = "wasm32", feature = "svg")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
 mod header;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod icc;
 #[cfg(test)]
 mod icc_tests;
@@ -47,17 +47,18 @@ mod svg;
 #[cfg(test)]
 mod tests;
 
+pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
 pub use cache::ImageCache;
 pub use cache::RgbaError;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 #[doc(hidden)]
 pub use decode::encode_png;
 pub use decode::png_rgba_bytes;
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 pub use decode::png_rgba8;
 pub use freedesktop::themed_icon_rgba;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub use from_url::font_file;
 pub use image::Image;
@@ -71,18 +72,26 @@ pub use place::Align;
 pub use place::ImageFilter;
 pub use place::PixelsWrap;
 pub use place::SurfaceFit;
+pub use place::SurfacePlace;
 pub use qr::EcLevel;
 pub use qr::QrCode;
 pub use qr::QrError;
 #[doc(hidden)]
 pub use readback::CopyPixels;
+pub use readback::FrameRgba;
+pub use svg::sanitize::SanitizedSvg;
+pub use svg::sanitize::SvgDiagnostic;
+pub use svg::sanitize::SvgDiagnosticKind;
+pub use svg::sanitize::SvgLimits;
+pub use svg::sanitize::admit_icon_svg;
+pub use svg::sanitize::sanitize_svg;
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
 
 // Sibling modules and the crate's tests still reach these through the crate root.
 pub(crate) use decode::icon_pixels;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use decode::read_regular_file;
 #[cfg(test)]
 pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted};
@@ -115,6 +124,8 @@ pub enum ColorGamut {
     Srgb,
     /// Apple Display P3 primaries with the sRGB transfer curve (D65 white point).
     DisplayP3,
+    /// ITU-R BT.2020 (Rec. 2020) primaries (D65 white point).
+    Bt2020,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

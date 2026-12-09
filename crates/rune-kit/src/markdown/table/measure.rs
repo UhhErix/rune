@@ -96,24 +96,27 @@ pub(in crate::markdown) fn auto_layout(natural: &[f32], fit: &[f32], avail: f32,
     }
 }
 
-fn rest_table_caches() {
-    WIDTHS.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
-    ROW_WIDTHS.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
+struct TableMetricCaches {
+    widths: Budget<(u64, u64), Rc<Columns>>,
+    row_widths: Budget<(u64, u64), Rc<RowWidths>>,
 }
 
-thread_local! {
-    static WIDTHS: RefCell<Budget<(u64, u64), Rc<Columns>>> = {
-        rune::register_thread_rest_hook(rest_table_caches);
-        RefCell::new(Budget::new(WIDTHS_BYTES))
-    };
-    static ROW_WIDTHS: RefCell<Budget<(u64, u64), Rc<RowWidths>>> = {
-        rune::register_thread_rest_hook(rest_table_caches);
-        RefCell::new(Budget::new(ROW_WIDTHS_BYTES))
-    };
+impl TableMetricCaches {
+    fn new() -> Self {
+        Self {
+            widths: Budget::per_runtime_with_gauge(WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE),
+            row_widths: Budget::per_runtime_with_gauge(ROW_WIDTHS_BYTES, &super::super::cache::MARKDOWN_GAUGE),
+        }
+    }
+
+    fn rest(&mut self, commit_gen: u64) {
+        self.widths.rest_at(commit_gen);
+        self.row_widths.rest_at(commit_gen);
+    }
+}
+
+fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
+    rune::runtime_slot(TableMetricCaches::new, Some(TableMetricCaches::rest))
 }
 
 fn font_key(f: TextStyle) -> (u32, u32, u32, u32, String) {
@@ -135,6 +138,8 @@ impl Renderer<'_> {
             self.s.inline_code_weight.to_bits(),
             self.s.inline_code_pad.to_bits(),
             self.s.strong_weight.to_bits(),
+            self.s.shortcut_keycaps,
+            self.s.body.family,
         );
         let head_fkey = font_key(head);
         let body_fkey = font_key(body);
@@ -156,13 +161,14 @@ impl Renderer<'_> {
         )
             .hash(&mut kh);
         let key = kh.finish128();
-        if let Some(hit) = WIDTHS.with_borrow_mut(|c| c.get(&key).cloned()).filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n) {
+        let caches = table_caches_slot();
+        if let Some(hit) = caches.borrow_mut().widths.get(&key).cloned().filter(|h| h.natural.len() == n && h.min.len() == n && h.fit.len() == n) {
             return hit;
         }
         // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
         // the cached widths of every unchanged row.
         let measure_row = |cells: &[Inline], rkey: (u64, u64), font: TextStyle| -> Rc<RowWidths> {
-            if let Some(hit) = ROW_WIDTHS.with_borrow_mut(|c| c.get(&rkey).cloned()).filter(|h| h.natural.len() == n && h.fit.len() == n) {
+            if let Some(hit) = caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n) {
                 return hit;
             }
             let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
@@ -171,21 +177,28 @@ impl Renderer<'_> {
                     continue;
                 }
                 let resolved = self.resolve_links(inl);
-                let spans = self.spans_resolved(&resolved, font);
+                let shortcuts = self.shortcut_hits(&resolved);
+                let (spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, font);
                 // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
                 // its column's natural width never wraps its last word.
-                let (min, max) = self.emoji_content_widths(inl, font, rune::text::content_widths(&inl.text, &spans, font));
+                let raw_widths = if span_styles.is_empty() {
+                    rune::text::content_widths(&inl.text, &spans, font)
+                } else {
+                    rune::text::content_widths_styled(&inl.text, &spans, &span_styles, font, rune::text::RichLayoutOptions::default())
+                };
+                let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
+                let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
                 // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
                 // `content_widths` already counts it; only a streaming open code span whose
                 // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
                 let in_link = |a: usize, b: usize| resolved.links.iter().any(|l| l.0 <= a && b <= l.1);
-                let open_end = resolved.spans.iter().any(|c| c.2 == Style::Code && c.1 >= resolved.text.len() && !in_link(c.0, c.1));
+                let open_end = resolved.spans.iter().any(|c| { let (a, b) = (c.0 as usize, c.1 as usize); c.2 == Style::Code && b >= resolved.text.len() && !in_link(a, b) && !shortcuts.iter().any(|h| h.code_range == (a..b)) });
                 let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
                 natural[j] = max + pad + 0.01;
                 fit[j] = min + pad + 0.01;
             }
             let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
-            ROW_WIDTHS.with_borrow_mut(|c| c.insert(rkey, rw.clone(), 8 * n + 48));
+            caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
             rw
         };
         let fold_rows = |lines: &[((u64, u64), &[Inline])], font: TextStyle| {
@@ -216,7 +229,7 @@ impl Renderer<'_> {
                 .collect()
         };
         let cols = Rc::new(Columns { natural: padded(&head_natural, &body_natural), min: padded(&head_min, &body_min), fit: padded(&head_fit, &body_fit) });
-        WIDTHS.with_borrow_mut(|c| c.insert(key, cols.clone(), 12 * n + 64));
+        caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
         cols
     }
 }

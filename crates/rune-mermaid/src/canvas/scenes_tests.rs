@@ -1,12 +1,12 @@
 use super::*;
 
 fn reset() {
-    SCENES.with_borrow_mut(|c| *c = Cache::default());
+    *scenes_slot().borrow_mut() = Cache::default();
     BUILDS.set(0);
 }
 
 fn kept(src: &str, style: &DiagramStyle) -> bool {
-    SCENES.with_borrow(|c| c.contains(&Lookup::new(src, style, None, true)))
+    scenes_slot().borrow().contains(&Lookup::new(src, style, None, true))
 }
 
 fn none() -> Built {
@@ -42,7 +42,7 @@ fn a_line_longer_than_the_cache_keeps_the_line_before_and_builds_once_per_token(
     assert!(counts.iter().all(|&n| n == 1), "each token builds its own string once, held to the line before: {counts:?}");
     // The first line, the second, and the string asked for last: each shorter string of the
     // third line went as the next one replaced it.
-    assert_eq!(SCENES.with_borrow(Cache::len), 3);
+    assert_eq!(scenes_slot().borrow().len(), 3);
     assert!(!kept(&src[..src.len() - token(TOKENS - 1).len()], &style), "an outgrown string is dropped");
 }
 
@@ -119,7 +119,8 @@ fn only_the_same_growing_source_on_the_same_line_is_outgrown() {
 fn entries_and_bytes_stay_within_their_caps_least_recently_used_first() {
     let style = DiagramStyle::neutral(true);
     let srcs: Vec<String> = (0..CACHE_LEN * 3).map(|i| format!("graph TD\n  N{i}")).collect();
-    let key = |i: usize| Lookup::new(&srcs[i], &style, None, false);
+    let epoch = rune::text::font_epoch();
+    let key = |i: usize| Lookup::with_epoch(&srcs[i], &style, None, false, epoch);
     let mut c = Cache::default();
     for i in 0..srcs.len() {
         c.insert(&key(i), none());
@@ -207,4 +208,108 @@ fn settled_epoch_allows_unchanged_and_cold_init_only() {
     assert_eq!(settled_epoch(1, 2), None);
     assert_eq!(settled_epoch(0, 2), None);
     assert_eq!(settled_epoch(1 << 63, (1 << 63) + 1), None);
+}
+
+#[test]
+fn stale_scenes_evict_by_commit_age_on_insert() {
+    let _fonts = rune::text::with_families("Inter", "ui-monospace");
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    let mut commit = || {
+        rt.invalidate();
+        rt.frame(0.01);
+    };
+    let style = DiagramStyle::neutral(true);
+    let old_k = Lookup::new("graph TD\n  Old", &style, None, false);
+    let warm_k = Lookup::new("graph TD\n  Warm", &style, None, false);
+    let bump_k = Lookup::new("graph TD\n  Bump", &style, None, false);
+    let fresh_k = Lookup::new("graph TD\n  Fresh", &style, None, false);
+
+    commit();
+    let mut c = Cache::default();
+    // Stay at or below half budget: stale entries remain warm until pressure passes CACHE_BYTES / 2.
+    c.insert_sized(&old_k, none(), CACHE_BYTES / 4);
+    c.insert_sized(&warm_k, none(), CACHE_BYTES / 4);
+    for step in 0..=STALE_COMMITS {
+        commit();
+        if step == STALE_COMMITS / 2 {
+            assert!(c.get(&warm_k).is_some());
+        }
+    }
+    c.insert_sized(&bump_k, none(), 64);
+    assert!(c.contains(&old_k), "below half budget, stale scene is kept");
+    assert!(c.bytes() > CACHE_BYTES / 2);
+
+    // Once above half budget, the next insert sweeps entries older than STALE_COMMITS.
+    c.insert_sized(&fresh_k, none(), 64);
+    assert!(!c.contains(&old_k), "scene unused past STALE_COMMITS is evicted above half budget");
+    assert!(c.contains(&warm_k), "recently used scene stays cached");
+    assert!(c.contains(&bump_k));
+    assert!(c.contains(&fresh_k));
+}
+
+#[test]
+fn scenes_slot_isolates_rests_and_drops_per_runtime() {
+    use std::cell::RefCell;
+    use std::rc::{Rc, Weak};
+
+    struct SceneApp {
+        src: &'static str,
+        draw: bool,
+        style: DiagramStyle,
+        out: Rc<RefCell<Option<Weak<RefCell<Cache>>>>>,
+    }
+
+    fn scene_view(s: &SceneApp, _: &mut rune::Cx<SceneApp>) -> rune::El {
+        let slot = scenes_slot();
+        *s.out.borrow_mut() = Some(Rc::downgrade(&slot));
+        if s.draw {
+            drop(growing(s.src, &s.style, None));
+        }
+        rune::el()
+    }
+
+    std::thread::spawn(|| {
+        let style = DiagramStyle::neutral(true);
+        let slot_a: Rc<RefCell<Option<Weak<RefCell<Cache>>>>> = Rc::new(RefCell::new(None));
+        let slot_b: Rc<RefCell<Option<Weak<RefCell<Cache>>>>> = Rc::new(RefCell::new(None));
+
+        let mut rt_a = rune::Runtime::new(
+            SceneApp { src: "flowchart LR\n  A --> B", draw: true, style, out: Rc::clone(&slot_a) },
+            scene_view,
+            (100.0, 100.0),
+            rune::Env::new(true, 1.0),
+        );
+        let mut rt_b = rune::Runtime::new(
+            SceneApp { src: "flowchart LR\n  X --> Y", draw: true, style, out: Rc::clone(&slot_b) },
+            scene_view,
+            (100.0, 100.0),
+            rune::Env::new(true, 1.0),
+        );
+
+        rt_a.frame(0.0);
+        rt_b.frame(0.0);
+        let wa = slot_a.borrow().clone().unwrap();
+        let wb = slot_b.borrow().clone().unwrap();
+        assert!(!Rc::ptr_eq(&wa.upgrade().unwrap(), &wb.upgrade().unwrap()));
+        assert!(wa.upgrade().unwrap().borrow().len() > 0);
+        assert!(wb.upgrade().unwrap().borrow().len() > 0);
+
+        // Advance rt_b without drawing a diagram and rest it; rt_a's scene cache stays intact.
+        rt_b.update(|s, _| s.draw = false);
+        rt_b.frame(0.0);
+        rt_b.rest();
+        assert_eq!(wb.upgrade().unwrap().borrow().len(), 0);
+        assert!(
+            wa.upgrade().unwrap().borrow().len() > 0,
+            "resting rt_b must not clear rt_a's Mermaid scenes"
+        );
+
+        // Dropping rt_a releases its scene cache immediately.
+        drop(rt_a);
+        assert!(wa.upgrade().is_none(), "rt_a's SCENES slot must drop with Runtime");
+        drop(rt_b);
+        assert!(wb.upgrade().is_none(), "rt_b's SCENES slot must drop with Runtime");
+    })
+    .join()
+    .unwrap();
 }

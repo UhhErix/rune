@@ -11,7 +11,12 @@ pub const CLOSE_KEY: &str = "image-preview-close";
 pub const KEY: &str = "image-preview";
 
 /// Points between the window's top and bottom edges and the body the preview lays out in.
-pub(super) const BAND: f32 = 44.0;
+const BAND: f32 = 44.0;
+/// [`BAND`] grown by as much as the controls bar's tallest control grows with the kit's text
+/// scale (its small button or its icon buttons), so the bar stays clear of the body.
+pub(crate) fn band(k: &Kit) -> f32 {
+    BAND + (k.text_size(24.0) - 24.0).max(k.icon_slot(crate::ControlSize::Regular, 0.0))
+}
 /// The body's padding and the controls row's bottom inset.
 pub(super) const PAD: f32 = 12.0;
 /// Points between the centred controls pill and its `leading` / `trailing` flanking elements.
@@ -71,7 +76,10 @@ impl ControlsConfig {
             .center_y()
             .radius(8.0)
             .fill(fill)
-            .on_press_tx_any(|_| {});
+            // Primary hit target without a press handler: stops clicks on the pill background,
+            // gaps, and divider from dismissing the preview backdrop while keeping the bar a plain
+            // non-focusable `group` (never an unnamed `button` with a spurious click action).
+            .no_window_drag();
         if let Some(t) = self.controls {
             bar = bar.transition(t);
         }
@@ -97,8 +105,8 @@ impl ControlsConfig {
                 )
                 .build(k)
                 .key("image-preview-zoom-level")
-                // Three tabular digits, so the bar holds still as the level passes 100%.
-                .min_w(58.0);
+                // Three tabular digits + '%' and Small's 9 pt padding on each side.
+                .min_w(k.text_size(68.0));
             bar = bar
                 .child(
                     bind.zoom_out(IconButton::new(glyphs[0]).variant(IconButtonVariant::Ghost).label(out))
@@ -111,7 +119,7 @@ impl ControlsConfig {
                         .build(k)
                         .key("image-preview-zoom-in"),
                 )
-                .child(el().key("image-preview-divider").size(1.0, 16.0).mx(2.0).fill(k.c.border_base));
+                .child(el().key("image-preview-divider").size(1.0, k.text_size(16.0)).mx(2.0).fill(k.c.border_base));
         }
 
         bar = bar.child(
@@ -127,8 +135,9 @@ impl ControlsConfig {
                 }
                 // Tight press-stopper wrapper: keeps presses on static badges (like a counter)
                 // from falling through to the preview backdrop without overwriting any `on_press`
-                // the caller attached to `e`.
-                el().on_press_tx_any(|_| {}).child(e)
+                // the caller attached to `e` and without exposing an unnamed wrapper `button` in
+                // the accessibility tree.
+                el().no_window_drag().child(e)
             })
         };
         let leading = flank(self.leading);

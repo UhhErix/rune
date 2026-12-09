@@ -1,8 +1,8 @@
 //! Button and IconButton (`@opencode/ui` actions/button, actions/icon-button).
 
-use rune::{Color, El, Icon, TextStyle, Tx, icon, row, text};
+use rune::{Color, El, Icon, IntoPressHandler, TextStyle, icon, row, text};
 
-use crate::{Acts, ControlSize, Kit, RollingText, State};
+use crate::{Acts, ControlSize, Kit, RollingText, State, headless};
 
 /// The older button sizes. A `Button` is 24, 28 or 32 points tall and an `IconButton` 20, 24
 /// or 28. For a `Button`, `Small` is `ControlSize::Regular`, `Normal` is `ControlSize::Large`
@@ -164,15 +164,7 @@ enum Label {
     Custom(Box<dyn FnOnce(TextStyle, Color) -> El>),
 }
 
-/// An accelerator as a menu shows it, the same key on every layout; any other text as given.
-pub(crate) fn format_shortcut(s: &str) -> String {
-    let s = s.trim();
-    if let Ok(sc) = s.parse::<rune::Shortcut>() {
-        sc.menu_keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" })
-    } else {
-        s.to_owned()
-    }
-}
+pub(crate) use rune_headless::format_shortcut;
 
 pub(crate) fn compose_help(help: Option<&str>, label: Option<&str>, shortcut: Option<&str>) -> Option<String> {
     let sc = shortcut.map(format_shortcut).filter(|s| !s.is_empty());
@@ -203,16 +195,51 @@ pub struct Button {
     acts: Acts,
 }
 
-/// What assistive technology reads for a button besides its label: its tooltip text as the
-/// description, its shortcut, and whether the menu or popover it opens is open.
-fn describe(e: El, help: Option<&str>, shortcut: Option<&str>, expanded: Option<bool>) -> El {
-    let mut e = e.description(help.unwrap_or_default());
-    if let Some(s) = shortcut.map(format_shortcut).filter(|s| !s.is_empty()) {
-        e = e.shortcut_hint(s);
-    }
-    match expanded {
-        Some(open) => e.expanded(open),
-        None => e,
+/// Shared accessibility, focusability, keyboard activation, and disabled-safe handler wiring
+/// delegated to [`headless::Toggle`] (for plain toggle buttons) and [`headless::Button`]. Styled
+/// buttons leave `press_on_return(false)` so `Return` stays routed to `El::default_button` unless
+/// the window opts into `Cx::press_on_return` or the caller chains `.press_on_return()`.
+struct HeadlessButton<'a> {
+    label: Option<String>,
+    description: Option<&'a str>,
+    shortcut: Option<&'a str>,
+    expanded: Option<bool>,
+    pressed: Option<bool>,
+    disabled: bool,
+    acts: Acts,
+}
+
+impl HeadlessButton<'_> {
+    fn apply(self, content: El) -> El {
+        if let (Some(on), None, None) = (self.pressed, self.expanded, self.shortcut) {
+            let mut toggle = headless::Toggle::new(on, content)
+                .description(self.description.unwrap_or_default())
+                .disabled(self.disabled)
+                .press_on_return(false)
+                .with_acts(self.acts);
+            if let Some(label) = self.label {
+                toggle = toggle.label(label);
+            }
+            return toggle.build();
+        }
+        let mut btn = headless::Button::new(content)
+            .description(self.description.unwrap_or_default())
+            .disabled(self.disabled)
+            .press_on_return(false)
+            .with_acts(self.acts);
+        if let Some(label) = self.label {
+            btn = btn.label(label);
+        }
+        if let Some(shortcut) = self.shortcut {
+            btn = btn.shortcut(shortcut);
+        }
+        if let Some(open) = self.expanded {
+            btn = btn.expanded(open);
+        }
+        if let Some(on) = self.pressed {
+            btn = btn.pressed(on);
+        }
+        btn.build()
     }
 }
 
@@ -341,21 +368,17 @@ impl Button {
         self.show_shortcut = true;
         self
     }
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.acts.press_handler(handler.into_tx_handler());
         self
     }
 
     pub fn build(self, k: &Kit) -> El {
         #[allow(deprecated)]
         let (h, px, radius, icon_size, gap, control) = match self.size {
-            Size::Legacy(ButtonSize::Small) => (24.0, 9.0, k.radius.sm, 16.0, 6.0, None),
-            Size::Legacy(ButtonSize::Normal) => (28.0, 11.0, k.radius.md, 16.0, 6.0, None),
-            Size::Legacy(ButtonSize::Large) => (32.0, 15.0, k.radius.md, 16.0, 6.0, None),
+            Size::Legacy(ButtonSize::Small) => (k.text_size(24.0), 9.0, k.radius.sm, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Normal) => (k.text_size(28.0), 11.0, k.radius.md, k.text_size(16.0), 6.0, None),
+            Size::Legacy(ButtonSize::Large) => (k.text_size(32.0), 15.0, k.radius.md, k.text_size(16.0), 6.0, None),
             Size::Control(c) => {
                 let m = k.button_metrics(c);
                 (m.height, m.padding_x, m.radius, m.icon, if c == ControlSize::Mini { 4.0 } else { 6.0 }, Some(c))
@@ -378,7 +401,7 @@ impl Button {
         let small = if self.variant == ButtonVariant::GhostMuted { k.ty.small } else { k.ty.small_medium };
         match control {
             Some(ControlSize::Small) => font = small,
-            Some(ControlSize::Mini) => font = TextStyle { size: 9.0, ..small },
+            Some(ControlSize::Mini) => font = TextStyle { size: k.text_size(9.0), ..small },
             _ => {}
         }
         let (ink, icon_c) = (s.ink, s.icon);
@@ -386,13 +409,9 @@ impl Button {
         let interactive = self.variant != ButtonVariant::Loading;
         let enabled = self.state != State::Disabled && interactive;
         let tip = compose_help(self.help.as_deref(), Some(&self.label), self.shortcut.as_deref());
-        let mut e = row().role("button").label(self.label.clone()).h(h).px(px).gap(gap).center().radius(radius);
+        let mut e = row().h(h).px(px).gap(gap).center().radius(radius);
         if let Some(t) = tip {
             e = e.help(t);
-        }
-        e = describe(e, self.help.as_deref(), self.shortcut.as_deref(), self.expanded);
-        if let Some(on) = self.pressed {
-            e = e.checked(on);
         }
         e = paint(k, e, s, self.state, interactive);
         // The label says what the icon and text inside show: they stay out of the tree.
@@ -407,6 +426,7 @@ impl Button {
             if rolling { ic = ic.width_leads(); }
             e = e.child(ic);
         }
+        let a11y_label = self.label.clone();
         e = match self.look {
             Label::Text => {
                 let mut e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
@@ -429,7 +449,16 @@ impl Button {
             e = e.child(trail);
         }
         e = k.disabled_dim_alpha(e, self.state == State::Disabled, disabled_alpha);
-        self.acts.apply(e.disabled(!enabled), enabled)
+        HeadlessButton {
+            label: Some(a11y_label),
+            description: self.help.as_deref(),
+            shortcut: self.shortcut.as_deref(),
+            expanded: self.expanded,
+            pressed: self.pressed,
+            disabled: !enabled,
+            acts: self.acts,
+        }
+        .apply(e)
     }
 }
 
@@ -441,21 +470,28 @@ pub enum IconButtonVariant {
     /// `c.danger.fg` glyph; hover, press and disabled opacity match [`Self::Ghost`].
     Danger,
     /// Ghost at rest (transparent surface, `c.icon_muted` glyph, no border), switching to
-    /// `c.danger.bg` fill and (for [`IconButton::new`] icon glyphs) `c.danger.fg` on hover and
-    /// press (`over(c.pressed, c.danger.bg)` while pressed). Custom [`IconButton::from_el`]
-    /// elements keep their own colours while getting the danger hover and press surface fills.
-    /// Active (`expanded(true)` / `pressed(true)`) and disabled states match [`Self::Ghost`].
+    /// `c.danger.bg` fill and (for [`IconButton::new`] icon glyphs and [`IconButton::from_el_with`]
+    /// custom elements) `c.danger.fg` on hover and press (`over(c.pressed, c.danger.bg)` while
+    /// pressed). Fixed [`IconButton::from_el`] elements keep their own colours while getting the
+    /// danger hover and press surface fills. Active (`expanded(true)` / `pressed(true)`) and
+    /// disabled states match [`Self::Ghost`].
     GhostDanger,
     Contrast,
     Submit,
     Ghost,
+    /// Transparent at rest with a `c.icon_muted` glyph; brightens to `c.icon_base` on hover
+    /// (when the theme defines a non-transparent `c.hover` overlay), press, and active
+    /// (`expanded(true)` / `pressed(true)`) states. Fixed [`IconButton::from_el`] elements keep
+    /// their own colours.
     GhostMuted,
 }
 
-/// What an [`IconButton`] draws at its centre: a static vector [`Icon`] or a caller-supplied [`El`].
+/// What an [`IconButton`] draws at its centre: a static vector [`Icon`], a fixed
+/// caller-supplied [`El`], or a closure producing an [`El`] from the resolved icon ink colour.
 enum IconGlyph {
     Icon(&'static Icon),
     El(El),
+    ElWith(Box<dyn FnMut(Color) -> El>),
 }
 
 /// A square icon-only button: `IconButton::new(&icons::PLUS).build(&kit)` or
@@ -498,11 +534,40 @@ impl IconButton {
     /// Square button carrying a custom glyph element (e.g. a rasterized icon via
     /// [`El::pixels`], a brand logo, or a colour swatch) with standard `IconButton` sizing,
     /// elevation, hover/press surface washes, focus ring, and disabled opacity. The element keeps
-    /// its own colours (variant glyph tinting, including [`IconButtonVariant::GhostDanger`]'s
-    /// hover and press glyph tint, applies only to [`Self::new`] icon glyphs) and is hidden from
-    /// assistive technology; name the button with [`Self::label`] or [`Self::help`].
+    /// its own colours (use [`Self::from_el_with`] to tint a custom element with the variant's
+    /// resolved icon ink, including [`IconButtonVariant::GhostDanger`]'s hover and press tint) and
+    /// is hidden from assistive technology; name the button with [`Self::label`] or [`Self::help`].
     pub fn from_el(e: El) -> IconButton {
         Self::with_glyph(IconGlyph::El(e))
+    }
+    /// Square button whose custom glyph element is built from the variant's resolved icon ink
+    /// colour (e.g. an [`El::pixels`] alpha mask with [`El::pixels_tint`], a colour-keyed cached
+    /// SVG raster, or a custom vector shape).
+    ///
+    /// For live (`State::Rest`, inactive) [`IconButtonVariant::GhostDanger`] when the rest ink
+    /// (`c.icon_muted`) differs from `c.danger.fg`, `f` is invoked twice — first with the rest ink
+    /// and then with `c.danger.fg` — and both layers are centred and cross-faded inside the
+    /// button's own pointer hover group so hovering an enclosing `.hover_group()` row or moving
+    /// keyboard focus onto the button does not tint it prematurely. For every other variant,
+    /// forced state (`Hover`, `Pressed`, `Focus`, `Disabled`), active (`expanded(true)` /
+    /// `pressed(true)`) toggle, or theme where both inks match, `f` is invoked once with that
+    /// state's resolved ink. The returned element(s) are hidden from assistive technology; name
+    /// the button with [`Self::label`] or [`Self::help`].
+    ///
+    /// ```
+    /// # use rune::{Pixels, el};
+    /// # use rune_kit::{IconButton, IconButtonVariant, Kit};
+    /// # let k = Kit::neutral(true);
+    /// let mask = Pixels::from_rgba(2, 2, vec![255; 16]);
+    /// let _button = IconButton::from_el_with(move |ink| {
+    ///     el().size(16.0, 16.0).pixels(&mask).pixels_tint(ink)
+    /// })
+    /// .variant(IconButtonVariant::GhostDanger)
+    /// .label("Delete")
+    /// .build(&k);
+    /// ```
+    pub fn from_el_with(f: impl FnMut(Color) -> El + 'static) -> IconButton {
+        Self::with_glyph(IconGlyph::ElWith(Box::new(f)))
     }
     pub fn variant(mut self, v: IconButtonVariant) -> Self {
         self.variant = v;
@@ -550,12 +615,8 @@ impl IconButton {
         self.shortcut = Some(s.into());
         self
     }
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.acts.press_handler(handler.into_tx_handler());
         self
     }
 
@@ -596,7 +657,10 @@ impl IconButton {
                 s
             }
         };
-        if self.state == State::Pressed && self.variant == IconButtonVariant::GhostMuted {
+        let has_hover_fill = s.hover.a > 0.0;
+        if self.variant == IconButtonVariant::GhostMuted
+            && (self.state == State::Pressed || (self.state == State::Hover && has_hover_fill))
+        {
             s.icon = k.c.icon_base;
         }
         if matches!(self.state, State::Hover | State::Pressed) && self.variant == IconButtonVariant::GhostDanger {
@@ -619,42 +683,80 @@ impl IconButton {
         let disabled_alpha = s.disabled_opacity;
         let enabled = self.state != State::Disabled;
         let tip = compose_help(self.help.as_deref(), self.label.as_deref(), self.shortcut.as_deref());
-        let mut e = row().role("button").size(side, side).center().radius(radius);
         // A help text that names the button isn't read twice as its description.
-        let description = self.label.is_some().then_some(self.help.as_deref()).flatten();
-        e = describe(e, description, self.shortcut.as_deref(), self.expanded);
-        if let Some(on) = self.pressed {
-            e = e.checked(on);
-        }
-        if let Some(l) = self.label.or(self.help) {
-            e = e.label(l);
-        }
+        let description = self.label.is_some().then(|| self.help.clone()).flatten();
+        let a11y_label = self.label.or(self.help);
+        let mut e = row().size(side, side).center().radius(radius);
         if let Some(t) = tip {
             e = e.help(t);
         }
-        let danger_icon_live = self.variant == IconButtonVariant::GhostDanger
-            && self.state == State::Rest
-            && matches!(self.glyph, IconGlyph::Icon(_));
+        let live_inactive = self.state == State::Rest && !active;
+        let danger_live = self.variant == IconButtonVariant::GhostDanger && live_inactive;
+        let muted_live =
+            self.variant == IconButtonVariant::GhostMuted && live_inactive && has_hover_fill;
+        let icon_hover_ink = match self.glyph {
+            IconGlyph::Icon(_) if danger_live => Some(k.c.danger.fg),
+            IconGlyph::Icon(_) if muted_live && ink != k.c.icon_base => Some(k.c.icon_base),
+            _ => None,
+        };
+        let danger_custom_live =
+            danger_live && ink != k.c.danger.fg && matches!(self.glyph, IconGlyph::ElWith(_));
         e = paint(k, e, s, self.state, true);
-        if danger_icon_live {
-            e = e.press_color(k.c.danger.fg);
+        if let Some(hi) = icon_hover_ink {
+            e = e.hover_group_pointer().press_color(hi);
+        } else if danger_custom_live {
+            e = e.hover_group_pointer();
         }
-        let child = match self.glyph {
+        e = match self.glyph {
             IconGlyph::Icon(i) => {
                 let mut ic = icon(i, glyph).key("icon").color(ink).a11y_hidden();
-                if danger_icon_live {
-                    ic = ic.group_color(k.c.danger.fg);
+                if let Some(hi) = icon_hover_ink {
+                    ic = ic.group_color(hi);
                 }
-                ic
+                e.child(ic)
             }
-            IconGlyph::El(el) => el.a11y_hidden(),
+            IconGlyph::El(el) => e.child(el.a11y_hidden()),
+            IconGlyph::ElWith(mut f) if danger_custom_live => {
+                let rest_layer = row()
+                    .key("glyph-rest")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .center()
+                    .group_opacity(1.0, 0.0)
+                    .a11y_hidden()
+                    .child(f(ink));
+                let hover_layer = row()
+                    .key("glyph-hover")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .center()
+                    .group_opacity(0.0, 1.0)
+                    .a11y_hidden()
+                    .child(f(k.c.danger.fg));
+                e.child(rest_layer).child(hover_layer)
+            }
+            IconGlyph::ElWith(mut f) => e.child(f(ink).a11y_hidden()),
         };
-        e = e.child(child);
         e = k.disabled_dim_alpha(e, self.state == State::Disabled, disabled_alpha);
-        self.acts.apply(e.disabled(!enabled), enabled)
+        HeadlessButton {
+            label: a11y_label,
+            description: description.as_deref(),
+            shortcut: self.shortcut.as_deref(),
+            expanded: self.expanded,
+            pressed: self.pressed,
+            disabled: !enabled,
+            acts: self.acts,
+        }
+        .apply(e)
     }
 }
 
 #[cfg(test)]
 #[path = "actions_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "actions_parity_tests.rs"]
+mod parity_tests;
+
+#[cfg(test)]
+#[path = "actions_ghost_hover_tests.rs"]
+mod ghost_hover_tests;

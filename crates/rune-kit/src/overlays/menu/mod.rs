@@ -10,10 +10,17 @@ use std::any::Any;
 use std::rc::Rc;
 use std::time::Duration;
 
+mod access_key;
+#[cfg(test)]
+mod access_key_tests;
+#[cfg(test)]
+mod hover_tests;
 mod item;
 mod menubar;
 #[cfg(test)]
 mod menubar_tests;
+#[cfg(test)]
+mod press_tests;
 #[cfg(test)]
 mod tests;
 
@@ -25,7 +32,7 @@ use rune::{Color, El, Key, KeyEvent, PointerPress, Tx, col, el, row, text};
 
 use super::overlay::{Modal, Placement, anchor_trigger, dismissal_tx, push_anchored_modal, scrim_key, trigger_key};
 use super::popover::fit_scroll_bar;
-use crate::Kit;
+use crate::{Kit, headless};
 
 /// A menu at a secondary-press position. Store the point from `El::on_secondary_press`
 /// in app state; clear it in `on_close` and item callbacks. Uses Menu's flipping anchor.
@@ -46,11 +53,10 @@ type AnyState = dyn Any + 'static;
 type SetOpen = Rc<dyn Fn(&mut AnyState, bool)>;
 type HoverFn = Rc<dyn Fn(&mut AnyState, bool, &mut Tx)>;
 type KeyFn = Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool>;
+type PressFn = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
 type Bind<F> = Rc<dyn Fn(El, F) -> El>;
 /// Closers of every controlled submenu open in a menu, its nested submenus' included.
 type Closers = Rc<[SetOpen]>;
-/// An item's select handler, attached once the menu knows which submenus to close with it.
-type Select = Box<dyn FnOnce(El, Closers) -> El>;
 /// `Menu::on_close`'s dismissal, built once the menu knows which submenus to close with it.
 type Dismiss = Box<dyn FnOnce(Closers) -> (El, Modal)>;
 
@@ -59,6 +65,19 @@ fn close_submenus(closers: &[SetOpen], s: &mut AnyState) {
     for close in closers {
         close(&mut *s, false);
     }
+}
+
+/// Closes every open controlled sibling submenu whose entry index differs from `keep`.
+/// Returns whether at least one sibling closer ran.
+fn close_other_submenus(closers: &[(usize, SetOpen)], keep: usize, s: &mut AnyState) -> bool {
+    let mut changed = false;
+    for (i, close) in closers {
+        if *i != keep {
+            close(&mut *s, false);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Collects the closers of `entries`' open controlled submenus and of submenus open inside them.
@@ -76,13 +95,14 @@ fn open_submenus(entries: &[MenuEntry], out: &mut Vec<SetOpen>) {
 }
 
 /// A submenu's open callback ([`MenuItem::on_submenu`]) with the app's state type erased, and
-/// binders that attach state-typed hover and key handlers, so a menu can wire its rows without
-/// being generic over the app.
+/// binders that attach state-typed hover, key and press handlers, so a menu can wire its rows
+/// without being generic over the app.
 #[derive(Clone)]
 struct SubToggle {
     set: SetOpen,
     hover: Bind<HoverFn>,
     key: Bind<KeyFn>,
+    press: Bind<PressFn>,
 }
 
 impl SubToggle {
@@ -94,7 +114,8 @@ impl SubToggle {
                 }
             }),
             hover: Rc::new(|e: El, h: HoverFn| e.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| h(s as &mut AnyState, inside, tx))),
-            key: Rc::new(|e: El, h: KeyFn| e.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))),
+            key: Rc::new(|e: El, h: KeyFn| e.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))),
+            press: Rc::new(|e: El, h: PressFn| e.on_press(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
         }
     }
 }
@@ -164,6 +185,10 @@ pub struct Menu {
     look: Look,
     /// Keys given to separators, by entry index; the rest are keyed `sep{index}`.
     sep_keys: Vec<(usize, String)>,
+    /// Element keyed here bounds where the open menu may go (`El::anchored_in`).
+    boundary: Option<String>,
+    /// Explicit override for access-key underline cues (`None` follows runtime keyboard cues).
+    pub(super) show_access_keys: Option<bool>,
 }
 
 /// A menu's own padding, separator spacing, inner border and backdrop; `None` keeps the theme's.
@@ -181,6 +206,7 @@ struct MenuStyle {
     standard: bool,
     look: Look,
     trailing_slots: u8,
+    show_cues: bool,
 }
 
 impl Menu {
@@ -205,6 +231,8 @@ impl Menu {
             secondary_repost: None,
             look: Look::default(),
             sep_keys: Vec::new(),
+            boundary: None,
+            show_access_keys: None,
         }
     }
     /// Accessible name for the open menu (`role="menu"`, ARIA `aria-label`), matching
@@ -370,6 +398,24 @@ impl Menu {
         self.at = Some((x, y));
         self
     }
+    /// Keeps the open menu inside the element keyed `key` (intersected with the window) when it
+    /// flips, aligns, clamps, and fits ([`El::anchored_in`](rune::El::anchored_in)) — for example
+    /// the safe area left free by system bars and an on-screen keyboard. Submenus are unchanged.
+    ///
+    /// Passing an empty string clears any previously configured boundary and returns to clamping
+    /// against the full window (matching [`PopupList::boundary`](crate::PopupList::boundary)).
+    /// Falls back to the window when no element with `key` is mounted.
+    ///
+    /// ```
+    /// use rune_kit::Menu;
+    ///
+    /// let _menu = Menu::new("actions").boundary("safe-area");
+    /// ```
+    pub fn boundary(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.boundary = (!key.is_empty()).then_some(key);
+        self
+    }
     /// Presses outside and Escape close the menu. While open it holds keyboard focus.
     pub fn on_close<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
         self.on_close_tx(move |s: &mut S, _: &mut Tx| f(s))
@@ -435,6 +481,14 @@ impl Menu {
         self.modal_wheel_outside = enabled;
         self
     }
+    /// Overrides whether items with [`MenuItem::access_key`] draw underlined mnemonic cues.
+    /// When unset (the default), follows the window's keyboard-cue state (active while Alt is
+    /// held, after Alt / F10 / `Alt+<key>` activation, or under Windows' `SPI_GETKEYBOARDCUES`).
+    /// Propagates to open submenus.
+    pub fn show_access_keys(mut self, show: bool) -> Self {
+        self.show_access_keys = Some(show);
+        self
+    }
     pub(super) fn with_anchor_rect(mut self, rect: [f32; 4]) -> Self {
         self.anchor_rect = Some(rect);
         self
@@ -454,13 +508,15 @@ impl Menu {
             (None, Some(max)) => (default_min.min(max), Some(max)),
             (None, None) => (default_min, None),
         };
-        let mut frame = col().key(format!("{}-menu", self.key)).role("menu").focus_group().min_w(min_w).items_stretch();
+        let mut frame = col().min_w(min_w).items_stretch();
         if let Some(max_w) = max_w {
             frame = frame.max_w(max_w);
         }
+        let mut h_menu = headless::Menu::new(&self.key).container(frame).emit_orientation(false);
         if let Some(label) = self.label {
-            frame = frame.label(label);
+            h_menu = h_menu.label(label);
         }
+        let frame = h_menu.build();
         let look = self.look;
         let mm = k.menu_metrics();
         let row_m = k.popup_row_metrics();
@@ -510,11 +566,20 @@ impl Menu {
             })
             .max()
             .unwrap_or(0);
+        let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
+        let mut mnemonics = Vec::new();
+        let mut mnemonic_bind: Option<Bind<KeyFn>> = None;
         for (i, entry) in self.entries.into_iter().enumerate() {
             list = list.child(match entry {
                 MenuEntry::Item(item) => {
+                    if let Some((target, key_bind)) = item.mnemonic_target(&self.key, i, tree) {
+                        if mnemonic_bind.is_none() {
+                            mnemonic_bind = key_bind;
+                        }
+                        mnemonics.push(target);
+                    }
                     let hover = bind.clone().map(|bind| RowHover { bind, index: i, close: open_closers.clone() });
-                    item.build(k, MenuStyle { standard, look, trailing_slots }, format!("{}-item{i}", self.key), hover, tree, layer)
+                    item.build(k, MenuStyle { standard, look, trailing_slots, show_cues }, format!("{}-item{i}", self.key), hover, tree, layer)
                 }
                 MenuEntry::Separator => {
                     let color = if standard { c.border_weak } else { c.border_muted };
@@ -535,28 +600,39 @@ impl Menu {
                 MenuEntry::Custom(e) => e,
             });
         }
-        frame.child(fit_scroll_bar(k, &self.key, list))
+        let frame = frame.child(fit_scroll_bar(k, &self.key, list));
+        access_key::wire_menu_mnemonics(frame, mnemonics, mnemonic_bind)
     }
 
-    pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {
+    fn trigger_el(&mut self) -> El {
         let anchor_key = trigger_key(&self.key);
         // A dropdown's trigger reads as open or closed; a context menu's is just where it opened.
         let open = self.open;
         let pointer = self.context || self.at.is_some();
-        let menu_key = format!("{}-menu", self.key);
-        let trigger = anchor_trigger(
-            anchor_key.clone(),
-            self.trigger.take().map(|t| {
-                if pointer {
-                    t
-                } else {
-                    t.expanded(open).has_popup(rune::HasPopup::Menu).controls(menu_key)
-                }
-            }),
-        );
+        let h_menu = headless::Menu::new(&self.key).open(open);
+        anchor_trigger(
+            anchor_key,
+            self.trigger.take().map(|t| if pointer { t } else { h_menu.wire_trigger(t) }),
+        )
+    }
+
+    /// Builds only the keyed trigger anchor (`{key}-trigger`) without mounting the menu surface or
+    /// any open submenus, for pairing with [`Self::build_overlay`] using the same `key` when the
+    /// trigger sits inside a clipped or `rune::memo` subtree and overlays mount at the window root
+    /// (matching [`crate::Combobox::build_trigger`]).
+    pub fn build_trigger(mut self, _k: &Kit) -> El {
+        self.trigger_el()
+    }
+
+    /// Pushes only the open menu's dismiss scrim, anchored surface (`{key}-menu`, anchored to
+    /// `{key}-trigger` unless positioned via [`Self::at`], with focus return), and any open
+    /// submenus into `layer`. Does nothing while closed. Pair with [`Self::build_trigger`] using
+    /// the same `key` (matching [`crate::Combobox::build_overlay`]).
+    pub fn build_overlay(mut self, k: &Kit, layer: &mut Vec<El>) {
         if !self.open {
-            return trigger;
+            return;
         }
+        let anchor_key = trigger_key(&self.key);
         let (placement, gutter, key) = match (self.anchor_rect, self.at) {
             (Some([x, y, w, h]), _) => {
                 let rect_key = format!("{}-anchor", self.key);
@@ -586,9 +662,20 @@ impl Menu {
         });
         let return_to = self.focus_return.take().unwrap_or(anchor_key);
         let wheel_outside = self.modal_wheel_outside;
+        let boundary = self.boundary.take();
         let surface = self.surface(k, &tree, &mut subs).focus_return(return_to);
         push_anchored_modal(k, layer, dismiss, surface, &key, placement, gutter, wheel_outside);
+        if let Some(boundary) = boundary
+            && let Some(surface) = layer.pop()
+        {
+            layer.push(surface.anchored_in(boundary));
+        }
         layer.extend(subs);
+    }
+
+    pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {
+        let trigger = self.trigger_el();
+        self.build_overlay(k, layer);
         trigger
     }
 }

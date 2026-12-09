@@ -108,7 +108,7 @@ impl PasswordInput {
         mut self,
         f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
     ) -> Self {
-        self.access = Some(Rc::new(edit_fn(move |s| f(downcast::<S>(s)))));
+        self.access = Some(Rc::new(edit_fn(move |s| Some(f(downcast::<S>(s))))));
         self
     }
 

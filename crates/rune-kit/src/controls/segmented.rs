@@ -1,10 +1,10 @@
 //! SegmentedControl (`@opencode/ui` navigation/segmented-control): equal segments over a layer
 //! with a sliding raised indicator.
 
-use rune::{El, Icon, Orientation, TextStyle, Tx, el, icon, row, text};
+use rune::{El, Icon, TextStyle, Tx, el, icon, row, text};
 
 use super::actions::{compose_help, format_shortcut};
-use crate::{Kit, State};
+use crate::{Acts, Kit, ScrollOverflow, State, headless};
 
 /// How wide the control is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,17 +54,18 @@ struct Segment {
     controls: Option<String>,
 }
 
-type Pick = Box<dyn Fn(usize) -> Box<dyn FnOnce(El) -> El>>;
+type Pick = Box<dyn Fn(usize, &mut Acts)>;
 
 /// The type segment labels are set in.
 fn label_font(k: &Kit) -> TextStyle {
-    TextStyle { line_height: 13.0, ..k.ty.ui }
+    TextStyle { line_height: k.text_size(13.0), ..k.ty.ui }
 }
 
 /// A horizontal row of mutually exclusive segments with a sliding raised indicator.
 ///
-/// Builds a WAI-ARIA `radiogroup` of `radio` segments by default, or a `tablist` of `tab`
-/// segments with [`Self::as_tabs`].
+/// Backed by [`crate::headless::Segmented`]: builds a WAI-ARIA `radiogroup` of `radio` segments
+/// by default, or a `tablist` of `tab` segments delegating to [`crate::headless::Tabs`] with
+/// [`Self::as_tabs`].
 ///
 /// ```
 /// # use rune_kit::{Badge, Kit, SegmentedControl};
@@ -90,6 +91,7 @@ pub struct SegmentedControl {
     states: Vec<State>,
     segments: Vec<Segment>,
     as_tabs: bool,
+    scrolls: Option<bool>,
     pick: Option<Pick>,
     label: Option<String>,
 }
@@ -106,6 +108,7 @@ impl SegmentedControl {
             states: Vec::new(),
             segments: Vec::new(),
             as_tabs: false,
+            scrolls: None,
             pick: None,
             label: None,
         }
@@ -150,6 +153,7 @@ impl SegmentedControl {
             states: Vec::new(),
             segments,
             as_tabs: false,
+            scrolls: None,
             pick: None,
             label: None,
         }
@@ -411,10 +415,16 @@ impl SegmentedControl {
         self.as_tabs = true;
         self
     }
+    /// Scroll overflowing segments sideways with [`ScrollOverflow`] edge chevrons (viewport keyed
+    /// `segments`). Defaults to `true` for [`Self::as_tabs`] with [`Self::fit`], `false` otherwise.
+    pub fn scrolls(mut self, on: bool) -> Self {
+        self.scrolls = Some(on);
+        self
+    }
     pub fn on_pick<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static) -> Self {
-        self.pick = Some(Box::new(move |i| {
+        self.pick = Some(Box::new(move |i, acts: &mut Acts| {
             let f = f.clone();
-            Box::new(move |e: El| e.on_press_tx(move |s: &mut S, tx: &mut Tx| f(s, i, tx)))
+            acts.press_tx(move |s: &mut S, tx: &mut Tx| f(s, i, tx));
         }));
         self
     }
@@ -424,7 +434,7 @@ impl SegmentedControl {
     fn resolve(&self, k: &Kit) -> Resolved {
         let m = k.segmented_metrics();
         let height = self.height.unwrap_or(m.height);
-        let icon_size = self.icon_size.unwrap_or(14.0);
+        let icon_size = self.icon_size.unwrap_or_else(|| k.text_size(14.0));
         let inset = m.inset.min(height / 2.0);
         Resolved { height, padding_x: m.padding_x, radius: m.radius, inset, gap: m.gap, icon_size, font: label_font(k) }
     }
@@ -433,7 +443,7 @@ impl SegmentedControl {
         self.segments.get(i).is_some_and(|s| s.icon.is_some())
     }
 
-    fn resolve_width(&self, r: &Resolved) -> ResolvedWidth {
+    fn resolve_width(&self, k: &Kit, r: &Resolved) -> ResolvedWidth {
         let inner_h = (r.height - 2.0 * r.inset).max(0.0);
         match self.width {
             Width::Default if self.icon_only => {
@@ -444,7 +454,17 @@ impl SegmentedControl {
                     ResolvedWidth::Segment(inner_h)
                 }
             }
-            Width::Default => ResolvedWidth::Points(232.0),
+            Width::Default => {
+                let scaled = k.text_size(232.0);
+                if scaled <= 232.0 {
+                    return ResolvedWidth::Points(scaled);
+                }
+                let fit = self.needs(r).map(|need| {
+                    let n = need.len().max(1) as f32;
+                    need.iter().copied().fold(0.0, f32::max) * n + 2.0 * r.inset + r.gap * (n - 1.0)
+                });
+                ResolvedWidth::Points(fit.map_or(scaled, |fit| scaled.min(fit.max(232.0))))
+            }
             Width::Points(w) => ResolvedWidth::Points(w),
             Width::Segment(w) => ResolvedWidth::Segment(w),
             Width::Fill => ResolvedWidth::Fill,
@@ -463,7 +483,7 @@ impl SegmentedControl {
             return true;
         }
         let r = self.resolve(k);
-        match self.resolve_width(&r) {
+        match self.resolve_width(k, &r) {
             ResolvedWidth::Points(w) => self.needs(&r).is_none_or(|need| {
                 let room = self.room(&r, w);
                 if k.segments_fit_labels && !self.icon_only {
@@ -520,8 +540,18 @@ impl SegmentedControl {
     }
 
     pub fn build(self, k: &Kit) -> El {
+        let scrolls = self.scrolls.unwrap_or(self.as_tabs && self.width == Width::Fit);
+        if !scrolls {
+            return groove(self.control(k), k);
+        }
+        let radius = k.segmented_metrics().radius;
+        let viewport = row().scroll_x().clip_rounded(radius).child(self.control(k));
+        groove(ScrollOverflow::new("segments", viewport).fill(k.c.layer_01).build(k).shrink().min_w(0.0).clip_rounded(radius), k)
+    }
+
+    fn control(self, k: &Kit) -> El {
         let r = self.resolve(k);
-        let rw = self.resolve_width(&r);
+        let rw = self.resolve_width(k, &r);
         let sized = match rw {
             ResolvedWidth::Points(w) => self.sized(k, &r, w),
             _ => None,
@@ -534,26 +564,8 @@ impl SegmentedControl {
         let count = self.labels.len();
         let n = count.max(1);
         let font = r.font;
-        let mut root = row()
-            .role(if self.as_tabs { "tablist" } else { "radiogroup" })
-            .focus_group()
-            .h(height)
-            .center_y()
-            .radius(radius)
-            .fill(c.layer_01)
-            .padding(inset)
-            .gap(gap)
-            .box_shadow(rune::Shadow {
-                spread: 0.5,
-                color: c.border_base,
-                ..Default::default()
-            });
-        if self.as_tabs {
-            root = root.orientation(Orientation::Horizontal);
-        }
-        if let Some(l) = self.label {
-            root = root.label(l);
-        }
+        let mut root = row().h(height).center_y().padding(inset).gap(gap);
+        let group_label = self.label;
         // Keep the existing flex-row + absolute-indicator path for non-icon-only fixed-point
         // controls so default `SegmentedControl::new` behaviour stays unchanged.
         let uses_grid = matches!(rw, ResolvedWidth::Fit | ResolvedWidth::Segment(_))
@@ -598,11 +610,12 @@ impl SegmentedControl {
             }
             _ => {}
         }
-        let seg_role = if self.as_tabs { "tab" } else { "radio" };
+        let mut seg_items = Vec::with_capacity(count);
         let mut extras = self.segments.into_iter();
         for (i, l) in self.labels.into_iter().enumerate() {
             let extra = extras.next().unwrap_or_default();
             let st = self.states.get(i).copied().unwrap_or_default();
+            let disabled = st == State::Disabled;
             let on = self.selected == Some(i);
             let ink = if on || st == State::Hover { c.text_base } else { c.text_muted };
             // An unselected segment lights under the pointer on the first frame and fades as it
@@ -622,8 +635,25 @@ impl SegmentedControl {
             };
             let shortcut_raw = extra.shortcut.as_deref().filter(|s| !s.trim().is_empty());
             let tip = compose_help(effective_help, has_label.then_some(l.as_str()), shortcut_raw);
-            let a11y_name = if has_label { Some(l.as_str()) } else { help_text };
-            let formatted_shortcut = shortcut_raw.map(format_shortcut).filter(|s| !s.is_empty());
+            let a11y_name = if has_label { l.clone() } else { help_text.unwrap_or("").to_owned() };
+            let has_shortcut = shortcut_raw.is_some_and(|s| !format_shortcut(s).is_empty());
+            let desc_value = if let Some(desc) = extra.description {
+                Some(desc)
+            } else if let Some(h) = effective_help {
+                if has_label && h.trim() != l.trim() {
+                    Some(h.to_owned())
+                } else {
+                    // Help either names an icon-only segment or repeats the visible label; keep it
+                    // from echoing as the description via El::help fallback.
+                    Some(String::new())
+                }
+            } else if has_shortcut {
+                // Tooltip only carries label + shortcut; keep it from leaking into description.
+                Some(String::new())
+            } else {
+                None
+            };
+            let shortcut_value = shortcut_raw.map(str::to_owned);
             let seg_pad_x = if hide_label {
                 match rw {
                     ResolvedWidth::Fit if extra.trailing.is_some() => {
@@ -635,13 +665,9 @@ impl SegmentedControl {
                 r.padding_x
             };
 
+            let seg_key = format!("segment{i}");
             let mut seg = row()
-                .key(format!("segment{i}"))
-                .role(seg_role)
-                .focusable(st != State::Disabled)
-                .focus_selected(on)
-                .disabled(st == State::Disabled)
-                .position_in_set(i + 1, n)
+                .key(seg_key.clone())
                 .shrink()
                 .h(inner_h)
                 .px(seg_pad_x)
@@ -654,31 +680,8 @@ impl SegmentedControl {
                 (None, ResolvedWidth::Fit) if hide_label => seg.min_w(inner_h).grow(1.0),
                 _ => seg.grow(1.0),
             };
-            if let Some(name) = a11y_name {
-                seg = seg.label(name);
-            }
             if let Some(t) = tip {
                 seg = seg.help(t);
-            }
-            if let Some(desc) = extra.description {
-                seg = seg.description(desc);
-            } else if let Some(h) = effective_help {
-                if has_label && h.trim() != l.trim() {
-                    seg = seg.description(h);
-                } else {
-                    // Help either names an icon-only segment or repeats the visible label; keep it
-                    // from echoing as the description via El::help fallback.
-                    seg = seg.description("");
-                }
-            } else if formatted_shortcut.is_some() {
-                // Tooltip only carries label + shortcut; keep it from leaking into description.
-                seg = seg.description("");
-            }
-            if let Some(sc) = formatted_shortcut {
-                seg = seg.shortcut_hint(sc);
-            }
-            if let Some(ctrl) = extra.controls {
-                seg = seg.controls(ctrl);
             }
             if let Some(ic) = extra.icon {
                 let mut glyph = icon(ic, r.icon_size).key("icon").color(ink).a11y_hidden();
@@ -708,20 +711,54 @@ impl SegmentedControl {
                     ..Default::default()
                 });
             }
-            seg = k.disabled_dim_alpha(seg, st == State::Disabled, 0.45);
+            seg = k.disabled_dim_alpha(seg, disabled, 0.45);
             if st == State::Hover && !on {
                 seg = seg.fill(c.hover);
             }
             if hovers {
                 seg = k.interactive(seg);
             }
-            if st != State::Disabled
-                && let Some(p) = &self.pick
-            {
-                seg = p(i)(seg);
+
+            let mut acts = Acts::new();
+            if let Some(p) = &self.pick {
+                p(i, &mut acts);
             }
-            root = root.child(seg);
+            let mut item = headless::SegmentedItem::new(seg_key, a11y_name)
+                .disabled(disabled)
+                .visual(seg)
+                .with_acts(acts);
+            if let Some(desc) = desc_value {
+                item = item.description(desc);
+            }
+            if let Some(sc) = shortcut_value {
+                item = item.shortcut(sc);
+            }
+            if let Some(ctrl) = extra.controls {
+                item = item.controls(ctrl);
+            }
+            seg_items.push(item);
         }
-        root
+
+        let mut segmented = headless::Segmented::new("")
+            .selected_opt(self.selected)
+            .container(root)
+            .items(seg_items);
+        if self.as_tabs {
+            segmented = segmented.as_tabs();
+        }
+        if let Some(l) = group_label {
+            segmented = segmented.label(l);
+        }
+        segmented.build()
     }
 }
+
+fn groove(e: El, k: &Kit) -> El {
+    e.radius(k.segmented_metrics().radius)
+        .fill(k.c.layer_01)
+        .box_shadow(rune::Shadow { spread: 0.5, color: k.c.border_base, ..Default::default() })
+}
+
+#[cfg(test)]
+#[path = "segmented_tests.rs"]
+mod tests;

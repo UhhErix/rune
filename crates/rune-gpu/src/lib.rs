@@ -1,16 +1,25 @@
-//! GPU adapter selection, backend dispatch, device error logging, analytic GPU springs and
+//! GPU adapter selection, backend dispatch, device error logging and
 //! Rune's native Apple Metal backend. On macOS and iOS, `metal-backend` (on by default) provides
 //! the native Metal backend (`metal`) alongside wgpu's: a Mac app draws with the native one
 //! unless `GpuBackend::Wgpu` or `RUNE_GPU_BACKEND=wgpu` selects wgpu's, and an iOS app draws with
 //! wgpu's unless it chooses `GpuBackend::Metal`. Apps normally reach this crate through `rune`.
 
 pub mod backend;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod binding_array;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod bundle_check;
 pub mod configure;
 #[cfg(any(target_os = "windows", test))]
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod dx12_compiler;
+pub mod experimental;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod external_texture;
 pub mod fallback;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod features;
 pub mod health;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod indirect;
@@ -20,18 +29,30 @@ pub mod limits;
 pub mod memory;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub mod metal;
+pub mod mipmap;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod msl_version;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod naga_override_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pick;
 pub mod power;
+pub mod present_policy;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod query_check;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod ray_query;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
-pub mod springs;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod surface_hdr;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod texture_clear;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
 pub use memory::GpuMemoryPolicy;
+pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
 
 /// Opt-in environment switch for GPU-less test hosts (such as a headless Linux container without
 /// Vulkan): when set to `"1"`, `"true"`, `"TRUE"`, or `"yes"`, GPU test helpers skip with one

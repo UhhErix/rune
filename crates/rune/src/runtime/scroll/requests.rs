@@ -10,15 +10,15 @@
 //! Events that test every request on every frame are types of their own, generic over what
 //! they measure, so a caller's measurements compile into the loop with no indirect call.
 use super::sticky::{Hold, Keep, Reveal};
-use super::{AppDriver, HashMap, NodeId, RuntimeCore, ScrollState, Tx, scroll_x};
+use super::{AppDriver, Commit, HashMap, NodeId, RuntimeCore, ScrollKeyAnchor, ScrollRequest, ScrollState, Tx, element_path, scroll_x};
 use crate::machine::{Attempt, Effects};
 
 /// Retained scroll viewports, wheel gesture locking, scroll requests and per-frame sticky state.
 /// Ordered hot-first under `#[repr(C)]` so per-node sticky vectors and `scrolls` stay contiguous.
 #[repr(C)]
 pub(crate) struct ScrollTables {
-    /// Each node's sticky shift this frame (points), while `has_sticky`.
-    pub(in crate::runtime) stuck: Vec<f32>,
+    /// Each node's sticky shift `[dx, dy]` this frame (points), while `has_sticky`.
+    pub(in crate::runtime) stuck: Vec<[f32; 2]>,
     /// Per node, what its children stick within: the nearest vertical viewport's top and
     /// bottom, then the node's own content box top and bottom (unscaled points), while
     /// `has_sticky`.
@@ -46,6 +46,15 @@ pub(crate) struct ScrollTables {
     wheel_curve: crate::WheelCurve,
     /// Optional override for window points scrolled per mouse-wheel line/notch (`None` = platform default).
     wheel_line: Option<f32>,
+    /// Active `Tx::forward_wheel_to` target bound to its gesture `Attempt`, so follow-up deltas
+    /// (including after a zero-delta `Began`, diagonal slop, edge reversal, or mouse drift past
+    /// `RUN_SLOP`) keep resolving from the forwarded viewport instead of `(ev.x, ev.y)`.
+    wheel_forward: Option<(Attempt, NodeId)>,
+    /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
+    pub(in crate::runtime) snap_scratch: super::drawn::SnapScratch,
+    /// Viewports whose `El::stick_bottom_stop_at` fired this step while virtual lists exist,
+    /// storing `(viewport_id, stop_offset)` for pre-paint virtual mount & re-anchoring.
+    pub(in crate::runtime) stop_reanchor: Vec<(NodeId, f64)>,
 }
 
 impl ScrollTables {
@@ -67,6 +76,9 @@ impl ScrollTables {
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
+            wheel_forward: None,
+            snap_scratch: Default::default(),
+            stop_reanchor: Vec::new(),
         }
     }
 
@@ -170,6 +182,26 @@ impl ScrollTables {
     #[inline]
     pub(in crate::runtime) fn set_wheel_owner(&mut self, gesture: Attempt, owner: scroll_x::WheelOwner) {
         self.wheel_lock.set_owner(gesture, owner);
+    }
+
+    /// Active `Tx::forward_wheel_to` target bound to `gesture`, if any.
+    #[inline]
+    pub(in crate::runtime) fn wheel_forward_of(&self, gesture: Attempt) -> Option<NodeId> {
+        self.wheel_forward.and_then(|(g, id)| (g == gesture).then_some(id))
+    }
+
+    /// Binds `gesture`'s scroll routing to viewport node `id` (`Tx::forward_wheel_to`).
+    #[inline]
+    pub(in crate::runtime) fn set_wheel_forward(&mut self, gesture: Attempt, id: NodeId) {
+        self.wheel_forward = Some((gesture, id));
+    }
+
+    /// Clears any `Tx::forward_wheel_to` target bound to `gesture`.
+    #[inline]
+    pub(in crate::runtime) fn clear_wheel_forward(&mut self, gesture: Attempt) {
+        if self.wheel_forward.is_some_and(|(g, _)| g == gesture) {
+            self.wheel_forward = None;
+        }
     }
 
     #[inline]
@@ -302,6 +334,11 @@ impl Requests {
 
     pub fn restore_keeps(&mut self, keeps: Vec<Keep>) {
         self.keeps = keeps;
+    }
+
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_vec(&mut self.keeps, 8);
+        crate::runtime::rest::shrink_vec(&mut self.reveals, 8);
     }
 
     fn arrive(&mut self, request: Request) {
@@ -440,6 +477,115 @@ impl RuntimeCore {
         if !cold.scroll_pages.is_empty() { self.scroll_pages(app, std::mem::take(&mut cold.scroll_pages)); }
         if !cold.scroll_offsets.is_empty() { self.scroll_to_offsets(app, std::mem::take(&mut cold.scroll_offsets)); }
         if destination { self.scroll.requests.step(Event::Destination); }
+    }
+
+    /// Resolves stale offscreen extents on any pending `VirtualList` matching `scope` / `key`
+    /// before a scroll-only reveal (`scroll_into_view`, `scroll_center`, `reveal_selected`, or
+    /// `A11yAct::ScrollIntoView`), refreshing layout and scroll bounds if any extent changed.
+    pub(in crate::runtime) fn resolve_stale_virtuals_for_reveal(
+        &mut self,
+        app: &mut dyn AppDriver,
+        scope: Option<&str>,
+        key: &str,
+    ) {
+        if !self.commit.virtuals.values().any(|v| v.has_stale_extents()) {
+            return;
+        }
+        let state = app.states_ref();
+        let mut changed = false;
+        for (path, v) in self.commit.virtuals.iter_mut() {
+            if !v.has_stale_extents() {
+                continue;
+            }
+            if !element_path::in_scope(path, scope)
+                && !element_path::in_scope(&v.scroll_path, scope)
+            {
+                continue;
+            }
+            if let Some(row) = v.resolve_selector_row(path, key) {
+                if row.saturating_add(64) >= v.row_count() {
+                    changed |= v.resolve_all_stale(state);
+                } else {
+                    changed |= v.resolve_prefix_through(row, state);
+                }
+            } else {
+                changed |= v.resolve_all_stale(state);
+            }
+        }
+        if changed {
+            self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            self.step_scroll(0.0);
+        }
+    }
+
+    /// Resolves stale offscreen extents on any pending `VirtualList` targeted by `requests`
+    /// before `scroll_to_offsets` (`scroll_key_to`, `scroll_to`, `scroll_to_instant_f64`, and
+    /// `A11yAct::SetScrollOffset`).
+    pub(in crate::runtime) fn resolve_stale_virtuals_for_offsets(
+        &mut self,
+        app: &mut dyn AppDriver,
+        requests: &[ScrollRequest],
+    ) {
+        if !self.commit.virtuals.values().any(|v| v.has_stale_extents()) {
+            return;
+        }
+        let state = app.states_ref();
+        let mut changed = false;
+        for r in requests {
+            for (path, v) in self.commit.virtuals.iter_mut() {
+                if !v.has_stale_extents() {
+                    continue;
+                }
+                if r.anchor != ScrollKeyAnchor::None {
+                    if let Some(row) = v.resolve_selector_row(path, &r.key) {
+                        if row.saturating_add(64) >= v.row_count() {
+                            changed |= v.resolve_all_stale(state);
+                        } else {
+                            changed |= v.resolve_prefix_through(row, state);
+                        }
+                    }
+                } else if (if v.horizontal { r.x.is_some() } else { r.y.is_some() })
+                    && (crate::el::virtual_list::VirtualList::path_matches_selector(&v.scroll_path, &r.key)
+                        || crate::el::virtual_list::VirtualList::path_matches_selector(path, &r.key))
+                {
+                    changed |= v.resolve_all_stale(state);
+                }
+            }
+        }
+        if changed {
+            self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            self.step_scroll(0.0);
+        }
+    }
+
+    /// Resolves all stale offscreen extents on any pending `VirtualList` inside the requested
+    /// scroll viewports before `scroll_to_bottom` or `scroll_pages`.
+    pub(in crate::runtime) fn resolve_stale_virtuals_for_viewports<'a>(
+        &mut self,
+        app: &mut dyn AppDriver,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) {
+        if !self.commit.virtuals.values().any(|v| v.has_stale_extents()) {
+            return;
+        }
+        let state = app.states_ref();
+        let mut changed = false;
+        for key in keys {
+            for (path, v) in self.commit.virtuals.iter_mut() {
+                if !v.has_stale_extents() {
+                    continue;
+                }
+                if crate::el::virtual_list::VirtualList::path_matches_selector(&v.scroll_path, key)
+                    || crate::el::virtual_list::VirtualList::path_matches_selector(path, key)
+                {
+                    changed |= v.resolve_all_stale(state);
+                }
+            }
+        }
+        if changed {
+            self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            self.step_scroll(0.0);
+        }
     }
 }
 

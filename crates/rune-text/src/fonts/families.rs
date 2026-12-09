@@ -58,7 +58,7 @@ pub fn choose_emoji_family(family: Option<&str>) {
 /// The slot strings for `sans` and `mono`. Web has no system fonts to fall back on, so its
 /// slots end in the bundled faces.
 pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
-    if cfg!(target_arch = "wasm32") {
+    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         (format!("{sans}, Inter"), format!("{mono}, IBM Plex Mono"))
     } else {
         (sans.to_owned(), mono.to_owned())
@@ -77,6 +77,29 @@ impl TextSystem {
             let (_, scripts) = super::script_fonts::chosen_snapshot();
             measure::note_fonts_with_emoji(fonts, families, emoji, &scripts);
             let mut text = TextSystem::new_local(fonts, families);
+            text.apply_emoji_family(emoji);
+            text.chosen = chosen.epoch;
+            text
+        })
+    }
+
+    /// Builds a child-surface [`TextSystem`] (such as an anchored popup owned by a parent window)
+    /// inheriting the app's currently registered fonts, families, and emoji preference without
+    /// calling `measure::note_fonts*`, so opening a child surface never overwrites custom fonts or
+    /// bumps [`measure::font_epoch`].
+    #[doc(hidden)]
+    pub fn for_child_surface() -> Self {
+        let (fonts, snap_families, snap_emoji) = measure::active_fonts_snapshot();
+        CHOSEN.with_borrow(|chosen| {
+            let families = chosen.families.as_ref().map_or(
+                (snap_families.0.as_str(), snap_families.1.as_str()),
+                |(sans, mono)| (sans.as_str(), mono.as_str()),
+            );
+            let emoji = match chosen.emoji.as_ref() {
+                Some(explicit) => explicit.as_deref(),
+                None => snap_emoji.as_deref(),
+            };
+            let mut text = TextSystem::new_local(&fonts, families);
             text.apply_emoji_family(emoji);
             text.chosen = chosen.epoch;
             text
@@ -133,7 +156,9 @@ impl TextSystem {
         if self.preferred_emoji == next {
             return false;
         }
-        measure::note_emoji_family(next.as_deref());
+        if !self.isolated {
+            measure::note_emoji_family(next.as_deref());
+        }
         self.apply_emoji_family(next.as_deref());
         true
     }
@@ -159,7 +184,9 @@ impl TextSystem {
         if self.families.0 == sans && self.families.1 == mono {
             return false;
         }
-        measure::note_families(sans, mono);
+        if !self.isolated {
+            measure::note_families(sans, mono);
+        }
         self.apply_families(sans, mono);
         true
     }
@@ -199,6 +226,15 @@ impl TextSystem {
         self.shaped_epoch
     }
 
+    /// Synchronizes global language and script-fallback changes before layout checks
+    /// [`Self::text_epoch`], so commits that reuse every text node still observe updates made
+    /// through [`crate::set_language`] or [`crate::set_script_fonts`].
+    #[doc(hidden)]
+    pub fn sync_external_fonts(&mut self) {
+        self.follow_language();
+        self.follow_script_fonts();
+    }
+
     /// Drops every layout, run and measurement shaped so far, for new families or a new
     /// language. Glyphs stay in the atlas under their own font's key until they age out.
     pub(crate) fn drop_shaped(&mut self) {
@@ -224,12 +260,16 @@ impl TextSystem {
         if self.has_unresolved_fallback {
             self.drop_shaped();
         }
+        self.sync_fonts_gauge();
     }
 
     /// Whether families, the emoji family, or runtime faces changed since this text system last
     /// followed them.
     #[doc(hidden)]
     pub fn families_behind(&self) -> bool {
+        if self.isolated {
+            return self.async_fallbacks_ready();
+        }
         CHOSEN.with_borrow(|chosen| chosen.epoch != self.chosen)
             || self.script_fonts_behind()
             || self.full_faces_behind()
@@ -240,6 +280,9 @@ impl TextSystem {
     /// changed.
     #[doc(hidden)]
     pub fn follow_chosen(&mut self) -> bool {
+        if self.isolated {
+            return false;
+        }
         let mut changed = CHOSEN.with_borrow(|chosen| {
             if chosen.epoch == self.chosen {
                 return false;
@@ -293,6 +336,7 @@ pub fn resolved_family_of(layout: &TextLayout) -> Option<String> {
     match layout {
         TextLayout::Single(l) => layout_resolved_family(l),
         TextLayout::Columns(c) => layout_resolved_family(&c.layout),
+        TextLayout::Custom(_) => None,
         TextLayout::Paragraphs(p) => p
             .paragraphs
             .iter()

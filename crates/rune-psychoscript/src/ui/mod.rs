@@ -4,7 +4,12 @@
 //! decoded once per VM via [`Templates`].
 
 pub(crate) mod atoms;
+mod colors;
 pub(crate) mod effects;
+
+pub(crate) use colors::ColorCache;
+#[cfg(test)]
+pub(crate) use colors::{COLOR_CACHE_CAP, MAX_COLOR_KEY_BYTES};
 pub(crate) mod host;
 pub(crate) mod motion;
 pub(crate) mod nodes;
@@ -18,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use crate::bridge::{FnHandle, HostCtx, Key, Val};
-use rune::{Color, El};
+use rune::{Color, El, Tx};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::handle::{PinGuard, Record};
@@ -102,16 +107,21 @@ pub(crate) struct Env {
     pub(crate) each_seq: Cell<u32>,
     pub(crate) nodes: Rc<[host::HostNode]>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
-    pub(crate) colors: RefCell<Resolved>,
+    pub(crate) colors: Rc<RefCell<ColorCache>>,
+    pub(crate) text_color: Cell<Option<Color>>,
     pub(crate) templates: Rc<RefCell<Templates>>,
     pub(crate) recording: RefCell<Option<Resolved>>,
 }
 
-/// Cache of nodes decoded from `Object.freeze(...)` style objects, keyed by `(obj_id, kind)`.
+/// Cache of nodes decoded from `Object.freeze(...)` style objects, keyed by `(obj_id, kind)`,
+/// alongside parsed frozen style entries for custom [`host::HostNode`]s.
 #[derive(Default)]
-pub(crate) struct Templates(FxHashMap<(u64, u8), Template>);
+pub(crate) struct Templates {
+    nodes: FxHashMap<(u64, u8), Template>,
+    pub(crate) host: host::HostTemplates,
+}
 
-const TEMPLATES_CAP: usize = 1024;
+pub(crate) const TEMPLATES_CAP: usize = 1024;
 
 pub(crate) struct Template {
     el: El,
@@ -131,8 +141,30 @@ pub(crate) enum Reuse {
 }
 
 impl Templates {
+    pub(crate) fn sync_salt(&mut self, salt: u64) {
+        self.host.sync_salt(salt);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn clear(&mut self) {
+        self.nodes.clear();
+        self.host.clear();
+    }
+
+    /// Prunes cached templates built for another theme/motion mode and shrinks sparse tables with
+    /// 2× hysteresis while keeping every active frozen template warm.
+    pub(crate) fn trim(&mut self, dark: bool, reduced_motion: bool) {
+        self.nodes
+            .retain(|_, t| t.dark == dark && t.reduced_motion == reduced_motion);
+        let cap = self.nodes.len().saturating_mul(2).max(16);
+        if self.nodes.capacity() > cap {
+            self.nodes.shrink_to(cap);
+        }
+        self.host.trim();
+    }
+
     pub(crate) fn get(&self, key: (u64, u8), env: &Env, layered: bool) -> Option<Reuse> {
-        let t = self.0.get(&key)?;
+        let t = self.nodes.get(&key)?;
         if t.checked.get() != env.render {
             let holds = t.dark == env.dark
                 && t.reduced_motion == env.reduced_motion
@@ -163,12 +195,12 @@ impl Templates {
         props: props::Props,
         colors: Vec<(Box<str>, Color)>,
     ) {
-        if self.0.len() >= TEMPLATES_CAP {
-            self.0.clear();
+        if self.nodes.len() >= TEMPLATES_CAP && !self.nodes.contains_key(&key) {
+            self.nodes.clear();
         }
         let h = ctx.pin_val(style_val);
         let pinned = PinGuard::new(h.root(), env.vm, ctx.garbage());
-        self.0.insert(
+        self.nodes.insert(
             key,
             Template {
                 el,
@@ -216,7 +248,7 @@ pub(crate) fn attach<S: 'static>() -> &'static Attach {
 }
 
 fn press<S: 'static>(el: &mut El, cb: Rc<Callback>, key: Option<Rc<str>>, fields: Fields) {
-    el.set_on_press_tx(move |s: &mut S, tx| run_press(s, tx, &cb, key.clone(), &fields));
+    el.set_on_press(move |s: &mut S, tx: &mut rune::Tx| run_press(s, tx, &cb, key.clone(), &fields));
 }
 
 pub(crate) fn run_press<S: 'static>(
@@ -354,7 +386,7 @@ fn scroll(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
 }
 
 fn reload<S: 'static>(el: El, script: Weak<Inner>) -> El {
-    el.on_press_tx(move |s: &mut S, tx| {
+    el.on_press(move |s: &mut S, tx: &mut Tx| {
         if let Some(script) = script.upgrade() {
             script.around_write(s, Some(tx), |tx| {
                 if let Some(tx) = tx {
@@ -366,7 +398,7 @@ fn reload<S: 'static>(el: El, script: Weak<Inner>) -> El {
 }
 
 fn copy<S: 'static>(el: El, text: Rc<str>) -> El {
-    el.on_press_tx(move |_s: &mut S, tx| {
+    el.on_press(move |_s: &mut S, tx: &mut Tx| {
         tx.copy(text.as_ref());
     })
 }
@@ -498,6 +530,25 @@ pub(crate) fn next_render() -> u64 {
 const SLOT_BITS: u32 = 20;
 const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 const GEN_MASK: u64 = 0xFFFF_FFFF; // 32-bit generation + 20-bit slot = 52 bits <= 53-bit f64 mantissa
+/// Upper bound on pooled per-thread render arena buffers and per-buffer slot capacity so a large
+/// burst render never pins multi-MiB `Vec<Option<El>>` allocations permanently.
+pub(crate) const ARENA_POOL_MAX_BUFFERS: usize = 8;
+pub(crate) const ARENA_POOL_MAX_SLOTS: usize = 1024;
+
+pub(crate) fn clear_arena_pool() {
+    POOL.try_with(|p| {
+        if let Ok(mut pool) = p.try_borrow_mut() {
+            pool.clear();
+            pool.shrink_to_fit();
+        }
+    })
+    .ok();
+}
+
+#[cfg(test)]
+pub(crate) fn arena_pool_stats() -> (usize, usize) {
+    POOL.with_borrow(|p| (p.len(), p.iter().map(Vec::capacity).max().unwrap_or(0)))
+}
 
 pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnce() -> R) -> R {
     struct Pop;
@@ -505,13 +556,21 @@ pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnc
         fn drop(&mut self) {
             if let Some(frame) = FRAMES.with_borrow_mut(Vec::pop) {
                 let mut slots = frame.arena.slots;
+                if slots.capacity() > ARENA_POOL_MAX_SLOTS {
+                    return;
+                }
                 slots.clear();
-                POOL.with_borrow_mut(|p| p.push(slots));
+                POOL.with_borrow_mut(|p| {
+                    if p.len() < ARENA_POOL_MAX_BUFFERS {
+                        p.push(slots);
+                    }
+                });
             }
         }
     }
     let generation = GENERATION.get().wrapping_add(1) & GEN_MASK;
     GENERATION.set(generation);
+    env.templates.borrow_mut().sync_salt(env.salt);
     let slots = POOL.with_borrow_mut(Vec::pop).unwrap_or_default();
     FRAMES.with_borrow_mut(|f| {
         f.push(Frame {
@@ -640,23 +699,21 @@ impl Env {
             self.warn_once(format!("unknown colour {name}"));
             Color::TRANSPARENT
         };
-        self.colors.borrow_mut().push((name.into(), c));
+        self.colors.borrow_mut().insert(name, self.render, c);
         self.note(name, c);
         Ok(c)
     }
 
+    #[inline]
     fn note(&self, name: &str, c: Color) {
         if let Some(r) = self.recording.borrow_mut().as_mut() {
             r.push((name.into(), c));
         }
     }
 
+    #[inline]
     fn cached(&self, name: &str) -> Option<Color> {
-        self.colors
-            .borrow()
-            .iter()
-            .find(|(n, _)| &**n == name)
-            .map(|(_, c)| *c)
+        self.colors.borrow().get(name, self.render)
     }
 
     pub(crate) fn color(&self, name: &str) -> Option<Color> {
@@ -665,17 +722,18 @@ impl Env {
             return Some(c);
         }
         let c = (self.palette)(name, self.dark)?;
-        self.colors.borrow_mut().push((name.into(), c));
+        self.colors.borrow_mut().insert(name, self.render, c);
         self.note(name, c);
         Some(c)
     }
 
     pub(crate) fn text_color(&self) -> Color {
-        self.color("text").unwrap_or(if self.dark {
-            Color::WHITE
-        } else {
-            Color::BLACK
-        })
+        if let Some(c) = self.text_color.get() && self.recording.borrow().is_none() {
+            return c;
+        }
+        let c = self.color("text").unwrap_or(if self.dark { Color::WHITE } else { Color::BLACK });
+        self.text_color.set(Some(c));
+        c
     }
 
     pub(crate) fn warn_once(&self, message: String) {

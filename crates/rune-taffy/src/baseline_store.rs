@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 
+use taffy::DetailedGridInfo;
 use taffy::geometry::Size;
-use taffy::style::{AvailableSpace, Style};
+use taffy::style::{AvailableSpace, Display, Style};
 use taffy::tree::{DetailedLayoutInfo, Layout, LayoutInput, LayoutOutput, NodeId, TraversePartialTree};
 
 use crate::BaselineTaffyTree;
@@ -85,6 +86,7 @@ pub struct BaselineLayoutStore {
     child_scratch: Vec<u32>,
     last_root: Option<NodeId>,
     peak_nodes: usize,
+    last_computed: usize,
 }
 
 impl Default for BaselineLayoutStore {
@@ -111,6 +113,7 @@ impl BaselineLayoutStore {
             child_scratch: Vec::with_capacity(64),
             last_root: None,
             peak_nodes: 0,
+            last_computed: 0,
         }
     }
 
@@ -318,9 +321,43 @@ impl BaselineLayoutStore {
     }
 
     #[inline]
+    pub fn mounted_style(&self, key: u64, id: SlotId) -> Option<&CompactStyle> {
+        if self.by_key.get(&key) == Some(&id.0) {
+            self.slots
+                .get(id.0 as usize)
+                .and_then(Option::as_ref)
+                .filter(|s| s.used)
+                .map(|s| &s.style)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub fn box_layout(&self, id: SlotId) -> BoxLayout {
         let tid = self.slots[id.0 as usize].as_ref().unwrap().taffy_id;
         BoxLayout::from_taffy(self.tree.layout(tid).unwrap())
+    }
+
+    /// Resolved grid track positions, counts, line names, and item placements from the most
+    /// recent `PerformLayout` of a `Display::Grid` container with children, or `None` otherwise.
+    #[inline]
+    pub fn detailed_grid_info(&self, id: SlotId) -> Option<&DetailedGridInfo> {
+        let slot = self.slots[id.0 as usize].as_ref()?;
+        if slot.style.display() != Display::Grid || self.tree.child_count(slot.taffy_id) == 0 {
+            return None;
+        }
+        match self.tree.detailed_layout_info(slot.taffy_id) {
+            DetailedLayoutInfo::Grid(info) => Some(info.as_ref()),
+            DetailedLayoutInfo::None => None,
+        }
+    }
+
+    /// Upstream `taffy::TaffyTree` does not expose cached container baselines; returns `None`
+    /// under `--features baseline-taffy`.
+    #[inline]
+    pub fn first_baseline(&self, _id: SlotId) -> Option<f32> {
+        None
     }
 
     #[inline]
@@ -360,18 +397,36 @@ impl BaselineLayoutStore {
         }
     }
 
+    #[inline]
+    pub fn last_computed_nodes(&self) -> usize {
+        self.last_computed
+    }
+
+    #[inline]
+    pub const fn supports_subtree_layout(&self) -> bool {
+        false
+    }
+
     pub fn compute_layout<F>(&mut self, root: SlotId, available_space: Size<AvailableSpace>, mut measure_leaf: F)
     where
         F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
     {
         let root_id = self.slots[root.0 as usize].as_ref().unwrap().taffy_id;
         self.last_root = Some(root_id);
+        self.last_computed = self.by_key.len();
         self.tree
             .compute_layout_with_measure(root_id, available_space, |inputs, _id, ctx, style| {
                 let cs = CompactStyle::from_style(style.clone());
                 measure_leaf(inputs, ctx.copied(), &cs)
             })
             .unwrap();
+    }
+
+    pub fn compute_subtree_layout<F>(&mut self, subroot: SlotId, available_space: Size<AvailableSpace>, measure_leaf: F)
+    where
+        F: FnMut(LayoutInput, Option<usize>, &CompactStyle) -> LayoutOutput,
+    {
+        self.compute_layout(subroot, available_space, measure_leaf);
     }
 
     pub fn storage_stats(&self) -> StorageStats {

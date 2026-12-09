@@ -10,17 +10,19 @@ use rune::Color;
 
 use super::{MathKey, RenderedMath};
 
+pub(super) static MATH_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.kit.math");
+
 /// Cached entries (ready + failed) kept for rows that aren't showing them; what the last two commits
 /// drew and what is still rendering are never evicted, so a screen of math may go over it.
 const MAX_CACHE_ENTRIES: usize = 256;
-/// RGBA bytes kept the same way: about two screens of a 2560×1440 window full of math (one bitmap is
-/// at most 4 MiB).
-const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// RGBA bytes kept the same way beyond the active `KEEP_COMMITS` window (one bitmap is at most
+/// 4 MiB; typical rendered equations are 10–150 KiB).
+const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Commits a bitmap stays after a view drew it or it finished, whatever the caps.
 const KEEP_COMMITS: u64 = 16;
 /// Sources whose last finish is remembered, and the bytes of their text.
 const MAX_FINISHED: usize = 4096;
-const MAX_FINISHED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FINISHED_BYTES: usize = 1024 * 1024;
 /// What one remembered source costs besides its text: its key in two maps and its count.
 const FINISHED_OVERHEAD: usize = 64;
 /// Rows whose waiting sources are remembered ([`super::collect`]).
@@ -98,7 +100,6 @@ impl<K> Default for Lru<K> {
     }
 }
 
-#[derive(Default)]
 pub(super) struct MathCache {
     pub(super) entries: HashMap<MathKey, Cached>,
     /// Every entry by the tick it was last touched at, least recently used first.
@@ -111,6 +112,22 @@ pub(super) struct MathCache {
     /// builds again once it moves, and only then.
     pub(super) finished: Finished,
     pub(super) waiting: VecDeque<Waiting>,
+    gauge: procwatch::Lease,
+}
+
+impl Default for MathCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: Lru::default(),
+            rendered_srcs: HashMap::new(),
+            total_bytes: 0,
+            commit: 0,
+            finished: Finished::default(),
+            waiting: VecDeque::new(),
+            gauge: procwatch::Lease::empty(&MATH_GAUGE),
+        }
+    }
 }
 
 impl MathCache {
@@ -125,6 +142,7 @@ impl MathCache {
         let _ = self.order.remove(c.tick);
         if let CacheEntry::Ready(r) = c.entry {
             self.total_bytes = self.total_bytes.saturating_sub(r.byte_len);
+            self.gauge.set(self.total_bytes);
             if let Some(count) = self.rendered_srcs.get_mut(&key.src) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
@@ -155,6 +173,7 @@ impl MathCache {
             let Some(oldest) = self.order.iter().find(|k| **k != key && self.evictable(k)).cloned() else { break };
             self.remove_entry(&oldest);
         }
+        self.gauge.set(self.total_bytes);
     }
 
     pub(super) fn clear_bitmaps(&mut self) {
@@ -167,6 +186,19 @@ impl MathCache {
         for k in &ready_keys {
             self.remove_entry(k);
         }
+        let cap = (self.entries.len().saturating_mul(2)).max(8);
+        if self.entries.capacity() > cap {
+            self.entries.shrink_to(cap);
+        }
+        let src_cap = (self.rendered_srcs.len().saturating_mul(2)).max(8);
+        if self.rendered_srcs.capacity() > src_cap {
+            self.rendered_srcs.shrink_to(src_cap);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
     }
 
     #[cfg(test)]
@@ -279,10 +311,12 @@ struct Row {
     tick: u64,
 }
 
-/// The rows [`super::collect`] built, the least recently built or waiting dropped first.
+/// The rows [`super::collect`] built, keyed per runtime id and row key, with the least recently
+/// built or waiting row dropped first across all runtimes on this thread.
 pub(super) struct Rows {
-    rows: HashMap<Rc<str>, Row>,
-    order: Lru<Rc<str>>,
+    rows: HashMap<u64, HashMap<Rc<str>, Row>>,
+    order: Lru<(u64, Rc<str>)>,
+    count: usize,
     max: usize,
 }
 
@@ -294,33 +328,48 @@ impl Default for Rows {
 
 impl Rows {
     pub(super) fn with_limit(max: usize) -> Self {
-        Rows { rows: HashMap::new(), order: Lru::new(), max: max.max(1) }
+        Rows { rows: HashMap::new(), order: Lru::new(), count: 0, max: max.max(1) }
     }
 
-    /// Row `key` built again, drawing `waiting` while it rendered.
-    pub(super) fn set_waiting(&mut self, key: &str, waiting: Vec<(Arc<str>, u64)>) {
-        if let Some(row) = self.rows.get_mut(key) {
+    /// Row `(runtime_id, key)` built again, drawing `waiting` while it rendered.
+    pub(super) fn set_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(Arc<str>, u64)>) {
+        if let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) {
             row.waiting = waiting;
-            row.tick = self.order.move_to(row.tick, || Rc::from(key));
+            row.tick = self.order.move_to(row.tick, || (runtime_id, Rc::from(key)));
             return;
         }
-        while self.rows.len() >= self.max {
-            let Some((_, oldest)) = self.order.pop_first() else { break };
-            self.rows.remove(&oldest);
+        while self.count >= self.max {
+            let Some((_, (old_rt, oldest))) = self.order.pop_first() else { break };
+            if let Some(by_key) = self.rows.get_mut(&old_rt) {
+                if by_key.remove(&oldest).is_some() {
+                    self.count -= 1;
+                }
+                if by_key.is_empty() {
+                    self.rows.remove(&old_rt);
+                }
+            }
         }
         let key: Rc<str> = Rc::from(key);
-        let tick = self.order.push(key.clone());
-        self.rows.insert(key, Row { waiting, version: 0, tick });
+        let tick = self.order.push((runtime_id, key.clone()));
+        self.rows.entry(runtime_id).or_default().insert(key, Row { waiting, version: 0, tick });
+        self.count += 1;
     }
 
-    /// Row `key`'s version, moved when `advance` says a source it waits on finished. A row still
-    /// waiting counts as used, so it isn't dropped before the finish it waits for.
-    pub(super) fn version(&mut self, key: &str, advance: impl FnOnce(&mut [(Arc<str>, u64)]) -> bool) -> u64 {
-        let Some(row) = self.rows.get_mut(key) else { return 0 };
+    /// Row `(runtime_id, key)`'s version, moved when `advance` says a source it waits on finished.
+    /// A row still waiting counts as used, so it isn't dropped before the finish it waits for.
+    pub(super) fn version(
+        &mut self,
+        runtime_id: u64,
+        key: &str,
+        advance: impl FnOnce(&mut [(Arc<str>, u64)]) -> bool,
+    ) -> u64 {
+        let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) else {
+            return 0;
+        };
         if row.waiting.is_empty() {
             return row.version;
         }
-        row.tick = self.order.move_to(row.tick, || Rc::from(key));
+        row.tick = self.order.move_to(row.tick, || (runtime_id, Rc::from(key)));
         if advance(&mut row.waiting) {
             row.version = row.version.wrapping_add(1);
         }
@@ -329,11 +378,17 @@ impl Rows {
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
+        debug_assert_eq!(self.count, self.rows.values().map(HashMap::len).sum::<usize>());
+        self.count
+    }
+
+    #[cfg(test)]
+    pub(super) fn runtime_buckets(&self) -> usize {
         self.rows.len()
     }
 
     #[cfg(test)]
-    pub(super) fn contains(&self, key: &str) -> bool {
-        self.rows.contains_key(key)
+    pub(super) fn contains(&self, runtime_id: u64, key: &str) -> bool {
+        self.rows.get(&runtime_id).is_some_and(|by_key| by_key.contains_key(key))
     }
 }

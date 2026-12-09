@@ -9,6 +9,7 @@ pub enum TextLayout {
     Single(Rc<Layout<Ink>>),
     Columns(Rc<crate::ColumnLayout>),
     Paragraphs(Rc<ParagraphLayout>),
+    Custom(Rc<crate::CustomTextLayout>),
 }
 
 impl TextLayout {
@@ -16,7 +17,7 @@ impl TextLayout {
     pub fn single(&self) -> Option<&Rc<Layout<Ink>>> {
         match self {
             TextLayout::Single(l) => Some(l),
-            TextLayout::Columns(_) | TextLayout::Paragraphs(_) => None,
+            TextLayout::Columns(_) | TextLayout::Paragraphs(_) | TextLayout::Custom(_) => None,
         }
     }
 
@@ -24,7 +25,15 @@ impl TextLayout {
     pub fn columns(&self) -> Option<&Rc<crate::ColumnLayout>> {
         match self {
             TextLayout::Columns(c) => Some(c),
-            TextLayout::Single(_) | TextLayout::Paragraphs(_) => None,
+            TextLayout::Single(_) | TextLayout::Paragraphs(_) | TextLayout::Custom(_) => None,
+        }
+    }
+
+    /// The provider-measured text geometry, when laid out by a [`crate::TextMeasurer`].
+    pub fn custom(&self) -> Option<&crate::MeasuredText> {
+        match self {
+            TextLayout::Custom(c) => Some(&c.measured),
+            TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Paragraphs(_) => None,
         }
     }
 
@@ -33,6 +42,7 @@ impl TextLayout {
             TextLayout::Single(l) => TextFlow::Single(l),
             TextLayout::Columns(c) => TextFlow::Columns(c),
             TextLayout::Paragraphs(p) => TextFlow::Paragraphs(p),
+            TextLayout::Custom(c) => TextFlow::Custom(c),
         }
     }
 
@@ -42,12 +52,13 @@ impl TextLayout {
             TextLayout::Single(l) => Rc::as_ptr(l) as usize,
             TextLayout::Columns(c) => Rc::as_ptr(c) as usize,
             TextLayout::Paragraphs(p) => Rc::as_ptr(p) as usize,
+            TextLayout::Custom(c) => Rc::as_ptr(c) as usize,
         }
     }
 
     pub fn content_key(&self) -> Option<u64> {
         match self {
-            TextLayout::Single(_) | TextLayout::Columns(_) => None,
+            TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => None,
             TextLayout::Paragraphs(p) => Some(p.whole),
         }
     }
@@ -80,6 +91,10 @@ pub struct ParagraphLayout {
     pub(super) text_indent_px: f32,
     /// Continuation-line hanging indent applied to wrapped lines of every paragraph.
     pub(super) hanging_indent: HangingIndent,
+    /// Per-source-line horizontal layout overrides (normalized, trailing defaults trimmed).
+    pub(super) line_layouts: Box<[LineLayout]>,
+    /// Display scale this layout was broken at (used for empty-paragraph `first_line_x`).
+    pub(super) scale: f32,
     /// [`Block::Code`] spacing and gutter settings this layout was built with.
     pub(super) code_block: crate::CodeBlockLayout,
     /// Its text's shape key, which its layouts at other widths are cached under.
@@ -119,9 +134,15 @@ impl ParagraphLayout {
 
     /// Rebuilds this layout after filling waiting paragraphs, preserving all metadata fields
     /// (exhaustive destructure prevents field drift across fills).
+    /// Device-pixel first-line offset from [`LineLayout::first_line_x`] for paragraph `para_idx`.
+    #[inline]
+    pub(crate) fn line_layout_first_px(&self, para_idx: usize) -> f32 {
+        self.line_layouts.get(para_idx).map_or(0.0, |ll| line_break::indent_px(ll.first_line_x, self.scale))
+    }
+
     pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
-        let Self { paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, code_block, whole, newline, blank_box, disjoint_spans, keyed } = self;
-        Self { paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
+        let Self { paragraphs: _, line_widgets, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole, newline, blank_box, disjoint_spans, keyed } = self;
+        Self { paragraphs, line_widgets: line_widgets.clone(), width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(), scale: *scale, code_block: *code_block, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
     }
 
     /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)
@@ -264,6 +285,15 @@ impl<'a> Piece<'a> {
         self.strikes(overlines)
     }
 
+    /// Styled [`TextDecoration`] ranges over its words, on its shaped text.
+    pub fn text_decorations<'s>(&self, decorations: &'s [TextDecoration]) -> Cow<'s, [TextDecoration]> {
+        if self.whole || decorations.is_empty() { return Cow::Borrowed(decorations); }
+        Cow::Owned(decorations.iter().filter_map(|&d| {
+            let (a, b) = self.clip(d.start as usize, d.end as usize)?;
+            Some(d.with_range(a..b))
+        }).collect())
+    }
+
     /// [`SpanBoxRun`]s meeting its words, clipped to its paragraph on its shaped text.
     pub fn span_boxes<'s>(&self, span_boxes: &'s [SpanBoxRun]) -> Cow<'s, [SpanBoxRun]> {
         if self.whole || span_boxes.is_empty() { return Cow::Borrowed(span_boxes); }
@@ -403,6 +433,72 @@ pub enum TextFlow<'a> {
     Single(&'a Layout<Ink>),
     Columns(&'a crate::ColumnLayout),
     Paragraphs(&'a ParagraphLayout),
+    Custom(&'a crate::CustomTextLayout),
+}
+
+pub(super) fn move_line_columns(
+    cl: &crate::ColumnLayout,
+    at: usize,
+    side: parley::layout::Affinity,
+    down: bool,
+    goal: Option<f32>,
+    strict: bool,
+) -> Option<(usize, parley::layout::Affinity, f32)> {
+    let total = cl.columns.last().map_or(0, |c| c.lines.end);
+    if total == 0 {
+        return None;
+    }
+    let (idx, _) = cursor::line_for_cursor(&cl.layout, at, side)?;
+    let idx = idx.min(total - 1);
+    let src_col = cl.column_for_line(idx)?;
+    let cur = parley::editing::Cursor::from_byte_index(&cl.layout, at, side);
+    let bb = cursor_geometry(&cur, &cl.layout, 0.0);
+    let local_x = goal.map_or(bb.x0 as f32, |gx| gx - src_col.x);
+    let next_idx = if down {
+        if idx + 1 >= total {
+            return None;
+        }
+        idx + 1
+    } else if idx == 0 {
+        return (!strict).then_some((0, parley::layout::Affinity::Downstream, src_col.x + local_x));
+    } else {
+        idx - 1
+    };
+    let dst_col = cl.column_for_line(next_idx)?;
+    let m = *cl.layout.get(next_idx)?.metrics();
+    let hit = cursor::cursor_from_point_in_lines(
+        &cl.layout,
+        dst_col.lines.clone(),
+        local_x,
+        (m.block_min_coord + m.block_max_coord) * 0.5,
+    );
+    Some((hit.index(), hit.affinity(), dst_col.x + local_x))
+}
+
+impl TextFlow<'_> {
+    /// First visual line's alphabetic baseline offset from the layout's top edge in device px
+    /// (`parley::LineMetrics::baseline`), or `None` when the flow has no finite line metrics.
+    #[doc(hidden)]
+    pub fn first_baseline(self) -> Option<f32> {
+        let b = match self {
+            TextFlow::Custom(c) => c.first_baseline(),
+            TextFlow::Single(l) => l.get(0).map(|line| line.metrics().baseline),
+            TextFlow::Columns(c) => match c.columns.first() {
+                Some(col) => c.layout.get(col.lines.start).map(|line| line.metrics().baseline + col.y_offset),
+                None => c.layout.get(0).map(|line| line.metrics().baseline),
+            },
+            TextFlow::Paragraphs(p) => {
+                let first = p.paragraphs.first()?;
+                let base = if !first.shaped || first.start == first.end {
+                    p.blank_box[0]
+                } else {
+                    first.layout.get(0).map_or(p.blank_box[0], |line| line.metrics().baseline)
+                };
+                Some(first.y + base)
+            }
+        }?;
+        b.is_finite().then_some(b)
+    }
 }
 
 /// Where a point lands in a text.

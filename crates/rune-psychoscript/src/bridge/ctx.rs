@@ -17,6 +17,17 @@ const POOL_MAX_BUFFERS: usize = 8;
 const POOL_MAX_NAME_BYTES: usize = 4096;
 const POOL_MAX_ENTRIES: usize = 128;
 
+pub(crate) fn clear_obj_entries_pool() {
+    OBJ_ENTRIES_POOL
+        .try_with(|p| {
+            if let Ok(mut pool) = p.try_borrow_mut() {
+                pool.clear();
+                pool.shrink_to_fit();
+            }
+        })
+        .ok();
+}
+
 struct PooledEntries(ObjEntries);
 
 impl PooledEntries {
@@ -268,9 +279,30 @@ impl<'a> HostCtx<'a> {
 
     // ---- Objects & Arrays ---------------------------------------------------------------------
 
+    /// Interns a host-known property `name` into the bounded global [`Key`] table.
+    ///
+    /// # Panics
+    ///
+    /// Panics in both debug and release builds if inserting `name` would exceed
+    /// [`MAX_INTERNED_KEYS`](crate::bridge::MAX_INTERNED_KEYS) or
+    /// [`MAX_INTERNED_BYTES`](crate::bridge::MAX_INTERNED_BYTES). Use [`Self::try_key`] for
+    /// fallible interning, [`Key::new`] for compile-time static names, and [`Self::obj_get_str`] /
+    /// [`Self::obj_set_str`] for dynamic or untrusted keys.
     #[inline]
     pub fn key(&mut self, name: &str) -> Key {
         Key::intern(name)
+    }
+
+    /// Fallibly interns a host-known property `name`, returning `None` if inserting a new entry
+    /// would exceed [`MAX_INTERNED_KEYS`](crate::bridge::MAX_INTERNED_KEYS) or
+    /// [`MAX_INTERNED_BYTES`](crate::bridge::MAX_INTERNED_BYTES).
+    ///
+    /// Already-interned keys always return `Some` even after the table is full. For dynamic or
+    /// untrusted keys, prefer [`Self::obj_get_str`] and [`Self::obj_set_str`].
+    #[inline]
+    #[must_use]
+    pub fn try_key(&self, name: &str) -> Option<Key> {
+        Key::try_intern(name)
     }
 
     #[inline]
@@ -337,6 +369,28 @@ impl<'a> HostCtx<'a> {
         self.raw.borrow_mut().array_get(a, index)
     }
 
+    /// Reads `a[index]`, returning any thrown JS getter exception instead of swallowing it.
+    #[inline]
+    pub(crate) fn try_array_get(&self, a: Val, index: usize) -> Result<Val, Val> {
+        if !self.is_array(a) {
+            return Ok(Val::Undefined);
+        }
+        self.raw.borrow_mut().try_array_get(a, index)
+    }
+
+    /// Current temporary slot watermark for this call frame.
+    #[inline]
+    pub(crate) fn slot_mark(&self) -> usize {
+        self.raw.borrow().slot_mark()
+    }
+
+    /// Reclaims temporary `Val::Slot` entries interned after `mark`.
+    /// Callers must ensure no `Val` allocated after `mark` is used afterward.
+    #[inline]
+    pub(crate) fn truncate_slots(&self, mark: usize) {
+        self.raw.borrow_mut().truncate_slots(mark);
+    }
+
     #[inline]
     pub fn array_push(&mut self, a: Val, item: Val) {
         if self.is_array(a) {
@@ -370,6 +424,27 @@ impl<'a> HostCtx<'a> {
         f: impl Fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val> + 'static,
     ) -> Val {
         self.raw.borrow_mut().new_local_fn(name, Box::new(f))
+    }
+
+    /// Creates a GC-reclaimed stateless direct JS function without an intermediate `Box`.
+    #[inline]
+    pub(crate) fn new_static_fn(
+        &mut self,
+        name: &str,
+        f: fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>,
+    ) -> Val {
+        self.raw.borrow_mut().new_static_fn(name, f)
+    }
+
+    /// Creates a GC-reclaimed indexed direct JS function without an intermediate `Box`.
+    #[inline]
+    pub(crate) fn new_indexed_fn(
+        &mut self,
+        name: &str,
+        index: usize,
+        f: fn(&mut HostCtx<'_>, DirectArgs<'_>, usize) -> Result<Val, Val>,
+    ) -> Val {
+        self.raw.borrow_mut().new_indexed_fn(name, index, f)
     }
 
     /// Creates a one-shot GC-reclaimed single-thread direct JS function whose closure is dropped
@@ -410,8 +485,8 @@ impl<'a> HostCtx<'a> {
             let Some(settle) = ctx.pin_fn(args.get(0)) else {
                 return Err(ctx.type_error("async submit missing settle"));
             };
-            let done = shared.job();
-            let job_id = done.id;
+            let done = shared.job_for(ctx.vm_id());
+            let job_id = done.id();
             ctx.with_user_data_mut::<Sched, _>(|s| s.register_job(job_id, settle));
             if let Err(err) = f(ctx, args.tail(), done) {
                 if let Some(Some(handle)) =

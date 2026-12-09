@@ -454,7 +454,7 @@ impl<S: 'static> OtpInput<S> {
                 .center()
                 .child(input);
             if !self.disabled {
-                cell = cell.on_press_tx(move |_: &mut S, tx| tx.focus(focus_key.clone(), false));
+                cell = cell.on_press(move |_: &mut S, tx: &mut Tx| tx.focus(focus_key.clone(), false));
             }
             strip = strip.child(cell);
         }

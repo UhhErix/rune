@@ -41,26 +41,27 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as backend;
 #[cfg(any(target_os = "windows", test))]
-mod nv12;
+pub(crate) mod nv12;
 #[cfg(any(target_os = "windows", test))]
 mod pcm;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod phases;
 mod player;
+mod probe;
 mod source;
 mod thumbnails;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod turn;
-#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_arch = "wasm32", feature = "web-video"))))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
 mod unsupported;
-#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_arch = "wasm32", feature = "web-video"))))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
 use unsupported as backend;
 mod waker;
-#[cfg(any(all(target_arch = "wasm32", feature = "web-video"), test))]
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "web-video")), allow(dead_code))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")), allow(dead_code))]
 mod web;
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 use self::web as backend;
 #[cfg(target_os = "windows")]
 mod windows;
@@ -81,8 +82,12 @@ pub use player::Kind;
 pub use player::Player;
 pub use player::PlayerState;
 pub use player::Video;
+pub use probe::MediaInfo;
+pub use probe::probe_media;
+pub use source::ByteStream;
 pub use source::MediaRequest;
 pub use source::MediaSource;
+pub use source::MediaStream;
 pub use thumbnails::Thumbnail;
 pub use thumbnails::ThumbnailPrecision;
 pub use thumbnails::ThumbnailRequest;
@@ -220,9 +225,24 @@ pub(crate) fn headless_clock() -> Option<f64> {
 #[cfg(test)]
 mod clock_tests;
 #[cfg(test)]
+mod probe_tests;
+#[cfg(test)]
+#[path = "source_tests.rs"]
+mod source_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod thumbnails_tests;
+#[cfg(test)]
+#[cfg(not(target_os = "macos"))]
+#[path = "macos/pip_state.rs"]
+#[allow(dead_code)]
+mod mac_pip_state;
+#[cfg(test)]
+#[cfg(not(target_os = "macos"))]
+#[path = "macos/playback.rs"]
+#[allow(dead_code)]
+mod mac_playback;
 #[cfg(test)]
 #[cfg(not(target_os = "windows"))]
 #[path = "windows/machine.rs"]

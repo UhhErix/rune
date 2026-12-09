@@ -519,3 +519,198 @@ fn paint_keep_repaints_rebuilt_nodes_on_every_change_kind() {
     assert_eq!(strict.core().paint.keep.check_mismatches, 0, "resize: strict check mismatch");
     assert_paint_matches(&copy, &fresh, "resize");
 }
+
+#[test]
+fn scoped_focus_invalidation_keeps_unrelated_subtrees_and_repaints_all_focus_dependents() {
+    #[derive(Clone)]
+    struct State {
+        show_a: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let blue = Color { r: 0.1, g: 0.3, b: 0.9, a: 1.0 };
+        let dim = Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 };
+        let card = Color { r: 0.35, g: 0.35, b: 0.35, a: 1.0 };
+        let sidebar = col()
+            .key("sidebar")
+            .size(80.0, 200.0)
+            .fill(dim)
+            .child(el().key("side-a").size(60.0, 20.0).fill(card))
+            .child(el().key("side-b").size(60.0, 20.0).fill(card));
+        let mut wrap = col()
+            .key("wrap")
+            .size(120.0, 40.0)
+            .fill(dim)
+            .focus_within_ring(2.0, 1.0, Color::WHITE)
+            .focus_within_flat();
+        if s.show_a {
+            wrap = wrap.child(el().key("btn-a").size(80.0, 24.0).fill(card).focusable(true));
+        }
+        let btn_b = col()
+            .key("btn-b")
+            .size(80.0, 24.0)
+            .focusable(true)
+            .no_focus_ring()
+            .child(
+                el().key("btn-b-inner")
+                    .size(60.0, 18.0)
+                    .border(1.0, dim)
+                    .focus_border(Color::WHITE)
+                    .focus_fill(blue),
+            );
+        let remote = el()
+            .key("remote-ring")
+            .size(30.0, 20.0)
+            .fill(dim)
+            .focus_ring_for("btn-b", 2.0, 1.0, Color::WHITE);
+        let group_box = row()
+            .key("gbox")
+            .size(120.0, 30.0)
+            .child(el().key("btn-c").size(60.0, 24.0).fill(card).focusable(true))
+            .child(
+                el().key("group-mark")
+                    .size(20.0, 20.0)
+                    .fill(Color::WHITE)
+                    .group_opacity(0.2, 1.0)
+                    .group_focus_within("gbox"),
+            );
+        row()
+            .size(320.0, 220.0)
+            .child(sidebar)
+            .child(col().key("main").child(wrap).child(btn_b).child(remote).child(group_box))
+    }
+
+    let dt = 1.0 / 60.0;
+    let init = State { show_a: true };
+    let mut strict = Runtime::new(init.clone(), view, (320.0, 220.0), Env::new(true, 1.0));
+    let mut copy = Runtime::new(init.clone(), view, (320.0, 220.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new(init, view, (320.0, 220.0), Env::new(true, 1.0));
+    copy.core_mut().paint.keep.force_copy = true;
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.frame(0.0);
+        rt.frame(dt);
+    }
+
+    let check_step = |strict: &mut Runtime<State>, copy: &mut Runtime<State>, fresh: &mut Runtime<State>, label: &str| {
+        strict.frame(dt);
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+        let side_i = idx_of(strict, "sidebar");
+        assert!(strict.core().paint.keep.on, "{label}: PaintKeep must stay enabled across focus change");
+        assert!(strict.core().paint.keep.clean[side_i], "{label}: unrelated sidebar subtree must stay clean");
+        #[cfg(debug_assertions)]
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "{label}: strict check mismatch");
+        assert_paint_matches(copy, fresh, label);
+    };
+
+    for label in ["tab to btn-a (default ring + focus_within)", "tab to btn-b (descendant focus_fill/border + ring_for)", "tab to btn-c (group_focus_within)", "tab wraps to btn-a"] {
+        let prev = strict.core().kbd.focus.path().map(str::to_owned);
+        for rt in [&mut strict, &mut copy, &mut fresh] {
+            rt.key(KeyEvent { key: Key::Tab, mods: Default::default() });
+        }
+        check_step(&mut strict, &mut copy, &mut fresh, label);
+        assert_ne!(strict.core().kbd.focus.path(), prev.as_deref(), "{label}: focus should move");
+    }
+
+    // Clicking btn-b switches keyboard modality flags without wiping unrelated subtrees.
+    let br = strict.core().paint.drawn[idx_of(&strict, "btn-b")];
+    let (bx, by) = ((br[0] + br[2]) * 0.5, (br[1] + br[3]) * 0.5);
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+    }
+    check_step(&mut strict, &mut copy, &mut fresh, "pointer click modality flip");
+
+    // Focus btn-a again and unmount it so prev_focus no longer exists in tree.nodes (prefix-peel).
+    for step in 0..4 {
+        if strict.core().kbd.focus.path().is_some_and(|p| p.ends_with("btn-a")) {
+            break;
+        }
+        for rt in [&mut strict, &mut copy, &mut fresh] {
+            rt.key(KeyEvent { key: Key::Tab, mods: Default::default() });
+        }
+        check_step(&mut strict, &mut copy, &mut fresh, &format!("refocus btn-a step {step}"));
+    }
+    assert!(strict.core().kbd.focus.path().is_some_and(|p| p.ends_with("btn-a")));
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.update(|s, tx| {
+            s.show_a = false;
+            tx.instant();
+        });
+    }
+    check_step(&mut strict, &mut copy, &mut fresh, "unmount focused btn-a clears wrap focus_within");
+}
+
+#[test]
+fn paint_keep_repaints_children_inside_rotated_layer_and_preserves_unturned_drawn() {
+    #[derive(Clone)]
+    struct State {
+        angle: f32,
+        tick: u32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .items_start()
+            .padding(50.0)
+            .child(
+                el().key("bar")
+                    .size(100.0, 20.0)
+                    .fill(Color::WHITE)
+                    .rotate(s.angle)
+                    .child(el().key("dot").size(10.0, 10.0).fill(Color::BLACK)),
+            )
+            .child(el().key("aside").size(20.0, 20.0).fill(Color::WHITE))
+            .child(el().key("ticker").size(10.0, 10.0).opacity(if s.tick % 2 == 0 { 1.0 } else { 0.8 }))
+    }
+
+    let make = || Runtime::new(State { angle: 0.0, tick: 0 }, view, (200.0, 200.0), Env::new(true, 1.0));
+    let (mut strict, mut copy, mut fresh) = (make(), make(), make());
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    copy.core_mut().paint.keep.force_copy = true;
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.frame(0.0);
+    }
+
+    let dt = 1.0 / 60.0;
+    // 0.0 -> 0.4 enters rotation (`turn_index` 0 -> 1); 0.4 -> 0.9 changes angle while reusing
+    // `turn_index == 1`; 0.9 -> 0.9 keeps static rotation (`unturned_drawn` must stay populated);
+    // 0.9 -> 0.0 -> 0.0 returns upright so `bar` and `dot` can be kept again.
+    let steps = [
+        (0.4f32, "enter turn"),
+        (0.9, "advance turn with same turn_scratch index"),
+        (0.9, "static turn retains unturned_drawn"),
+        (0.0, "return upright"),
+        (0.0, "resting upright resumes keeping"),
+    ];
+    for (step, &(angle, label)) in steps.iter().enumerate() {
+        for rt in [&mut strict, &mut copy, &mut fresh] {
+            rt.update(|s, tx| {
+                s.angle = angle;
+                s.tick = (step + 1) as u32;
+                tx.instant();
+            });
+        }
+        strict.frame(dt);
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+
+        #[cfg(debug_assertions)]
+        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "{label}: strict mismatch");
+        assert_paint_matches(&copy, &fresh, label);
+        assert_eq!(
+            copy.core().paint.unturned_drawn,
+            fresh.core().paint.unturned_drawn,
+            "{label}: unturned_drawn differs",
+        );
+        let dot = idx_of(&copy, "dot");
+        assert_eq!(copy.core().paint.keep.recs[dot].keep, angle == 0.0, "{label}: dot keep flag");
+        if angle != 0.0 {
+            assert_ne!(copy.core().paint.unturned_drawn[dot].0, [0.0; 4], "{label}: dot unturned_drawn zeroed");
+        }
+    }
+    assert!(copy.core().paint.keep.last_kept >= 3, "upright bar, dot, and aside should be kept again");
+}

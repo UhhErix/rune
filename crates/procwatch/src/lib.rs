@@ -4,8 +4,9 @@
 //!   peak, resident size, total CPU including threads that have exited, open file descriptors,
 //!   and each live thread's name and CPU. [`snapshot_of`] reads the same of another process of
 //!   this user, with no task port, so it works on a hardened release build.
-//! - [`usage`]: just the footprint, its peak, resident size and open files, without walking
-//!   threads or touching the heap counters: cheap enough for a recorder to sample every second.
+//! - [`usage`]: just the footprint, its peak, resident size, total CPU time and open files,
+//!   without walking threads or touching the heap counters: cheap enough for a recorder to sample
+//!   every second.
 //! - [`alloc::Counting`]: an optional counting global allocator for dev builds and tests.
 //! - [`Gauge`]: named byte counts for memory the allocator never sees (pixel buffers,
 //!   IOSurfaces, GPU textures). With both, [`Snapshot::unaccounted`] is the footprint nothing
@@ -16,8 +17,8 @@
 //!   hands each warning to a callback.
 //! - [`serve`]: a fresh snapshot as JSON on a loopback port, for a dev panel or `curl`.
 //!
-//! [`usage`] reads process memory on macOS, Windows, and Linux; [`snapshot`] and [`watch`]
-//! are macOS-only for now and return `None` / no-op elsewhere.
+//! [`usage`] reads process memory and CPU time on macOS, Windows, and Linux; [`snapshot`] and
+//! [`watch`] are macOS-only for now and return `None` / no-op elsewhere.
 
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
@@ -26,8 +27,11 @@ pub mod gauge;
 mod usage;
 
 pub use gauge::Gauge;
+pub use gauge::GaugeKind;
 pub use gauge::Lease;
+pub use gauge::external_gauges;
 pub use gauge::gauges;
+pub use gauge::gauges_enabled;
 pub use usage::Usage;
 pub use usage::usage;
 
@@ -75,12 +79,19 @@ impl Snapshot {
         (self.cpu_s - self.threads.iter().map(|t| t.cpu_s).sum::<f64>()).max(0.0)
     }
 
-    /// Footprint minus the counted Rust heap and every gauge; `None` without
-    /// [`alloc::Counting`]. It has a floor (code, stacks, allocator overhead, system
-    /// libraries), so watch it grow rather than reading it alone.
+    /// Footprint minus the counted Rust heap and every external ([`Gauge::new`]) gauge; `None`
+    /// without [`alloc::Counting`]. Rust-heap breakdown gauges ([`Gauge::heap`]) are already
+    /// inside `heap.live` and are not subtracted again. It has a floor (code, stacks, allocator
+    /// overhead, system libraries), so watch it grow rather than reading it alone.
     pub fn unaccounted(&self) -> Option<i64> {
         let heap = self.heap.as_ref()?;
-        Some(self.footprint as i64 - heap.live.max(0) - self.gauges.iter().map(|(_, b)| b).sum::<i64>())
+        let external: i64 = self
+            .gauges
+            .iter()
+            .filter(|(name, _)| !gauge::is_heap(name))
+            .map(|(_, b)| *b)
+            .sum();
+        Some(self.footprint as i64 - heap.live.max(0) - external)
     }
 
     pub fn to_json(&self) -> String {
@@ -200,6 +211,9 @@ pub(crate) fn macos_usage() -> Usage {
         out.footprint = Some(u.ri_phys_footprint);
         out.footprint_peak = Some(u.ri_lifetime_max_phys_footprint);
         out.resident = Some(u.ri_resident_size);
+        out.cpu_time = mach_timebase().and_then(|(numer, denom)| {
+            usage::duration_from_mach_ticks(u.ri_user_time, u.ri_system_time, numer, denom)
+        });
     }
     out
 }
@@ -237,10 +251,11 @@ fn open_fds(pid: i32) -> Option<u32> {
     }
 }
 
-/// `rusage_info` times are mach ticks (nanoseconds on Intel, 125/3 ns on Apple silicon).
+/// Returns `(numer, denom)` from `mach_timebase_info`, or `None` if the call fails or either
+/// component is zero.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn ticks_to_seconds() -> f64 {
+fn mach_timebase() -> Option<(u32, u32)> {
     #[repr(C)]
     struct Timebase {
         numer: u32,
@@ -250,9 +265,20 @@ fn ticks_to_seconds() -> f64 {
         fn mach_timebase_info(info: *mut Timebase) -> i32;
     }
     let mut base = Timebase { numer: 0, denom: 0 };
-    // SAFETY: fills `base`.
-    unsafe { mach_timebase_info(&mut base) };
-    if base.denom == 0 { 1e-9 } else { base.numer as f64 / base.denom as f64 / 1e9 }
+    // SAFETY: `base` matches `mach_timebase_info_data_t` and is writable for this call.
+    if unsafe { mach_timebase_info(&mut base) } != 0 || base.numer == 0 || base.denom == 0 {
+        return None;
+    }
+    Some((base.numer, base.denom))
+}
+
+/// `rusage_info` times are mach ticks (nanoseconds on Intel, 125/3 ns on Apple silicon).
+#[cfg(target_os = "macos")]
+fn ticks_to_seconds() -> f64 {
+    match mach_timebase() {
+        Some((numer, denom)) => numer as f64 / denom as f64 / 1e9,
+        None => 1e-9,
+    }
 }
 
 #[derive(Clone, Debug)]

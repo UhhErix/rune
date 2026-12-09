@@ -88,7 +88,7 @@ impl PointerDrag {
         }
         Some(
             node(path)
-                .and_then(|n| n.key.clone())
+                .and_then(|n| n.key.as_deref().map(str::to_owned))
                 .unwrap_or_else(|| path.clone()),
         )
     }
@@ -180,7 +180,7 @@ impl RuntimeCore {
                         self.pointer.dnd = PointerDrag::Idle;
                         return false;
                     };
-                    (n.key.clone(), src, n.handlers.on_drag_end.clone())
+                    (n.key.as_deref().map(str::to_owned), src, n.handlers.on_drag_end.clone())
                 };
                 let Some(payload) = src.payload.as_ref().and_then(|f| f(app.states_ref())) else {
                     self.pointer.dnd = PointerDrag::Idle;
@@ -246,7 +246,7 @@ impl RuntimeCore {
 
     /// Whether node `i` is the floating drag preview or sits inside it.
     pub(in crate::runtime) fn is_dnd_preview(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
+        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
             .any(|j| self.tree.nodes[j].key.as_deref() == Some(DND_PREVIEW_KEY))
     }
 
@@ -302,7 +302,7 @@ impl RuntimeCore {
             return None;
         }
         let root = self.active_modal().unwrap_or_else(|| self.app_root());
-        std::iter::successors(top, |&i| self.tree.nodes[i].parent)
+        std::iter::successors(top, |&i| self.tree.nodes[i].parent())
             .chain(std::iter::once(root).filter(|&r| r < self.tree.nodes.len()))
             .filter(|&i| self.allowed(i) && !self.subtree_exiting(i) && !self.is_dnd_preview(i))
             .find_map(|i| {
@@ -367,7 +367,7 @@ impl RuntimeCore {
         if let Some((aim, kept)) = new
             && let Some(f) = self.dnd_hover_fn(&aim).or(kept)
         {
-            tx.drop_point = at.and_then(|p| self.dnd_point(&aim.0, p));
+            tx.drop_point = at.and_then(|p| self.dnd_point(&aim.0, p)).map(Box::new);
             f(app.states(), Some(payload), tx);
             tx.drop_point = None;
             ran = true;
@@ -415,7 +415,7 @@ impl RuntimeCore {
                 .as_ref()
                 .and_then(|t| t.on_drop.clone())
             {
-                tx.drop_point = self.dnd_point(&path, at);
+                tx.drop_point = self.dnd_point(&path, at).map(Box::new);
                 f(app.states(), &payload, tx);
                 tx.drop_point = None;
                 outcome = crate::DragOutcome::Moved;
@@ -465,13 +465,13 @@ impl RuntimeCore {
                 tx.commit = tx.commit.instant();
                 let aim = self
                     .dnd_target(app.states_ref(), &payload, (x, y))
-                    .map(|(i, accepted)| (self.tree.nodes[i].path.clone(), accepted));
+                    .map(|(i, accepted)| (self.tree.nodes[i].path.to_string(), accepted));
                 let _ = self.set_dnd_hover(app, aim.clone(), &payload, Some((x, y)), tx);
                 if let Some(aim) = aim
                     && let Some(f) = self.dnd_move_fn(&aim)
                     && let Some(p) = self.dnd_point(&aim.0, (x, y))
                 {
-                    tx.drop_point = Some(p);
+                    tx.drop_point = Some(Box::new(p));
                     f(app.states(), &payload, p, tx);
                     tx.drop_point = None;
                 }

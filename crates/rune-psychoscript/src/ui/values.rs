@@ -13,52 +13,6 @@ pub(crate) enum Value<'a> {
     Other(&'static str),
 }
 
-/// Owned prop value read from a JS [`Val`]. Call [`OwnedValue::as_ref`] to borrow as [`Value`].
-#[derive(Clone)]
-pub(crate) enum OwnedValue {
-    Nil,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Func,
-    Other(&'static str),
-}
-
-impl OwnedValue {
-    #[inline]
-    pub(crate) fn as_ref(&self) -> Value<'_> {
-        match self {
-            OwnedValue::Nil => Value::Nil,
-            OwnedValue::Bool(b) => Value::Bool(*b),
-            OwnedValue::Num(n) => Value::Num(*n),
-            OwnedValue::Str(s) => Value::Str(s.as_str()),
-            OwnedValue::Func => Value::Func,
-            OwnedValue::Other(t) => Value::Other(t),
-        }
-    }
-}
-
-/// Classifies `v` into an [`OwnedValue`].
-#[inline]
-pub(crate) fn read(ctx: &HostCtx<'_>, v: Val) -> OwnedValue {
-    if v.is_nullish() {
-        return OwnedValue::Nil;
-    }
-    if let Some(b) = v.as_bool() {
-        return OwnedValue::Bool(b);
-    }
-    if let Some(n) = v.as_f64() {
-        return OwnedValue::Num(n);
-    }
-    if let Some(s) = ctx.as_str(v) {
-        return OwnedValue::Str(s);
-    }
-    if ctx.is_fn(v) {
-        return OwnedValue::Func;
-    }
-    OwnedValue::Other(ctx.type_name(v))
-}
-
 /// Classifies `v` into a borrowed [`Value`] without allocating a `String` for JS string values.
 ///
 /// Note: `f` must not mutably borrow `ctx` while running.
@@ -232,35 +186,10 @@ pub(crate) fn xy_pair(
     Ok(out)
 }
 
-/// Maps a WAI-ARIA role name to the static string `El::set_role` expects.
+/// Maps a canonical Rune accessibility role name to the static string `El::set_role` expects.
+#[inline]
 pub(crate) fn role(s: &str) -> Option<&'static str> {
-    Some(match s {
-        "none" => "none",
-        "group" => "group",
-        "region" => "region",
-        "button" => "button",
-        "link" => "link",
-        "switch" => "switch",
-        "checkbox" => "checkbox",
-        "radio" => "radio",
-        "tab" => "tab",
-        "tablist" => "tablist",
-        "list" => "list",
-        "listitem" => "listitem",
-        "heading" => "heading",
-        "img" => "img",
-        "status" => "status",
-        "timer" => "timer",
-        "alert" => "alert",
-        "slider" => "slider",
-        "spinbutton" => "spinbutton",
-        "textbox" => "textbox",
-        "progressbar" => "progressbar",
-        "dialog" => "dialog",
-        "combobox" => "combobox",
-        "tooltip" => "tooltip",
-        _ => return None,
-    })
+    rune::a11y::intern_role(s)
 }
 
 pub(crate) fn name(v: Value<'_>) -> &'static str {
@@ -334,3 +263,7 @@ pub(crate) fn push_num(out: &mut String, n: f64) {
         write!(out, "{n}").ok();
     }
 }
+
+#[cfg(test)]
+#[path = "values_tests.rs"]
+mod tests;

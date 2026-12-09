@@ -21,7 +21,7 @@ mod trailing;
 mod travel;
 
 use layout::D;
-use phase::{Act, Event as PhaseEvent, Presence, sample_fx};
+use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
 
 const NONE: u32 = u32::MAX;
 const B: usize = prop::BUILTIN_COUNT;
@@ -289,6 +289,8 @@ pub(super) struct Node {
     /// Its subtree presents again in the walk under way. Written for each node before its
     /// children read it, so it is never stale where it's read.
     cascades: bool,
+    /// Already queued in `Scene::to_remove` for end-of-frame unmount (avoids O(E²) `.contains`).
+    retiring: bool,
     /// Root-space layout rect this frame (unsnapped) and the origin children ride (with offsets).
     world: Rect,
     origin: Vec2,
@@ -327,11 +329,22 @@ struct Rest {
     /// Root-space presented rect with every track at its target, and the origin children rest on.
     rect: Rect,
     origin: Vec2,
+    /// Unquantized root-space presented vertical origin accumulated in `f64` across ancestor
+    /// frames so deep/scrolled subtrees avoid `f32` binade rounding on small child insets.
+    origin_y: f64,
+    /// Unquantized root-space resting vertical origin matching `rect.y`, accumulated in `f64`.
+    rest_y: f64,
     /// `rect` differs from where the node is this frame.
     moving: bool,
 }
 
-const REST_ZERO: Rest = Rest { rect: Rect::ZERO, origin: Vec2::ZERO, moving: false };
+const REST_ZERO: Rest = Rest {
+    rect: Rect::ZERO,
+    origin: Vec2::ZERO,
+    origin_y: 0.0,
+    rest_y: 0.0,
+    moving: false,
+};
 
 /// The render thread's animated tree.
 pub struct Scene {
@@ -350,6 +363,9 @@ pub struct Scene {
     #[cfg(test)]
     pub(super) force_full_present: bool,
     out: Vec<Presented>,
+    /// Subset of `out` node ids whose paint-visible pose changed (or whose own tracks/props were
+    /// marked dirty), skipping descendants cascaded from an ancestor whose origin stayed still.
+    paint_changed: Vec<NodeId>,
     /// What [`Scene::present`] presented after the motion trace wrote its frame, for the next.
     late: Vec<Presented>,
     /// Nodes currently in [`Phase::Exiting`], in no fixed order.
@@ -365,8 +381,16 @@ pub struct Scene {
     handovers: Vec<Handover>,
     /// Per-node enter/exit curves overriding `Transition::springs` (`set_transition_motion`).
     transition_motion: FxMap<u64, (Anim, Anim)>,
+    /// Per-node enter/exit curves for non-spatial transition effects (`opacity` and `blur`),
+    /// overriding `Transition::springs` / `transition_motion` (`set_transition_opacity_motion`).
+    transition_opacity_motion: FxMap<u64, (Anim, Anim)>,
+    /// Sparse track cache for `prop::PRESENCE_OPACITY` so `Node::tracks` keeps `BUILTIN_COUNT`.
+    presence_opacity_tracks: FxMap<u64, TrackId>,
     /// `keep_flights`: landings leave motion already on its way to the same value.
     keep: bool,
+    /// Monotonic counter bumped on presence-mutating operations (`insert`, `remove`, `unmount`,
+    /// `reenter`, finished exit removal) so callers can detect external mutations.
+    mutation_gen: u64,
 }
 
 impl Default for Scene {
@@ -393,6 +417,7 @@ impl Scene {
             #[cfg(test)]
             force_full_present: false,
             out: Vec::new(),
+            paint_changed: Vec::new(),
             late: Vec::new(),
             exiting: Vec::new(),
             exited: Carry::new(),
@@ -402,7 +427,10 @@ impl Scene {
             intents: Vec::new(),
             handovers: Vec::new(),
             transition_motion: FxMap::default(),
+            transition_opacity_motion: FxMap::default(),
+            presence_opacity_tracks: FxMap::default(),
             keep: false,
+            mutation_gen: 0,
         }
     }
 
@@ -567,10 +595,24 @@ impl Scene {
         let r = &self.rests[self.slot(id)?];
         r.moving.then(|| snap_rect(r.rect, self.store.pixel_scale()))
     }
+    /// Unquantized root-space presented vertical origin (points) accumulated in `f64`.
+    pub fn exact_y_f64(&self, id: NodeId) -> Option<f64> {
+        let i = self.slot(id)?;
+        self.nodes[i].last.map(|_| self.rests[i].origin_y)
+    }
     /// Unquantized resting rect matching [`Self::rest`] (before 1/64 device-px snapping).
     pub fn exact_rest(&self, id: NodeId) -> Option<Rect> {
         let r = &self.rests[self.slot(id)?];
         r.moving.then_some(r.rect)
+    }
+    /// Unquantized root-space resting vertical origin (points) accumulated in `f64`.
+    pub fn exact_rest_y_f64(&self, id: NodeId) -> Option<f64> {
+        let r = &self.rests[self.slot(id)?];
+        r.moving.then_some(r.rest_y)
+    }
+    /// Normalized transform anchor fraction `(ax, ay)` of node `id`.
+    pub fn anchor_frac(&self, id: NodeId) -> Option<Vec2> {
+        Some(self.nodes[self.slot(id)?].anchor)
     }
     /// Root-space layout rect this frame (without this node's own offset or presence offset),
     /// snapped to the same 1/64 device-px grid as [`Presented::rect`].
@@ -582,6 +624,17 @@ impl Scene {
     }
     pub fn is_empty(&self) -> bool {
         self.index.is_empty()
+    }
+
+    /// Monotonic counter bumped whenever a node is inserted, removed, unmounted, or re-entered.
+    #[inline]
+    pub fn mutation_gen(&self) -> u64 {
+        self.mutation_gen
+    }
+
+    #[inline]
+    pub(super) fn bump_mutation_gen(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
     fn slot(&self, id: NodeId) -> Option<usize> {
@@ -597,6 +650,7 @@ impl Scene {
 
     /// Unmounts a node and its subtree now (no exit), reporting them in `exited`.
     fn remove_now(&mut self, i: usize) {
+        self.bump_mutation_gen();
         // Children first.
         let mut c = self.nodes[i].first_child;
         while c != NONE {
@@ -628,18 +682,28 @@ impl Scene {
         {
             self.exiting.swap_remove(k);
         }
-        self.travelling.retain(|&x| x as usize != i);
+        if self.nodes[i].path.is_some() {
+            self.travelling.retain(|&x| x as usize != i);
+        }
         self.store.remove_node(id);
         if !self.transition_motion.is_empty() {
             self.transition_motion.remove(&id.0);
         }
+        if !self.transition_opacity_motion.is_empty() {
+            self.transition_opacity_motion.remove(&id.0);
+        }
+        if !self.presence_opacity_tracks.is_empty() {
+            self.presence_opacity_tracks.remove(&id.0);
+        }
         self.index.remove(&id.0);
         let n = &mut self.nodes[i];
         n.presence = Presence::LANDED;
+        n.path = None;
         n.alive = false;
         n.dirty = false;
         n.paint_dirty = false;
         n.cascades = false;
+        n.retiring = false;
         n.first_child = NONE;
         n.last_child = NONE;
         n.next_sibling = NONE;

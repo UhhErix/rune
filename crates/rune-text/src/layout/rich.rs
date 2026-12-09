@@ -27,6 +27,7 @@ pub struct TextInput<'a> {
     pub line_height_mode: LineHeightMode,
     pub text_indent: f32,
     pub hanging_indent: HangingIndent,
+    pub line_layouts: &'a [LineLayout],
     pub style: TextStyle,
     pub shape_key: Option<u64>,
     pub wrap_anywhere: bool,
@@ -48,7 +49,7 @@ fn keep_cache(cache: bool) -> Keep { if cache { Keep::Cached } else { Keep::Secr
 
 impl<'a> TextInput<'a> {
     pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
-        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS, line_height_mode: LineHeightMode::Relative, text_indent: 0.0, hanging_indent: HangingIndent::None, style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
+        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS, line_height_mode: LineHeightMode::Relative, text_indent: 0.0, hanging_indent: HangingIndent::None, line_layouts: &[], style, shape_key: None, wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn cut(
@@ -314,7 +315,35 @@ impl TextSystem {
         style: TextStyle,
         options: RichLayoutOptions,
     ) -> (f32, f32) {
+        self.content_widths_styled(text, spans, &[], style, options)
+    }
+
+    /// Like [`Self::content_widths_with`], applying per-range [`SpanStyle`] overrides.
+    pub(crate) fn content_widths_styled(
+        &mut self,
+        text: &str,
+        spans: &[Span],
+        span_styles: &[SpanStyle],
+        style: TextStyle,
+        options: RichLayoutOptions,
+    ) -> (f32, f32) {
+        if self.has_measurer() && spans.is_empty() && span_styles.is_empty() {
+            let wrap = if options.wrap_anywhere { PlainWrap::Anywhere } else { PlainWrap::Word };
+            if let (Some(min_m), Some(max_m)) = (
+                self.try_measure_custom(
+                    text, style, TextWidth::MinContent, wrap, options.align,
+                    options.line_height_mode, true, options.mono_tab_columns, 1.0,
+                ),
+                self.try_measure_custom(
+                    text, style, TextWidth::MaxContent, wrap, options.align,
+                    options.line_height_mode, true, options.mono_tab_columns, 1.0,
+                ),
+            ) {
+                return (min_m.width(), max_m.width());
+            }
+        }
         let input = TextInput {
+            span_styles,
             mono_tab_columns: options.mono_tab_columns,
             line_height_mode: options.line_height_mode,
             wrap_anywhere: options.wrap_anywhere,
@@ -410,6 +439,22 @@ impl TextSystem {
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
         self.layout_input(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, Keep::Owned)
+    }
+
+    /// Shapes an ephemeral terminal grid row owned by `GridRow::laid`: skips shared `layouts`,
+    /// `shapes`, and `layout_ids` insertion, and bypasses ICU line/word/dictionary segmentation
+    /// when `max_width` is `None`.
+    #[doc(hidden)]
+    pub fn layout_grid_spec(
+        &mut self,
+        spec: &TextInput<'_>,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+    ) -> Rc<Layout<Ink>> {
+        let keep = if spec.redacted { Keep::Secret } else { Keep::Owned };
+        let no_wrap = max_width.is_none() && !cfg!(all(target_arch = "wasm32", target_os = "unknown"));
+        self.layout_input_mode(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, keep, no_wrap, false, false)
     }
 
     /// [`Self::layout_blocks_inner`] of a cut of `spec`'s content, in its direction.

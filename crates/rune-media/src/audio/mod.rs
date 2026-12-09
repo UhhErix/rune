@@ -9,6 +9,8 @@
 
 mod buffer;
 pub(crate) mod clip;
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+pub(crate) mod coreaudio;
 pub(crate) mod input;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -19,6 +21,8 @@ mod render;
 mod silent;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod unsupported;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod wasapi;
 #[cfg(target_os = "windows")]
 mod windows;
 mod worker;
@@ -938,8 +942,12 @@ impl AudioOutput {
 #[cfg(test)]
 mod buffer_tests;
 #[cfg(test)]
+mod coreaudio_tests;
+#[cfg(test)]
 mod machine_tests;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wasapi_tests;

@@ -1,14 +1,14 @@
 //! TextInput and Textarea (`@opencode/ui` forms/text-input, forms/textarea), and the older
 //! TextField (`components/text-field`).
 
-use rune::{Color, El, Icon, RichStyle, TextEdit, TextStyle, Tx, icon, row, text_input};
+use rune::{Color, El, Icon, RichStyle, TextEdit, TextStyle, icon, row, text_input};
 
 use crate::{Acts, Kit, State};
 
 pub(crate) fn kit_rich_style(k: &Kit) -> RichStyle {
     RichStyle {
-        link: k.c.text_accent,
-        code_fg: None,
+        link: k.role_color(crate::TextRole::Link),
+        code_fg: k.roles.code,
         code_bg: k.c.layer_03,
         code_block_bg: k.c.layer_02,
         quote_bar: k.c.border_strong,
@@ -97,14 +97,16 @@ pub(crate) struct ActionButton {
 
 /// Shared inline action button (copy or clear) inside `TextInput` and `TextField`.
 pub(crate) fn action_button(k: &Kit, spec: ActionButton, disabled: bool, acts: Acts) -> El {
+    let glyph = k.text_size(16.0);
+    let side = spec.side + glyph - 16.0;
     let mut b = row()
         .key(spec.key)
         .role("button")
         .label(spec.label)
-        .size(spec.side, spec.side)
+        .size(side, side)
         .center()
         .radius(spec.radius)
-        .child(icon(spec.glyph, 16.0).color(spec.icon_color))
+        .child(icon(spec.glyph, glyph).color(spec.icon_color))
         .disabled(disabled);
     if let Some(help) = spec.help {
         b = b.help(help);
@@ -171,6 +173,11 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.line_fills(fills));
             self
         }
+        /// See [`El::line_layouts`](rune::El::line_layouts).
+        pub fn line_layouts(mut self, layouts: Vec<rune::LineLayout>) -> Self {
+            self.edits.visual(move |e| e.line_layouts(layouts));
+            self
+        }
         /// See [`El::pill_icon`](rune::El::pill_icon).
         pub fn pill_icon(mut self, icon: impl Fn(&str) -> Option<&'static Icon> + 'static) -> Self {
             self.edits.visual(move |e| e.pill_icon(icon));
@@ -211,6 +218,12 @@ macro_rules! rich_forwarders {
         /// On by default; pass `false` for a steady caret.
         pub fn caret_blink(mut self, on: bool) -> Self {
             self.edits.visual(move |e| e.caret_blink(on));
+            self
+        }
+        /// Configures the insertion caret's geometry and optional smooth pulse animation
+        /// ([`El::caret_style`](rune::El::caret_style)).
+        pub fn caret_style(mut self, style: rune::CaretStyle) -> Self {
+            self.edits.visual(move |e| e.caret_style(style));
             self
         }
         /// The text selection highlight colour, keeping the caret colour
@@ -264,6 +277,13 @@ macro_rules! rich_forwarders {
         /// it opens ([`El::autofocus`](rune::El::autofocus)).
         pub fn autofocus(mut self) -> Self {
             self.edits.visual(El::autofocus);
+            self
+        }
+        /// Select all text when focused via keyboard (`Tab`), `autofocus`, or programmatic focus,
+        /// leaving pointer clicks to place the caret where clicked
+        /// ([`El::select_all_on_focus`](rune::El::select_all_on_focus)). Off by default (`false`).
+        pub fn select_all_on_focus(mut self, on: bool) -> Self {
+            self.edits.visual(move |e| e.select_all_on_focus(on));
             self
         }
     };
@@ -353,6 +373,28 @@ macro_rules! field_hook_forwarders {
         #[doc = concat!($ctor, ".on_edit(|s: &mut App| &mut s.edit).on_pill_press(|s: &mut App, id, _, _| { s.picked = Some(id.to_owned()); true }).build(&k)")]
         /// # ;
         /// ```
+        /// Primary press (left-click or touch tap) interceptor on the inner editor
+        /// ([`El::on_input_press`](rune::El::on_input_press)): runs before focus, caret
+        /// placement, or selection drag. Return `true` to claim the press without disturbing
+        /// focus, caret, existing selection, or scroll offset, or `false` to fall through.
+        /// Skipped when disabled.
+        /// ```
+        /// # use rune::TextEdit;
+        /// # use rune_kit::{Kit, TextArea, TextField, TextInput};
+        /// # struct App { edit: TextEdit, hit: Option<usize> }
+        /// # let s = App { edit: TextEdit::default(), hit: None };
+        /// # let k = Kit::neutral(true);
+        /// # let _ =
+        #[doc = concat!($ctor, ".on_edit(|s: &mut App| &mut s.edit).on_input_press(|s: &mut App, p, _| { s.hit = p.glyph_offset(); false }).build(&k)")]
+        /// # ;
+        /// ```
+        pub fn on_input_press<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, &rune::InputPress, &mut Tx) -> bool + 'static,
+        ) -> Self {
+            self.edits.input_press(f);
+            self
+        }
         pub fn on_pill_press<S: 'static>(
             mut self,
             f: impl Fn(&mut S, &str, rune::PointerPress, &mut Tx) -> bool + 'static,
@@ -453,87 +495,12 @@ pub use area::TextArea;
 pub use field::TextField;
 pub use input::TextInput;
 
-/// Edit bindings collected for the inner text field.
-#[derive(Default)]
-struct EditActs {
-    pub(super) handlers: Vec<Box<dyn FnOnce(El) -> El>>,
-    visual: Vec<Box<dyn FnOnce(El) -> El>>,
-}
-
-impl EditActs {
-    fn edit<S: 'static>(&mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_edit(f)));
-    }
-    fn submit<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_submit(f)));
-    }
-    fn key<S: 'static>(&mut self, f: impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bool + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_input_key(f)));
-    }
-    fn change<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_input_change(f)));
-    }
-    fn selection<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_input_selection(f)));
-    }
-    fn paste<S: 'static>(&mut self, f: impl Fn(&mut S, &rune::ClipboardContent, &mut Tx) -> bool + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_input_paste(f)));
-    }
-    fn copy<S: 'static>(&mut self, f: impl Fn(&mut S, bool, &mut Tx) -> Option<rune::ClipboardContent> + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_input_copy(f)));
-    }
-    fn pill_press<S: 'static>(&mut self, f: impl Fn(&mut S, &str, rune::PointerPress, &mut Tx) -> bool + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_pill_press(f)));
-    }
-    fn pill_secondary<S: 'static>(&mut self, f: impl Fn(&mut S, &str, rune::PointerPress, &mut Tx) -> bool + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_pill_secondary(f)));
-    }
-    fn field_menu<S: 'static>(
-        &mut self,
-        build: impl Fn(&mut S, &rune::FieldMenuContext, rune::PopupMenu) -> rune::PopupMenu + 'static,
-        on_pick: impl Fn(&mut S, &str, &rune::FieldMenuContext, &mut Tx) + 'static,
-    ) {
-        self.handlers.push(Box::new(move |e: El| e.field_menu(build, on_pick)));
-    }
-    fn without_field_menu(&mut self) {
-        self.handlers.push(Box::new(|e: El| e.without_field_menu()));
-    }
-    fn blur<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_focus_lost(f)));
-    }
-    fn focus_change<S: 'static>(&mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_focus_change(f)));
-    }
-    fn secondary_press<S: 'static>(&mut self, f: impl Fn(&mut S, rune::PointerPress, &mut Tx) + 'static) {
-        self.handlers.push(Box::new(move |e: El| e.on_secondary_press(f)));
-    }
-    fn visual(&mut self, f: impl FnOnce(El) -> El + 'static) {
-        self.visual.push(Box::new(f));
-    }
-    fn apply(self, mut e: El, disabled: bool) -> El {
-        for f in self.visual {
-            e = f(e);
-        }
-        if !disabled {
-            for f in self.handlers {
-                e = f(e);
-            }
-        }
-        e
-    }
-}
-
-/// What assistive technology reads for a field's editor: its name (the label, else the
-/// placeholder), a description, and whether it can be used.
-pub(crate) fn name_field(e: El, label: Option<&str>, placeholder: &str, description: Option<&str>, disabled: bool) -> El {
-    let e = match label.filter(|l| !l.is_empty()).or(Some(placeholder).filter(|p| !p.is_empty())) {
-        Some(name) => e.label(name),
-        None => e,
-    };
-    e.description(description.unwrap_or_default()).disabled(disabled)
-}
+pub(crate) use rune_headless::name_field;
+use rune_headless::EditActs;
 
 #[cfg(test)]
 mod builder_tests;
+#[cfg(test)]
+mod select_all_tests;
 #[cfg(test)]
 mod tests;

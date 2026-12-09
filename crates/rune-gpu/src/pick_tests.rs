@@ -33,9 +33,55 @@ fn drm_driver_links_give_their_kernel_driver_name() {
     assert_eq!(driver_name(Path::new("../../../../bus/pci/drivers/xe")).as_deref(), Some("xe"));
     assert_eq!(driver_name(Path::new("../../../../bus/pci/drivers/amdgpu")).as_deref(), Some("amdgpu"));
     assert_eq!(driver_name(Path::new("../../../../bus/platform/drivers/panthor")).as_deref(), Some("panthor"));
+    assert_eq!(driver_name(Path::new("../../../../bus/platform/drivers/v3d")).as_deref(), Some("v3d"));
     assert_eq!(driver_name(Path::new("../../../../bus/virtio/drivers/virtio_gpu")).as_deref(), Some("virtio_gpu"));
     assert_eq!(driver_name(Path::new("")), None);
     assert_eq!(driver_name(Path::new("/")), None);
+}
+
+#[test]
+fn compositor_device_from_links_handles_pci_soc_and_missing_targets() {
+    use super::{CompositorDevice, compositor_device_from_links};
+
+    // Standard PCI GPU (both links resolve).
+    assert_eq!(
+        compositor_device_from_links(
+            Some(Path::new("../../../0000:01:00.0")),
+            Some(Path::new("../../../../bus/pci/drivers/amdgpu")),
+        ),
+        Some(CompositorDevice {
+            pci: Some("0000:01:00.0".to_owned()),
+            driver: Some("amdgpu".to_owned()),
+        })
+    );
+
+    // Non-PCI SoC (e.g. Raspberry Pi 5 X11 DRI3 renderD128 -> v3d): pci is None, driver is kept.
+    assert_eq!(
+        compositor_device_from_links(
+            Some(Path::new("../../../1002000000.v3d")),
+            Some(Path::new("../../../../bus/platform/drivers/v3d")),
+        ),
+        Some(CompositorDevice {
+            pci: None,
+            driver: Some("v3d".to_owned()),
+        })
+    );
+
+    // PCI-only without a driver symlink still yields a device record.
+    assert_eq!(
+        compositor_device_from_links(Some(Path::new("../../../0000:00:02.0")), None),
+        Some(CompositorDevice {
+            pci: Some("0000:00:02.0".to_owned()),
+            driver: None,
+        })
+    );
+
+    // Neither link resolves -> None (triggers graceful fallback).
+    assert_eq!(compositor_device_from_links(None, None), None);
+    assert_eq!(
+        compositor_device_from_links(Some(Path::new("../../../simple-framebuffer.0")), Some(Path::new("/"))),
+        None
+    );
 }
 
 #[test]
@@ -420,5 +466,80 @@ fn app_power_reason_is_not_from_env_keeps_automatic_policy_and_describes_prefere
         Reason::AppPower(LowPower).describe(),
         "app power preference (LowPower)",
     );
+}
+
+#[test]
+fn log_failure_emits_gpu_no_adapter_diagnostic() {
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use std::sync::{Arc, Mutex};
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push(diag.clone());
+        }
+    });
+
+    super::log_failure(r#"no GPU adapter matches WGPU_ADAPTER_NAME="Missing""#);
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Gpu);
+    assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
+    assert_eq!(list[0].code(), DiagnosticCode::GpuNoAdapter);
+    assert_eq!(list[0].window(), None);
+    assert!(list[0].message().contains("no GPU: no GPU adapter matches"));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[allow(unsafe_code)]
+fn dxgi_pick_uses_instance_factory_snapshot_and_rejects_unknown_luid() {
+    use windows::Win32::Foundation::LUID;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12;
+    let instance = wgpu::Instance::new(desc);
+    // SAFETY: borrows the fresh DX12 HAL instance for the duration of this test.
+    let hal = unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }
+        .expect("Windows DX12 instance exposes DX12 HAL");
+    // SAFETY: borrows the instance's live IDXGIFactory4.
+    let factory = unsafe { hal.raw_factory4() };
+
+    let bogus = LUID { LowPart: 0xFFFF_FFFE, HighPart: 0x7FFF_FFFF };
+    // SAFETY: plain read-only LUID lookup on a live IDXGIFactory4.
+    let err = unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(bogus) }
+        .expect_err("synthetic LUID must not exist in DXGI factory");
+    assert_eq!(err.code(), DXGI_ERROR_NOT_FOUND);
+    assert!(
+        matches!(
+            wgpu::hal::dx12::ensure_factory_has_adapter_luid(factory, bogus),
+            Err(wgpu::hal::SurfaceError::Other(_))
+        ),
+        "ensure_factory_has_adapter_luid must refuse unknown LUIDs before CreateSwapChain"
+    );
+
+    let picked = super::pick(&instance, None, false).expect("DX12 pick succeeds on Windows");
+    // SAFETY: borrows the DX12 HAL adapter returned by pick.
+    let adapter_hal = unsafe { picked.adapter.as_hal::<wgpu::hal::api::Dx12>() }
+        .expect("picked adapter is DX12");
+    // SAFETY: reads the live adapter's descriptor.
+    let adapter_desc = unsafe { adapter_hal.as_raw().GetDesc1() }.expect("GetDesc1");
+    // SAFETY: verifies the picked adapter's LUID exists in the exact instance factory.
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(adapter_desc.AdapterLuid) }
+        .expect("picked adapter LUID must exist in the instance's own IDXGIFactory4");
+
+    let sw = super::pick_software(&instance, None).expect("WARP software pick succeeds on Windows");
+    // SAFETY: borrows the DX12 HAL WARP adapter returned by pick_software.
+    let sw_hal = unsafe { sw.adapter.as_hal::<wgpu::hal::api::Dx12>() }
+        .expect("software adapter is DX12");
+    // SAFETY: reads the live software adapter's descriptor.
+    let sw_desc = unsafe { sw_hal.as_raw().GetDesc1() }.expect("GetDesc1");
+    // SAFETY: verifies the picked WARP adapter's LUID exists in the exact instance factory.
+    unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter>(sw_desc.AdapterLuid) }
+        .expect("software adapter LUID must exist in the instance's own IDXGIFactory4");
 }
 

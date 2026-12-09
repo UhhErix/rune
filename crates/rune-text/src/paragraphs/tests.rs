@@ -15,6 +15,7 @@ fn input<'a>(content: &'a str, blocks: &'a [Block], style: TextStyle, dir: TextD
         no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
         text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
         style,
         shape_key: None,
         wrap_anywhere: false,
@@ -153,6 +154,7 @@ fn rich_input<'a>(
         no_wrap_ranges: &[], span_styles: &[], element_features: &[], mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS, line_height_mode: crate::LineHeightMode::Relative,
         text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
         style,
         shape_key: None,
         wrap_anywhere: false,
@@ -168,7 +170,7 @@ fn rich_input<'a>(
 fn as_paragraphs(tl: &TextLayout) -> &Rc<ParagraphLayout> {
     match tl {
         TextLayout::Paragraphs(p) => p,
-        TextLayout::Single(_) | TextLayout::Columns(_) => panic!("expected ParagraphLayout"),
+        TextLayout::Single(_) | TextLayout::Columns(_) | TextLayout::Custom(_) => panic!("expected ParagraphLayout"),
     }
 }
 
@@ -763,6 +765,8 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
         text_indent: indent_pt,
         text_indent_px: indent_px,
         hanging_indent: crate::HangingIndent::None,
+        line_layouts: Box::default(),
+        scale,
         code_block: crate::CodeBlockLayout::DEFAULT,
         whole: pl0.whole,
         shaped_epoch: pl0.shaped_epoch,

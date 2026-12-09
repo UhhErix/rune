@@ -1,9 +1,9 @@
 //! Markdown (pulldown-cmark): headings, paragraphs, emphasis, inline code, code blocks, lists
 //! (with GFM task checkboxes; see [`Markdown::on_task`]), block quotes, rules, links, GFM tables,
 //! ```` ```diff ```` fences and (with the `mermaid` feature) ```` ```mermaid ```` diagrams,
-//! rendered from a [`MarkdownStyle`]. Fences in rust,
-//! js, ts, tsx, json, python, go, swift, sh, sql, html, css and yaml are syntax-coloured by
-//! [`crate::syntax`], or by an app's own highlighter ([`Markdown::highlight`]). Partial input
+//! rendered from a [`MarkdownStyle`]. Fences are syntax-coloured by [`crate::syntax`] when
+//! the default `syntax` feature is enabled (plain monospace otherwise), or by an app's own
+//! highlighter ([`Markdown::highlight`]). Partial input
 //! while streaming is fine: an unclosed fence is a code block that keeps growing (a diagram
 //! fence draws as it grows; see Diagrams).
 //!
@@ -88,26 +88,29 @@ mod memo;
 mod parser;
 mod plain;
 mod render;
+mod shortcuts;
 mod stream;
 mod style;
 mod table;
 mod task;
 mod text_links;
+mod transform;
 
 pub use dialect::Dialect;
-pub use find::{Case, Rendered, find, find_with};
+pub use find::{Case, Rendered, find, find_with, find_with_transform};
 pub use image::{ImageFrame, MissingImage};
 pub use style::MarkdownStyle;
 pub use table::TableShrink;
 pub use task::TaskActiveMark;
 pub use text_links::TextLink;
+pub use transform::{InputEdit, InputTransform, parse_with_transform};
 #[cfg(feature = "mermaid")] pub(crate) use style::DiagramPaint;
 
 use crate::budget::Budget;
 use crate::syntax::{Highlighter, SyntaxTheme};
 pub use crate::syntax::Syntax;
 use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkTargets, LinkWire};
-pub use cache::{parse_cached, parse_cached_with};
+pub use cache::{parse_cached, parse_cached_with, parse_cached_with_transform};
 #[cfg(test)]
 use memo::{block_builds, reset_block_builds};
 pub use highlight::{Highlight, HighlightItem};
@@ -115,8 +118,8 @@ pub use parser::{parse, parse_with};
 
 use autolink::autolink_inline;
 #[cfg(test)]
-use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, stream_cached};
-use cache::{doc_cached_with_meta, stream_cached_with_meta};
+use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta};
+use cache::{doc_cached_with_transform, stream_cached_with_transform};
 use task::{TaskPaint, TaskState, active_box, active_mark};
 use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded};
 #[cfg(test)]
@@ -124,6 +127,7 @@ use parser::parse_doc;
 use render::{Renderer, hash_of, rendered_keys, source_copy};
 #[cfg(test)]
 use render::test_renderer;
+#[cfg(test)]
 use stream::parse_streaming_with;
 
 /// An inline style run.
@@ -145,10 +149,23 @@ pub enum Style {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Inline {
     pub text: String,
-    /// Byte ranges into `text`.
-    pub spans: Vec<(usize, usize, Style)>,
+    /// Packed `u32` byte ranges into `text` (`12 B/entry` vs `24 B/entry` on 64-bit targets).
+    pub spans: Vec<(u32, u32, Style)>,
     /// Byte ranges into `text` and the destination of each link.
     pub links: Vec<(usize, usize, String)>,
+}
+
+const _: () = assert!(std::mem::size_of::<(u32, u32, Style)>() == 12);
+
+/// Pushes a styled byte range onto `spans`, returning `false` without pushing if either offset
+/// exceeds `u32::MAX`.
+#[inline]
+pub(super) fn push_span(spans: &mut Vec<(u32, u32, Style)>, start: usize, end: usize, style: Style) -> bool {
+    let (Ok(a), Ok(b)) = (u32::try_from(start), u32::try_from(end)) else {
+        return false;
+    };
+    spans.push((a, b, style));
+    true
 }
 
 /// A block of the parsed document.
@@ -289,11 +306,15 @@ pub struct Markdown {
     block_keys: Vec<(usize, String)>,
     highlights: Vec<(Vec<Range<usize>>, Highlight)>,
     dialect: Dialect,
+    input_transform: Option<InputTransform>,
     reveal: f32,
+    reveal_unit: rune::RevealUnit,
+    reveal_caret: Option<rune::Live<[f32; 4]>>,
     streaming: bool,
     on_link: Option<LinkWire>,
     on_link_secondary: Option<LinkWire>,
     on_link_hover: Option<LinkWire>,
+    link_keys: links::LinkMemoKeys,
     link_menu: bool,
     link_look: Option<LinkLook>,
     link_help: Option<LinkHelp>,
@@ -337,7 +358,7 @@ thread_local! {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), reveal: -1.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
+        Markdown { src: src.into(), style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -393,13 +414,11 @@ impl Markdown {
         self.style = Some(style);
         self
     }
-    /// Streaming word reveal in seconds (see [`El::reveal`]); 0 shows words at once.
-    pub fn reveal(mut self, word_fade: f32) -> Self {
-        self.reveal = word_fade.max(0.0);
-        self
-    }
     /// Justify paragraphs and list items total-fit ([`El::justify_total_fit`]), keeping inline
     /// code and links whole. Headings, code, tables and quotes with code stay ragged.
+    /// While [`Self::streaming`] is on without [`Self::reveal_lines`], the still-open trailing
+    /// paragraph uses greedy justified breaks ([`El::justify`] with [`El::wrap_greedy`]) so
+    /// earlier closed lines never reflow on append, upgrading to total-fit once closed.
     pub fn justify(mut self, on: bool) -> Self {
         self.justify = on;
         self
@@ -437,7 +456,7 @@ impl Markdown {
         let f = Rc::new(f);
         self.on_task = Some(Rc::new(move |e: El, key: Rc<str>, item: usize, checked: bool| {
             let f = f.clone();
-            e.on_press_tx(move |s: &mut S, tx| f(s, &key, item, checked, tx))
+            e.on_press(move |s: &mut S, tx: &mut Tx| f(s, &key, item, checked, tx))
         }));
         self
     }
@@ -622,16 +641,16 @@ impl Markdown {
     /// as written (its info string's first word; `None` for an indented block or a bare fence)
     /// and the code, and returns byte ranges of the code with a token kind, which the style's
     /// [`SyntaxTheme`] colours, or a colour of its own. See [`Highlighter`] for caching, and
-    /// [`syntax::builtin`](crate::syntax::builtin) to fall back on for other languages.
+    /// [`Highlighter::builtin`] to fall back on for other languages.
     ///
     /// ```
-    /// # use rune_kit::{Markdown, syntax::Highlight};
+    /// # use rune_kit::{Markdown, syntax::{Highlight, Highlighter}};
     /// # fn my_cobol(_: &str) -> Vec<Highlight> { Vec::new() }
     /// # let src = "";
     /// # let _ =
     /// Markdown::new(src).highlight(|lang, code| match lang {
     ///     Some("cobol") => my_cobol(code),
-    ///     _ => rune_kit::syntax::builtin(lang, code),
+    ///     _ => Highlighter::builtin().highlight(lang, code).to_vec(),
     /// })
     /// # ;
     /// ```
@@ -675,7 +694,8 @@ impl Markdown {
     }
 
     /// Builds with `style`, for apps without a [`Kit`] (see [`MarkdownStyle::neutral`]).
-    pub fn render(self, style: &MarkdownStyle) -> El {
+    pub fn render(mut self, style: &MarkdownStyle) -> El {
+        let reveal_caret = self.reveal_caret.take();
         #[cfg(feature = "math")]
         let has_math = crate::math::may_have_math(&self.src);
         #[cfg(not(feature = "math"))]
@@ -689,6 +709,7 @@ impl Markdown {
             && self.link_ring.is_none()
             && self.link_targets.is_none()
             && self.code_link.is_none()
+            && self.input_transform.is_none()
             && self.text_links.is_none()
             && self.on_task.is_none()
             && !(self.selectable && self.copy_source)
@@ -704,44 +725,43 @@ impl Markdown {
             && self.trailing_last_line.is_none()
             && !(cfg!(feature = "mermaid") && self.src.contains("mermaid"))
             && !has_math;
-        if can_cache {
+        let root = if can_cache {
             let h = rune::memo::digest(&(
                 &self.src,
                 style,
                 &self.block_keys,
                 &self.highlights,
                 self.reveal.to_bits(),
+                self.reveal_unit,
                 self.dialect,
-                [
-                    self.tasks_read_only,
-                    self.link_menu,
-                    self.selectable,
-                    self.scroll_wide,
-                    self.wrap_code,
-                    self.wrap_anywhere,
-                    self.justify,
-                ],
+                [self.tasks_read_only, self.link_menu, self.selectable, self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify],
                 self.reveal_lines.map(f32::to_bits),
                 self.missing_image,
                 self.tentative,
             ));
-            return rune::memo::cached(h, || self.render_uncached(style));
-        }
-        self.render_uncached(style)
+            rune::memo::cached(h, || self.render_uncached(style))
+        } else {
+            self.render_uncached(style)
+        };
+        if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
     }
 
     fn render_uncached(mut self, style: &MarkdownStyle) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
-        let ((blocks, sources, tasks, starts, maps), meta) = if self.streaming {
-            stream_cached_with_meta(&self.src, self.dialect)
+        let transform = self.input_transform.as_ref();
+        let ((blocks, sources, tasks, starts, maps), orig_meta, orig_chunks) = if self.streaming {
+            let (doc, meta, chunks) = stream_cached_with_transform(&self.src, self.dialect, transform);
+            (doc, meta, Some(chunks))
         } else {
-            doc_cached_with_meta(&self.src, self.dialect)
+            let (doc, meta) = doc_cached_with_transform(&self.src, self.dialect, transform);
+            (doc, meta, None)
         };
         let (blocks, maps, meta) = match &self.text_links {
-            Some(wire) => text_links::apply(&blocks, &maps, &meta, wire),
-            None => (blocks, maps, meta),
+            Some(wire) => text_links::apply(&blocks, &maps, &orig_meta, wire),
+            None => (blocks, maps, orig_meta.clone()),
         };
+        let chunks = orig_chunks.filter(|_| Rc::ptr_eq(&meta, &orig_meta) && meta.len() == blocks.len());
         let keys = if self.block_keys.is_empty() {
             Vec::new()
         } else {
@@ -754,8 +774,11 @@ impl Markdown {
                 .map(|at| by_start.get(at).map_or_else(String::new, |&k| k.to_owned()))
                 .collect::<Vec<_>>()
         };
-        let dirs = bidi::Dirs::new(&blocks);
-        let root_dir = dirs.of_slice(&blocks).or(self.tentative);
+        let dirs = bidi::Dirs::default();
+        let root_dir = chunks
+            .as_deref()
+            .map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta))
+            .or(self.tentative);
         let code_frame = (self.code_frame.is_some() || self.code_wrap.is_some() || self.wrap_code)
             .then(|| CodeWire {
                 frame: self.code_frame.clone(),
@@ -773,14 +796,14 @@ impl Markdown {
             code_frame,
             flow: Cell::default(),
         };
+        let chunked = self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
         // The document reads the way its first words do; until any arrive, the way it was asked.
         let root = memo::with_renderer(&r, || {
-            bidi::directed(r.blocks_with_dirs(&blocks, Some(&meta), &maps, &keys, true, &dirs), root_dir).selection_group(self.selectable)
+            bidi::directed(r.blocks_with_chunks(&blocks, Some(&meta), chunks.as_deref(), &maps, &keys, true, &dirs), root_dir).selection_group(self.selectable)
         });
         if !(self.selectable && self.copy_source) { return root; }
-        let names: Rc<[String]> = rendered_keys(blocks.len(), &keys).into();
-        let src: Rc<str> = self.src.into();
-        root.selection_copy(move |sel| source_copy(&src, &starts, &names, sel))
+        let names = if chunked { Vec::new() } else { rendered_keys(blocks.len(), &keys) };
+        root.selection_copy(move |sel| source_copy(&self.src, &starts, &names, chunked, sel))
     }
 }
 
@@ -792,6 +815,8 @@ mod html_as_text_tests;
 mod justify_tests;
 #[cfg(test)]
 mod perf_tests;
+#[cfg(test)]
+mod streaming_chunk_tests;
 #[cfg(test)]
 mod style_tests;
 #[cfg(test)]

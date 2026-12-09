@@ -14,6 +14,14 @@ pub(crate) enum FocusAsk {
     Return,
 }
 
+/// Deferred operation on the runtime's saved pre-menubar focus target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuReturnFocusOp {
+    Save,
+    Restore,
+    Clear,
+}
+
 /// A change to the text selection a handler asked for, carried out after its commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SelectRequest {
@@ -56,12 +64,25 @@ impl Tx {
     /// same change (a dialog a menu's pick opens) keeps focus, and as it closes hands it back to
     /// where focus was before that change, as a web dialog that opened from a menu item records
     /// that item: when it's gone, nothing has focus. Focus this change already asked for (a
-    /// pick that focused something with [`Tx::focus`]) stays asked, as a web menu's restore
-    /// finds focus moved outside the menu and leaves it.
+    /// pick that focused something with [`Tx::focus`]) or an explicit [`Tx::blur`] stays asked, as
+    /// a web menu's restore finds focus moved or cleared outside the menu and leaves it. A
+    /// non-ring hand-back (`ring == false`) under pointer modality drops focus instead of focusing
+    /// a non-textbox target suppressed by [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only)
+    /// or [`El::keyboard_focus_only`](crate::El::keyboard_focus_only) (unless marked
+    /// [`El::focus_on_press`](crate::El::focus_on_press)).
     pub fn return_focus(&mut self, key: impl Into<String>, ring: bool) {
-        if self.cold().and_then(|cold| cold.focus_to.as_ref()).is_none_or(|(.., ask)| *ask == FocusAsk::Return) {
+        if !self.blur
+            && self.cold().and_then(|cold| cold.focus_to.as_ref()).is_none_or(|(.., ask)| *ask == FocusAsk::Return)
+        {
             self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::Return));
         }
+    }
+
+    /// Whether this window enables [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only),
+    /// keeping pointer presses off non-textbox controls unless marked
+    /// [`El::focus_on_press`](crate::El::focus_on_press).
+    pub fn keyboard_focus_only(&self) -> bool {
+        self.keyboard_focus_only
     }
 
     /// Whether keyboard focus was showing its ring (`:focus-visible`) as this event arrived
@@ -70,6 +91,37 @@ impl Tx {
     /// to its trigger with the ring.
     pub fn focus_visible(&self) -> bool {
         self.focus_visible
+    }
+
+    /// Latches or clears menu access-key underline cues for this window (read during view build
+    /// via `rune::runtime::keyboard_cues_visible`). Does not override Windows'
+    /// `SPI_GETKEYBOARDCUES` setting when always-on.
+    pub fn set_keyboard_cues(&mut self, visible: bool) {
+        self.cold_mut().keyboard_cues = Some(visible);
+    }
+
+    /// Whether menu access-key underline cues were latched via [`Self::set_keyboard_cues`] when
+    /// this event arrived (independent of Windows' `SPI_GETKEYBOARDCUES` always-on preference).
+    pub fn keyboard_cues_latched(&self) -> bool {
+        self.keyboard_cues_latched
+    }
+
+    /// Saves the currently focused element key so a later [`Self::restore_menu_return_focus`] can
+    /// hand focus back when dismissing an Alt/F10-activated menu bar.
+    pub fn save_menu_return_focus(&mut self) {
+        self.cold_mut().menu_return_focus = Some(MenuReturnFocusOp::Save);
+    }
+
+    /// Returns focus to the element saved by [`Self::save_menu_return_focus`] (with a keyboard
+    /// focus ring), or blurs if nothing was focused before or the saved element is gone. Ignored
+    /// when this transaction already issued an explicit [`Self::focus`] or [`Self::blur`].
+    pub fn restore_menu_return_focus(&mut self) {
+        self.cold_mut().menu_return_focus = Some(MenuReturnFocusOp::Restore);
+    }
+
+    /// Discards any saved pre-menubar focus target without moving focus.
+    pub fn clear_menu_return_focus(&mut self) {
+        self.cold_mut().menu_return_focus = Some(MenuReturnFocusOp::Clear);
     }
 
     /// Whether a key brought this change: a key handler, or a control that Return or Space

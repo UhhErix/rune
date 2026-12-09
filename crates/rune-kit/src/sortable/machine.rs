@@ -3,247 +3,40 @@
 //! `Idle -> KeyboardLifted -> Idle` (plus direct `Alt+Arrow` / assistive-action steps) with live
 //! screen-reader announcements.
 
-use std::time::Duration;
-
 use rune::machine::Effects;
 
-use super::announce::{
-    format_cancel_announcement, format_direct_move_announcement, format_drop_announcement,
-    format_kept_announcement, format_lift_announcement, format_move_preview_announcement,
-};
+use super::announce::format_lift_announcement;
 use super::auto_scroll::{AutoScrollConfig, MAX_AUTO_SCROLL_DT, can_auto_scroll, compute_auto_scroll};
 use super::labels::LabelsFn;
 use super::layout::{
-    KeyboardStep, SortableLayout, find_item_rect, is_multi_move_noop,
-    multi_gap_to_destination_index, resolve_drag_target, reveal_for_target, step_keyboard_target,
+    ResolvedDragTarget, SortableLayout, find_item_rect, is_multi_move_noop,
+    multi_gap_to_destination_index, resolve_drag_target, resolve_drag_target_with_drop_onto,
+};
+pub(crate) use super::types::PointerCommit;
+use super::types::{DropOntoTarget, ReleaseGuard};
+pub use super::types::{
+    SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove,
+    SortableMultiMove, SortablePhase, SortableReveal, SortableTarget,
 };
 
 /// Points the pointer travels before a press on a sortable item becomes a drag.
-const SLOP: f32 = 4.0;
-
-/// How keyboard reordering behaves on focused items.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum SortableKeyboardMode {
-    /// `Space`/`Enter` enters lift-move-drop mode (`ArrowUp`/`ArrowDown`/`Home`/`End` to move,
-    /// `Enter`/`Space` to drop, `Escape` to cancel), `Alt+ArrowUp`/`Alt+ArrowDown` moves
-    /// immediately by one slot, and AccessKit exposes `"Move up"` / `"Move down"` custom actions.
-    #[default]
-    Standard,
-    /// Leaves bare `Space`/`Enter` untouched for item activation; `Alt+ArrowUp`/`Alt+ArrowDown`
-    /// and AccessKit `"Move up"` / `"Move down"` actions reorder items directly.
-    AltArrowsOnly,
-    /// Disables keyboard reordering (pointer drag only).
-    Disabled,
-}
-
-/// A committed reorder within one list/group or across two groups.
-///
-/// `to_index` is the post-removal destination index in `to_group`, matching:
-/// `let item = from.remove(mv.from_index); to.insert(mv.to_index, item);`
-/// for both same-group and cross-group moves (including `to_index == 0` into an empty group and
-/// `to_index == to.len()` when appending via a group header).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SortableMove {
-    pub item_id: String,
-    pub from_group: Option<String>,
-    pub from_index: usize,
-    pub to_group: Option<String>,
-    pub to_index: usize,
-}
-
-impl SortableMove {
-    /// Returns `true` when source and destination are identical.
-    pub fn is_noop(&self) -> bool {
-        self.from_group == self.to_group && self.from_index == self.to_index
-    }
-}
-
-/// A committed single- or multi-item reorder within one list/group or across groups.
-///
-/// `item_ids` lists every moved item in its original list order. `to_index` is the
-/// **post-group-removal** destination index in `to_group`: remove every id in `item_ids` from
-/// its source group first, then splice them in order starting at `to_index`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct SortableMultiMove {
-    /// Moved item ids in original list order.
-    pub item_ids: Vec<String>,
-    /// Target group id (`None` in a flat, ungrouped list).
-    pub to_group: Option<String>,
-    /// Post-group-removal destination index in `to_group`.
-    pub to_index: usize,
-}
-
-/// Where an active pointer drag or keyboard lift will land if dropped now.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SortableTarget {
-    /// Target group id (`None` in a flat, ungrouped list).
-    pub group: Option<String>,
-    /// Post-removal destination index in `group`.
-    pub index: usize,
-    /// Visual insertion gap in the current (pre-removal) layout of `group` (`0..=group_len`).
-    pub gap: usize,
-    /// `true` when targeting a group header (which appends to that group on drop).
-    pub on_header: bool,
-}
-
-/// Which element a scroll-into-view effect asks to reveal.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum SortableReveal {
-    Item(String),
-    Group(String),
-}
-
-/// Tracks lost pointer releases while an item is held (`Pressed` or `PointerDragging`), mirroring
-/// `crate::grip::Grip`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct ReleaseGuard {
-    heard: Option<[f32; 2]>,
-    unheard: Option<[f32; 2]>,
-}
-
-impl ReleaseGuard {
-    fn new(at: [f32; 2]) -> Self {
-        Self { heard: Some(at), unheard: None }
-    }
-
-    fn drag_heard(&mut self, at: [f32; 2]) {
-        self.heard = Some(at);
-        self.unheard = None;
-    }
-
-    /// Returns `true` when a second distinct pointer move went unheard by the drag handler,
-    /// proving the release was lost.
-    fn observe(&mut self, at: [f32; 2]) -> bool {
-        if self.heard == Some(at) {
-            return false;
-        }
-        match self.unheard {
-            Some(prev) if prev != at => true,
-            _ => {
-                self.unheard = Some(at);
-                false
-            }
-        }
-    }
-}
-
-/// Active phase of a [`SortableState`] machine. Each variant holds only the data valid in it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum SortablePhase {
-    #[default]
-    Idle,
-    /// The primary button went down on an item and has not yet travelled past the drag slop.
-    Pressed {
-        item_id: String,
-        item_label: String,
-        from_group: Option<String>,
-        from_index: usize,
-        start_point: [f32; 2],
-        grab_offset: [f32; 2],
-    },
-    /// Active pointer drag.
-    PointerDragging {
-        item_id: String,
-        item_label: String,
-        from_group: Option<String>,
-        from_index: usize,
-        start_point: [f32; 2],
-        pointer: [f32; 2],
-        grab_offset: [f32; 2],
-        target: Option<SortableTarget>,
-    },
-    /// Active keyboard lift-move-drop session.
-    KeyboardLifted {
-        item_id: String,
-        item_label: String,
-        from_group: Option<String>,
-        from_index: usize,
-        target: SortableTarget,
-    },
-}
-
-/// Inputs fed into [`SortableState::step`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum SortableEvent {
-    PointerDown {
-        item_id: String,
-        item_label: String,
-        group: Option<String>,
-        index: usize,
-        point: [f32; 2],
-        grab_offset: [f32; 2],
-    },
-    PointerMove {
-        point: [f32; 2],
-        /// Seconds elapsed for edge auto-scroll (`0.0` skips scrolling while still arming the
-        /// next repeat frame when inside an edge zone).
-        dt_secs: f32,
-        /// `true` when triggered by `Tx::drag_repeat_after` while the pointer is held still.
-        repeat: bool,
-    },
-    PointerUp {
-        cancelled: bool,
-    },
-    /// Pointer move observed by any item while held, for lost-release recovery.
-    ObservePointer {
-        point: [f32; 2],
-    },
-    /// Enter keyboard lift-move-drop mode for the focused item.
-    KeyboardLift {
-        item_id: String,
-        item_label: String,
-        group: Option<String>,
-        index: usize,
-    },
-    /// Move the keyboard-lifted target slot (`ArrowUp`/`ArrowDown`/`Home`/`End`).
-    KeyboardStep(KeyboardStep),
-    /// Immediately move an item one step (`Alt+ArrowUp`/`Alt+ArrowDown` or AccessKit action).
-    KeyboardDirectMove {
-        item_id: String,
-        item_label: String,
-        group: Option<String>,
-        index: usize,
-        step: KeyboardStep,
-    },
-    /// Commit a keyboard-lifted reorder (`Enter`/`Space`).
-    KeyboardCommit,
-    /// Cancel any active pointer drag or keyboard lift (`Escape`, blur, or programmatic cancel).
-    Cancel,
-}
-
-/// Side effects requested by [`SortableState::step`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum SortableEffect {
-    /// Apply this move to the app's data model.
-    Commit(SortableMove),
-    /// Scroll the enclosing viewport instantly to vertical offset `y`.
-    ScrollTo(f32),
-    /// Schedule the next drag-repeat tick for smooth edge auto-scroll.
-    DragRepeatAfter(Duration),
-    /// Reveal an item or group during/after keyboard reordering.
-    ScrollIntoView(SortableReveal),
-    /// Keep keyboard focus on the moved item (`item_id`).
-    Focus(String),
-    /// Live ARIA announcement text (`Tx::announce(..., LiveRegion::Polite)`).
-    Announce(String),
-}
+pub(super) const SLOP: f32 = 4.0;
 
 /// App-owned sortable list state (`SortableState::new()`), driven by an explicit state machine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SortableState {
-    phase: SortablePhase,
-    guard: ReleaseGuard,
-    auto_scroll: AutoScrollConfig,
-    cancel_x: Option<f32>,
-    last_announcement: Option<String>,
-    start_scroll_offset: f32,
-    current_scroll_offset: f32,
-    dragged_rect: Option<[f32; 4]>,
-    auto_scroll_clock: Option<f64>,
-    dragged_ids: Vec<String>,
-    target_noop: bool,
+    pub(super) phase: SortablePhase,
+    pub(super) guard: ReleaseGuard,
+    pub(super) auto_scroll: AutoScrollConfig,
+    pub(super) cancel_x: Option<f32>,
+    pub(super) last_announcement: Option<String>,
+    pub(super) start_scroll_offset: f32,
+    pub(super) current_scroll_offset: f32,
+    pub(super) dragged_rect: Option<[f32; 4]>,
+    pub(super) auto_scroll_clock: Option<f64>,
+    pub(super) dragged_ids: Vec<String>,
+    pub(super) target_noop: bool,
+    pub(super) drop_onto: Option<DropOntoTarget>,
 }
 
 impl Default for SortableState {
@@ -267,6 +60,7 @@ impl SortableState {
             auto_scroll_clock: None,
             dragged_ids: Vec::new(),
             target_noop: false,
+            drop_onto: None,
         }
     }
 
@@ -362,12 +156,41 @@ impl SortableState {
     }
 
     /// Where the active drag or keyboard lift would land if dropped now.
+    ///
+    /// Returns `None` while targeting directly onto an item (see [`Self::drop_onto_target`]).
     pub fn target(&self) -> Option<&SortableTarget> {
         match &self.phase {
             SortablePhase::PointerDragging { target, .. } => target.as_ref(),
             SortablePhase::KeyboardLifted { target, .. } => Some(target),
             SortablePhase::Idle | SortablePhase::Pressed { .. } => None,
         }
+    }
+
+    /// Id of the item currently targeted for a drop-onto during an active pointer drag, if any.
+    ///
+    /// Returns `Some(target_id)` while the pointer sits in the middle 50% band of an item with
+    /// drop-onto enabled (via [`SortableList::allow_drop_onto`](super::SortableList::allow_drop_onto)
+    /// or [`SortableItem::allow_drop_onto`](super::SortableItem::allow_drop_onto)) that is not
+    /// itself in [`Self::dragging_ids`]. Mutually exclusive with [`Self::target`]: while this is
+    /// `Some`, `target()` is `None`, the insertion bar is hidden, and sibling `Lift` shifts stay
+    /// at `0.0`. Always `None` during keyboard reordering.
+    pub fn drop_onto_target(&self) -> Option<&str> {
+        match &self.phase {
+            SortablePhase::PointerDragging { .. } => {
+                self.drop_onto.as_ref().map(|d| d.target_id.as_str())
+            }
+            SortablePhase::Idle
+            | SortablePhase::Pressed { .. }
+            | SortablePhase::KeyboardLifted { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_drop_onto_target(&self, group: Option<&str>, item_id: &str) -> bool {
+        matches!(self.phase, SortablePhase::PointerDragging { .. })
+            && self
+                .drop_onto
+                .as_ref()
+                .is_some_and(|d| d.target_group.as_deref() == group && d.target_id == item_id)
     }
 
     /// Pointer travel `[dx, dy]` from the press point while pointer-dragging.
@@ -414,7 +237,8 @@ impl SortableState {
     /// The dragged item itself receives [`Self::lift_offset`]; neighbouring items between the
     /// starting slot and [`Self::target`] shift by the dragged item's height plus `gap` to open
     /// the landing slot cleanly (including for mixed-height items and cross-group drags). Returns
-    /// `0.0` when idle, keyboard-lifted, or while cancelled outside [`Self::cancel_outside_x`].
+    /// `0.0` when idle, keyboard-lifted, targeting onto an item ([`Self::drop_onto_target`]), or
+    /// cancelled outside [`Self::cancel_outside_x`].
     pub fn item_shift(&self, group: Option<&str>, index: usize, gap: f32) -> f32 {
         let SortablePhase::PointerDragging { from_group, from_index, target, .. } = &self.phase
         else {
@@ -509,13 +333,14 @@ impl SortableState {
         }
     }
 
-    fn reset_drag_tracking(&mut self) {
+    pub(super) fn reset_drag_tracking(&mut self) {
         self.start_scroll_offset = 0.0;
         self.current_scroll_offset = 0.0;
         self.dragged_rect = None;
         self.auto_scroll_clock = None;
         self.dragged_ids.clear();
         self.target_noop = false;
+        self.drop_onto = None;
     }
 
     /// Advances the state machine by one event against the current measured `layout`, returning
@@ -539,6 +364,7 @@ impl SortableState {
                 self.auto_scroll_clock = None;
                 self.dragged_ids = vec![item_id.clone()];
                 self.target_noop = true;
+                self.drop_onto = None;
                 self.phase = SortablePhase::Pressed {
                     item_id,
                     item_label,
@@ -613,6 +439,122 @@ impl SortableState {
         repeat: bool,
         layout: &SortableLayout,
     ) -> Effects<SortableEffect> {
+        self.step_pointer_move_with_drop_onto(point, dt_secs, repeat, layout, &[])
+    }
+
+    /// Updates the active pointer drag's landing target (gap or drop-onto) at `point`.
+    /// Returns `true` while dragging inside `cancel_outside_x`.
+    fn update_pointer_drag_target(
+        &mut self,
+        point: [f32; 2],
+        repeat: bool,
+        layout: &SortableLayout,
+        drop_onto_flags: &[Vec<bool>],
+    ) -> bool {
+        let SortablePhase::PointerDragging {
+            item_id,
+            from_group,
+            from_index,
+            start_point,
+            pointer,
+            target,
+            ..
+        } = &mut self.phase
+        else {
+            return false;
+        };
+        if !repeat {
+            self.guard.drag_heard(point);
+        }
+        *pointer = point;
+        self.current_scroll_offset = layout.scroll_offset;
+        if self.dragged_rect.is_none_or(|r| r[3] <= 0.0) {
+            self.dragged_rect = find_item_rect(layout, from_group.as_deref(), *from_index, item_id);
+        }
+        let dx = point[0] - start_point[0];
+        if self.cancel_x.is_some_and(|max| dx.abs() > max) {
+            self.target_noop = true;
+            self.drop_onto = None;
+            *target = None;
+            self.auto_scroll_clock = None;
+            return false;
+        }
+        match resolve_drag_target_with_drop_onto(
+            layout,
+            from_group.as_deref(),
+            *from_index,
+            item_id,
+            &self.dragged_ids,
+            drop_onto_flags,
+            point[1],
+        ) {
+            ResolvedDragTarget::OntoItem { target_id, target_group } => {
+                self.target_noop = true;
+                self.drop_onto = Some(DropOntoTarget { target_id, target_group });
+                *target = None;
+            }
+            ResolvedDragTarget::Gap { target: resolved, noop } => {
+                self.target_noop = noop;
+                self.drop_onto = None;
+                *target = resolved;
+            }
+        }
+        true
+    }
+
+    /// Re-resolves the active pointer drag's landing target right before committing on `Phase::Up`.
+    pub(crate) fn refresh_pointer_target(
+        &mut self,
+        point: [f32; 2],
+        layout: &SortableLayout,
+        drop_onto_flags: &[Vec<bool>],
+    ) {
+        if point[0].is_finite() && point[1].is_finite() {
+            let _ = self.update_pointer_drag_target(point, false, layout, drop_onto_flags);
+        }
+    }
+
+    /// Removes the pending drop-onto target candidate so a live `can_drop_onto` predicate can be
+    /// evaluated against `&S` without exposing an unvalidated target.
+    pub(super) fn take_drop_onto_candidate(&mut self) -> Option<DropOntoTarget> {
+        self.drop_onto.take()
+    }
+
+    /// Restores a `can_drop_onto`-approved drop-onto candidate onto the active pointer drag.
+    pub(super) fn restore_drop_onto_candidate(&mut self, candidate: DropOntoTarget) {
+        if let SortablePhase::PointerDragging { target, .. } = &mut self.phase {
+            self.target_noop = true;
+            self.drop_onto = Some(candidate);
+            *target = None;
+        }
+    }
+
+    /// Falls back to gap / group-header target resolution after `can_drop_onto` rejects an item.
+    pub(crate) fn resolve_gap_only(&mut self, point: [f32; 2], layout: &SortableLayout) {
+        if let SortablePhase::PointerDragging { from_group, from_index, target, .. } =
+            &mut self.phase
+        {
+            let (resolved, noop) = resolve_drag_target(
+                layout,
+                from_group.as_deref(),
+                *from_index,
+                &self.dragged_ids,
+                point[1],
+            );
+            self.target_noop = noop;
+            self.drop_onto = None;
+            *target = resolved;
+        }
+    }
+
+    pub(crate) fn step_pointer_move_with_drop_onto(
+        &mut self,
+        point: [f32; 2],
+        dt_secs: f32,
+        repeat: bool,
+        layout: &SortableLayout,
+        drop_onto_flags: &[Vec<bool>],
+    ) -> Effects<SortableEffect> {
         if !point[0].is_finite() || !point[1].is_finite() {
             return Effects::none();
         }
@@ -648,40 +590,7 @@ impl SortableState {
             };
         }
 
-        let SortablePhase::PointerDragging {
-            item_id,
-            from_group,
-            from_index,
-            start_point,
-            pointer,
-            target,
-            ..
-        } = &mut self.phase
-        else {
-            return Effects::none();
-        };
-
-        if !repeat {
-            self.guard.drag_heard(point);
-        }
-        *pointer = point;
-        self.current_scroll_offset = layout.scroll_offset;
-        if self.dragged_rect.is_none_or(|r| r[3] <= 0.0) {
-            self.dragged_rect = find_item_rect(layout, from_group.as_deref(), *from_index, item_id);
-        }
-
-        let dx = point[0] - start_point[0];
-        let outside = self.cancel_x.is_some_and(|max| dx.abs() > max);
-        let (resolved, noop) = if outside {
-            (None, true)
-        } else {
-            resolve_drag_target(layout, from_group.as_deref(), *from_index, &self.dragged_ids, point[1])
-        };
-        self.target_noop = noop;
-        *target = resolved;
-
-        if outside {
-            self.auto_scroll_clock = None;
+        if !self.update_pointer_drag_target(point, repeat, layout, drop_onto_flags) {
             return Effects::none();
         }
 
@@ -724,24 +633,33 @@ impl SortableState {
         &mut self,
         cancelled: bool,
         layout: &SortableLayout,
-    ) -> (Effects<SortableEffect>, Option<SortableMultiMove>) {
+    ) -> (Effects<SortableEffect>, PointerCommit) {
         self.guard = ReleaseGuard::default();
         let dragged_ids = std::mem::take(&mut self.dragged_ids);
+        let drop_onto = self.drop_onto.take();
         self.reset_drag_tracking();
         let prev = std::mem::replace(&mut self.phase, SortablePhase::Idle);
-        let SortablePhase::PointerDragging {
-            item_id,
-            from_group,
-            from_index,
-            target: Some(target),
-            ..
-        } = prev
+        let SortablePhase::PointerDragging { item_id, from_group, from_index, target, .. } = prev
         else {
-            return (Effects::none(), None);
+            return (Effects::none(), PointerCommit::None);
         };
         if cancelled {
-            return (Effects::none(), None);
+            return (Effects::none(), PointerCommit::None);
         }
+        if let Some(onto) = drop_onto {
+            let item_ids = if dragged_ids.is_empty() { vec![item_id] } else { dragged_ids };
+            return (
+                Effects::none(),
+                PointerCommit::DropOnto(SortableDropOnto {
+                    item_ids,
+                    target_id: onto.target_id,
+                    target_group: onto.target_group,
+                }),
+            );
+        }
+        let Some(target) = target else {
+            return (Effects::none(), PointerCommit::None);
+        };
         if dragged_ids.len() > 1 {
             let to_index = multi_gap_to_destination_index(
                 layout,
@@ -750,14 +668,14 @@ impl SortableState {
                 &dragged_ids,
             );
             if is_multi_move_noop(layout, target.group.as_deref(), to_index, &dragged_ids) {
-                return (Effects::none(), None);
+                return (Effects::none(), PointerCommit::None);
             }
             let multi = SortableMultiMove {
                 item_ids: dragged_ids,
                 to_group: target.group,
                 to_index,
             };
-            return (Effects::none(), Some(multi));
+            return (Effects::none(), PointerCommit::Move(multi));
         }
         let mv = SortableMove {
             item_id,
@@ -767,170 +685,15 @@ impl SortableState {
             to_index: target.index,
         };
         if mv.is_noop() {
-            (Effects::none(), None)
+            (Effects::none(), PointerCommit::None)
         } else {
             let multi = SortableMultiMove {
                 item_ids: vec![mv.item_id.clone()],
                 to_group: mv.to_group.clone(),
                 to_index: mv.to_index,
             };
-            (Effects::one(SortableEffect::Commit(mv)), Some(multi))
+            (Effects::one(SortableEffect::Commit(mv)), PointerCommit::Move(multi))
         }
     }
 
-    fn step_keyboard_move(
-        &mut self,
-        step: KeyboardStep,
-        layout: &SortableLayout,
-        labels: Option<&LabelsFn>,
-    ) -> Effects<SortableEffect> {
-        let SortablePhase::KeyboardLifted {
-            item_label,
-            from_group,
-            from_index,
-            target,
-            ..
-        } = &mut self.phase
-        else {
-            return Effects::none();
-        };
-
-        let Some(next) = step_keyboard_target(layout, from_group.as_deref(), *from_index, target, step) else {
-            return Effects::none();
-        };
-        if next == *target {
-            return Effects::none();
-        }
-        self.target_noop = next.group == *from_group && next.index == *from_index;
-        *target = next.clone();
-
-        let msg = format_move_preview_announcement(
-            item_label,
-            &next,
-            layout,
-            from_group.as_deref(),
-            labels,
-        );
-        self.last_announcement = Some(msg.clone());
-        let mut effects = Effects::one(SortableEffect::Announce(msg));
-        if let Some(reveal) = reveal_for_target(&next, layout) {
-            effects.push(SortableEffect::ScrollIntoView(reveal));
-        }
-        effects
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn step_keyboard_direct(
-        &mut self,
-        item_id: String,
-        item_label: String,
-        group: Option<String>,
-        index: usize,
-        step: KeyboardStep,
-        layout: &SortableLayout,
-        labels: Option<&LabelsFn>,
-    ) -> Effects<SortableEffect> {
-        let current = SortableTarget {
-            group: group.clone(),
-            index,
-            gap: index,
-            on_header: false,
-        };
-        let Some(next) = step_keyboard_target(layout, group.as_deref(), index, &current, step) else {
-            return Effects::none();
-        };
-        let mv = SortableMove {
-            item_id: item_id.clone(),
-            from_group: group.clone(),
-            from_index: index,
-            to_group: next.group.clone(),
-            to_index: next.index,
-        };
-        if mv.is_noop() {
-            return Effects::none();
-        }
-        self.reset_drag_tracking();
-        self.phase = SortablePhase::Idle;
-        let msg = format_direct_move_announcement(
-            &item_label,
-            &next,
-            layout,
-            group.as_deref(),
-            labels,
-        );
-        self.last_announcement = Some(msg.clone());
-        let mut effects = Effects::one(SortableEffect::Commit(mv));
-        effects.push(SortableEffect::Focus(item_id.clone()));
-        effects.push(SortableEffect::ScrollIntoView(SortableReveal::Item(item_id)));
-        effects.push(SortableEffect::Announce(msg));
-        effects
-    }
-
-    fn step_keyboard_commit(
-        &mut self,
-        layout: &SortableLayout,
-        labels: Option<&LabelsFn>,
-    ) -> Effects<SortableEffect> {
-        self.reset_drag_tracking();
-        let prev = std::mem::replace(&mut self.phase, SortablePhase::Idle);
-        let SortablePhase::KeyboardLifted {
-            item_id,
-            item_label,
-            from_group,
-            from_index,
-            target,
-        } = prev
-        else {
-            return Effects::none();
-        };
-
-        let mv = SortableMove {
-            item_id: item_id.clone(),
-            from_group: from_group.clone(),
-            from_index,
-            to_group: target.group.clone(),
-            to_index: target.index,
-        };
-        if mv.is_noop() {
-            let msg = format_kept_announcement(
-                &item_label,
-                &target,
-                layout,
-                from_group.as_deref(),
-                labels,
-            );
-            self.last_announcement = Some(msg.clone());
-            return Effects::one(SortableEffect::Announce(msg));
-        }
-
-        let msg = format_drop_announcement(
-            &item_label,
-            &target,
-            layout,
-            from_group.as_deref(),
-            labels,
-        );
-        self.last_announcement = Some(msg.clone());
-        let mut effects = Effects::one(SortableEffect::Commit(mv));
-        effects.push(SortableEffect::Focus(item_id.clone()));
-        effects.push(SortableEffect::ScrollIntoView(SortableReveal::Item(item_id)));
-        effects.push(SortableEffect::Announce(msg));
-        effects
-    }
-
-    fn step_cancel(&mut self, labels: Option<&LabelsFn>) -> Effects<SortableEffect> {
-        self.guard = ReleaseGuard::default();
-        self.reset_drag_tracking();
-        let prev = std::mem::replace(&mut self.phase, SortablePhase::Idle);
-        match prev {
-            SortablePhase::KeyboardLifted { item_label, .. } => {
-                let msg = format_cancel_announcement(&item_label, labels);
-                self.last_announcement = Some(msg.clone());
-                Effects::one(SortableEffect::Announce(msg))
-            }
-            SortablePhase::Pressed { .. } | SortablePhase::PointerDragging { .. } | SortablePhase::Idle => {
-                Effects::none()
-            }
-        }
-    }
 }

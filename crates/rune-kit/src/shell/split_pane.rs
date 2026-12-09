@@ -10,7 +10,12 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{Color, Cursor, Direction, Drag, El, Key, KeyEvent, Orientation, Phase, Transition, Tx, col, el, memo, row};
+use rune::{Color, Cursor, Direction, Drag, El, Key, KeyEvent, Orientation, Phase, Transition, Tx, TxHandler, col, el, memo, row};
+use rune_headless::split_drag::{
+    self, DragDirection, SplitDragConfig, SplitDragEffect, SplitDragEffects, SplitDragEvent,
+    SplitDragState, SplitKeyAxis, SplitKeyConfig, SplitKeyOutcome, step_key,
+};
+pub(crate) use rune_headless::split_drag::{clamp_ratio, ratio_bounds};
 
 use crate::Kit;
 use crate::grip::Grip;
@@ -48,36 +53,42 @@ impl SplitAxis {
     fn span(self, size: [f32; 2]) -> f32 {
         match self { SplitAxis::Horizontal => size[0], SplitAxis::Vertical => size[1] }
     }
-    fn travel(self, d: &Drag) -> f32 {
+    fn key_axis(self) -> SplitKeyAxis {
+        match self { SplitAxis::Horizontal => SplitKeyAxis::Horizontal, SplitAxis::Vertical => SplitKeyAxis::Vertical }
+    }
+    fn drag_input(self, d: &Drag) -> (f32, DragDirection) {
         match self {
-            SplitAxis::Horizontal => if d.direction() == Direction::Rtl { -d.dx } else { d.dx },
-            SplitAxis::Vertical => d.dy,
+            SplitAxis::Horizontal => (d.dx, DragDirection::from_reversed(d.direction() == Direction::Rtl)),
+            SplitAxis::Vertical => (d.dy, DragDirection::Forward),
         }
     }
 }
 
-/// Inclusive ratio bounds `(min, max)` in `0.0..=1.0` that keep both panes at or above their
-/// minimum point sizes within `available` points of pane space. When `min_first + min_second`
-/// meets or exceeds `available`, both bounds collapse to the proportional split so clamping never panics.
-pub(crate) fn ratio_bounds(available: f32, min_first: f32, min_second: f32) -> (f32, f32) {
-    if !available.is_finite() || available <= 0.0 { return (0.0, 1.0); }
-    let min_f = if min_first.is_finite() { min_first.max(0.0) } else { 0.0 };
-    let min_s = if min_second.is_finite() { min_second.max(0.0) } else { 0.0 };
-    let sum = min_f + min_s;
-    if sum >= available {
-        let mid = if sum > 0.0 { (min_f / sum).clamp(0.0, 1.0) } else { 0.5 };
-        return (mid, mid);
-    }
-    let lo = (min_f / available).clamp(0.0, 1.0);
-    let hi = (1.0 - min_s / available).clamp(lo, 1.0);
-    (lo, hi)
+/// Where a [`SplitPane`]'s [`min_first`](SplitPane::min_first) and
+/// [`min_second`](SplitPane::min_second) point minimums are enforced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MinApplies {
+    /// Clamp both the drawn pane layout and user-driven changes (default).
+    #[default]
+    LayoutAndChanges,
+    /// Clamp only user-driven changes (drag, keyboard step, assistive range), leaving the
+    /// drawn layout at the ratio given to [`SplitPane::new`].
+    Changes,
 }
 
-/// Clamps `ratio` into the valid bounds for `available` points with `min_first` and `min_second`.
-pub(crate) fn clamp_ratio(ratio: f32, available: f32, min_first: f32, min_second: f32) -> f32 {
-    let r = if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.5 };
-    let (lo, hi) = ratio_bounds(available, min_first, min_second);
-    r.clamp(lo, hi)
+/// Returns the drawn split ratio in `0.0..=1.0`, enforcing minimums only for
+/// [`MinApplies::LayoutAndChanges`].
+pub(crate) fn drawn_ratio(
+    ratio: f32,
+    available: f32,
+    min_first: f32,
+    min_second: f32,
+    min_applies: MinApplies,
+) -> f32 {
+    match min_applies {
+        MinApplies::LayoutAndChanges => clamp_ratio(ratio, available, min_first, min_second),
+        MinApplies::Changes => if ratio.is_finite() { ratio.clamp(0.0, 1.0) } else { 0.5 },
+    }
 }
 
 /// Returns whether a measured container `span` falls strictly below the configured overlay breakpoint.
@@ -95,67 +106,113 @@ pub(crate) fn effective_min_first(span: f32, min_first: f32, overlay_below: Opti
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct DragStart { ratio: f32, available: f32, min_first: f32 }
+struct ActiveDrag {
+    state: SplitDragState,
+    available: f32,
+}
 
 /// Per-instance drag tracking kept across rebuilds by `(runtime_id, container_path)` so
 /// arbitrarily many nested `SplitPane`s recover lost releases with no app-side grip state.
 pub(crate) struct SplitDrag {
-    grip: Cell<Grip<DragStart>>,
+    grip: Cell<Grip<ActiveDrag>>,
     span: Cell<f32>,
     axis: Cell<SplitAxis>,
-    last_emitted: Cell<f32>,
+    key: OnceCell<String>,
 }
 
 impl SplitDrag {
     fn new(axis: SplitAxis) -> SplitDrag {
-        SplitDrag { grip: Cell::new(Grip::Idle), span: Cell::new(0.0), axis: Cell::new(axis), last_emitted: Cell::new(0.5) }
+        SplitDrag {
+            grip: Cell::new(Grip::Idle),
+            span: Cell::new(0.0),
+            axis: Cell::new(axis),
+            key: OnceCell::new(),
+        }
     }
     pub(crate) fn is_dragging(&self) -> bool { self.grip.get().is_held() }
-    fn step<R>(&self, f: impl FnOnce(&mut Grip<DragStart>) -> R) -> R {
+    fn with_grip<R>(&self, f: impl FnOnce(&mut Grip<ActiveDrag>) -> R) -> R {
         let mut g = self.grip.get();
         let out = f(&mut g);
         self.grip.set(g);
         out
     }
-    fn press(&self, start: DragStart, at: [f32; 2]) { self.step(|g| g.press(start, Some(at))); self.last_emitted.set(start.ratio); }
-    fn moved(&self, at: [f32; 2]) -> Option<DragStart> { self.step(|g| g.moved(at).copied()) }
-    fn release(&self) -> Option<DragStart> { self.step(Grip::release) }
-    fn pointer(&self, at: [f32; 2]) -> bool { self.step(|g| g.pointer(at)).is_some() }
+    fn press(&self, ratio: f32, available: f32, min_first: f32, min_second: f32, at: [f32; 2]) {
+        let (lo, hi) = ratio_bounds(available, min_first, min_second);
+        let mut state = SplitDragState::Idle;
+        let _ = split_drag::step(&mut state, SplitDragEvent::press(0.0, ratio, lo, hi), &SplitDragConfig::ratio(available));
+        self.with_grip(|g| g.press(ActiveDrag { state, available }, Some(at)));
+    }
+    fn moved(&self, at: [f32; 2], position: f32, direction: DragDirection) -> Option<SplitDragEffects> {
+        self.with_grip(|g| {
+            let active = g.moved(at)?;
+            let cfg = SplitDragConfig::ratio(active.available).direction(direction);
+            Some(split_drag::step(&mut active.state, SplitDragEvent::Moved { position }, &cfg))
+        })
+    }
+    fn release(&self, cancelled: bool) -> Option<SplitDragEffects> {
+        self.with_grip(|g| {
+            let mut active = g.release()?;
+            let event = if cancelled { SplitDragEvent::Cancel } else { SplitDragEvent::Release };
+            Some(split_drag::step(&mut active.state, event, &SplitDragConfig::ratio(active.available)))
+        })
+    }
+    fn pointer(&self, at: [f32; 2]) -> bool { self.with_grip(|g| g.pointer(at)).is_some() }
 }
 
-thread_local! {
-    static SPLITS: RefCell<HashMap<(u64, String), Rc<SplitDrag>>> = RefCell::new(HashMap::new());
+#[derive(Default)]
+struct SplitMap(HashMap<String, Rc<SplitDrag>>);
+
+fn split_map() -> Rc<RefCell<SplitMap>> {
+    rune::runtime_slot(SplitMap::default, None)
 }
 
-fn kept(rt_id: u64, path: &str, axis: SplitAxis) -> Rc<SplitDrag> {
-    let key = (rt_id, path.to_owned());
-    SPLITS.with(|map| {
-        let mut map = map.borrow_mut();
-        if map.len() >= KEPT_SPLITS && !map.contains_key(&key) {
-            map.retain(|_, v| Rc::strong_count(v) > 1 || v.is_dragging());
-            if map.len() >= KEPT_SPLITS { map.retain(|_, v| v.is_dragging()); }
-        }
-        let entry = map.entry(key).or_insert_with(|| Rc::new(SplitDrag::new(axis)));
+fn kept(slot: &RefCell<SplitMap>, path: &str, axis: SplitAxis) -> Rc<SplitDrag> {
+    let mut guard = slot.borrow_mut();
+    let map = &mut guard.0;
+    if map.len() >= KEPT_SPLITS && !map.contains_key(path) {
+        map.retain(|_, v| Rc::strong_count(v) > 1 || v.is_dragging());
+        if map.len() >= KEPT_SPLITS { map.retain(|_, v| v.is_dragging()); }
+    }
+    let entry = map.entry(path.to_owned()).or_insert_with(|| Rc::new(SplitDrag::new(axis)));
+    if entry.axis.get() != axis {
         entry.axis.set(axis);
-        Rc::clone(entry)
-    })
+        entry.span.set(0.0);
+    }
+    Rc::clone(entry)
 }
 
-fn active_drag(rt_id: u64) -> Option<(String, SplitAxis)> {
-    SPLITS.with(|map| {
-        map.borrow().iter()
-            .find(|((id, _), drag)| *id == rt_id && drag.is_dragging())
-            .map(|((_, path), drag)| (path.clone(), drag.axis.get()))
-    })
+fn has_active_drag(slot: &RefCell<SplitMap>) -> bool {
+    slot.borrow().0.values().any(|drag| drag.is_dragging())
 }
 
-fn pointer_all(rt_id: u64, at: [f32; 2]) -> bool {
-    let held: Vec<Rc<SplitDrag>> = SPLITS.with(|map| {
-        map.borrow().iter()
-            .filter(|((id, _), drag)| *id == rt_id && drag.is_dragging())
-            .map(|(_, drag)| Rc::clone(drag))
-            .collect()
-    });
+fn cached_span(slot: &RefCell<SplitMap>, key: &str, axis: SplitAxis) -> Option<f32> {
+    let mut found = None;
+    for drag in slot.borrow().0.values() {
+        if Rc::strong_count(drag) > 1 && drag.key.get().is_some_and(|k| k == key) {
+            if found.is_some() || drag.axis.get() != axis {
+                return None;
+            }
+            let sp = drag.span.get();
+            if sp > 0.0 && sp.is_finite() { found = Some(sp); } else { return None; }
+        }
+    }
+    found
+}
+
+fn rect_width(r: [f32; 4]) -> f32 { r[2] }
+fn rect_height(r: [f32; 4]) -> f32 { r[3] }
+
+fn active_drag(slot: &RefCell<SplitMap>) -> Option<(String, SplitAxis)> {
+    slot.borrow().0.iter()
+        .find(|(_, drag)| drag.is_dragging())
+        .map(|(path, drag)| (path.clone(), drag.axis.get()))
+}
+
+fn pointer_all(slot: &RefCell<SplitMap>, at: [f32; 2]) -> bool {
+    let held: Vec<Rc<SplitDrag>> = slot.borrow().0.values()
+        .filter(|drag| drag.is_dragging())
+        .map(Rc::clone)
+        .collect();
     let mut released = false;
     for drag in held {
         if drag.pointer(at) { released = true; }
@@ -173,6 +230,7 @@ struct HandleCfg {
     ratio: f32,
     min_first: f32,
     min_second: f32,
+    min_applies: MinApplies,
     overlay_below: Option<f32>,
     divider_width: f32,
     fine: f32,
@@ -233,6 +291,7 @@ pub struct SplitPane {
     handle_key: Option<String>,
     min_first: f32,
     min_second: f32,
+    min_applies: MinApplies,
     overlay_below: Option<f32>,
     overlay_scrim: Option<Color>,
     divider_width: f32,
@@ -240,6 +299,7 @@ pub struct SplitPane {
     divider_color: Option<Color>,
     active_color: Option<Color>,
     label: Option<String>,
+    help: Option<String>,
     tab_stop: bool,
     step: [f32; 2],
     bind_change: Option<ChangeBind>,
@@ -260,6 +320,7 @@ impl SplitPane {
             handle_key: None,
             min_first: 0.0,
             min_second: 0.0,
+            min_applies: MinApplies::LayoutAndChanges,
             overlay_below: None,
             overlay_scrim: None,
             divider_width: DEFAULT_DIVIDER_WIDTH,
@@ -267,6 +328,7 @@ impl SplitPane {
             divider_color: None,
             active_color: None,
             label: None,
+            help: None,
             tab_stop: false,
             step: [DEFAULT_FINE_STEP, DEFAULT_COARSE_STEP],
             bind_change: None,
@@ -289,6 +351,10 @@ impl SplitPane {
     pub fn min_second(mut self, points: f32) -> Self { self.min_second = if points.is_finite() { points.max(0.0) } else { 0.0 }; self }
     /// Sets minimum sizes in points for both `first` and `second` panes.
     pub fn min_sizes(self, first: f32, second: f32) -> Self { self.min_first(first).min_second(second) }
+    /// Controls whether [`Self::min_first`] and [`Self::min_second`] clamp both the drawn layout
+    /// and user changes ([`MinApplies::LayoutAndChanges`], default) or only user-driven changes
+    /// ([`MinApplies::Changes`]), leaving the drawn layout at the caller's ratio.
+    pub fn min_applies(mut self, applies: MinApplies) -> Self { self.min_applies = applies; self }
     /// Collapses the secondary pane into a docked overlay drawer when the container's measured
     /// span along `axis` (width for [`SplitAxis::Horizontal`], height for [`SplitAxis::Vertical`])
     /// is strictly less than `points`.
@@ -348,7 +414,7 @@ impl SplitPane {
             let f_primary = Rc::clone(&f);
             let f_secondary = Rc::clone(&f);
             let scrim = scrim
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| f_primary(s, tx))
+                .on_press(move |s: &mut S, tx: &mut Tx| f_primary(s, tx))
                 .on_secondary_press(move |s: &mut S, _, tx: &mut Tx| f_secondary(s, tx));
             let drawer = drawer.on_escape(move |s: &mut S, tx: &mut Tx| f(s, tx));
             (scrim, drawer)
@@ -366,6 +432,12 @@ impl SplitPane {
     /// Accessible name for the `separator` handle (default `"Resize panes"`). Blank strings keep the default.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = crate::nonblank(label);
+        self
+    }
+    /// Hover tooltip text ([`El::help`](rune::El::help)) attached to the divider handle. Blank
+    /// strings leave no tooltip.
+    pub fn help(mut self, text: impl Into<String>) -> Self {
+        self.help = crate::nonblank(text);
         self
     }
     /// Makes the divider handle a keyboard Tab stop with a visible focus ring (default `false`,
@@ -396,17 +468,14 @@ impl SplitPane {
                 match d.phase {
                     Phase::Down => {
                         let (avail, min_f) = cfg.clamp_inputs(Some(drag), measured);
-                        let start_ratio = clamp_ratio(live_drag.get(), avail, min_f, cfg.min_second);
+                        let start_ratio = drawn_ratio(live_drag.get(), avail, min_f, cfg.min_second, cfg.min_applies);
                         live_drag.set(start_ratio);
-                        drag.press(DragStart { ratio: start_ratio, available: avail, min_first: min_f }, d.window_point());
+                        drag.press(start_ratio, avail, min_f, cfg.min_second, d.window_point());
                     }
                     Phase::Move => {
-                        let Some(start) = drag.moved(d.window_point()) else { tx.live_only(); return; };
-                        if start.available <= 0.0 { tx.live_only(); return; }
-                        let raw = start.ratio + cfg.axis.travel(d) / start.available;
-                        let next = clamp_ratio(raw, start.available, start.min_first, cfg.min_second);
-                        if (next - drag.last_emitted.get()).abs() > f32::EPSILON {
-                            drag.last_emitted.set(next);
+                        let (pos, dir) = cfg.axis.drag_input(d);
+                        let Some(effects) = drag.moved(d.window_point(), pos, dir) else { tx.live_only(); return; };
+                        if let Some(SplitDragEffect::UpdateLive(next)) = effects.effect {
                             live_drag.set(next);
                             tx.instant();
                             f_drag(s, next, tx);
@@ -415,11 +484,10 @@ impl SplitPane {
                         }
                     }
                     Phase::Up => {
-                        let Some(start) = drag.release() else { tx.live_only(); return; };
-                        if d.cancelled() && (start.ratio - drag.last_emitted.get()).abs() > f32::EPSILON {
-                            drag.last_emitted.set(start.ratio);
-                            live_drag.set(start.ratio);
-                            f_drag(s, start.ratio, tx);
+                        let Some(effects) = drag.release(d.cancelled()) else { tx.live_only(); return; };
+                        if let Some(SplitDragEffect::Cancel { restore, changed: true }) = effects.effect {
+                            live_drag.set(restore);
+                            f_drag(s, restore, tx);
                         }
                     }
                 }
@@ -449,27 +517,20 @@ impl SplitPane {
             if cfg.tab_stop {
                 let (f_key, live_key, cell_key) = (f, live, drag_cell);
                 handle = handle.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-                    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo { return false; }
                     let (avail, min_f) = cfg.clamp_inputs(cell_key.get(), measured);
-                    let before = live_key.get();
-                    let next = match (cfg.axis, &ev.key) {
-                        (SplitAxis::Horizontal, Key::Left | Key::Right) => {
-                            let amount = if ev.mods.shift { cfg.coarse } else { cfg.fine };
-                            let dir = if ev.key == Key::Right { 1.0 } else { -1.0 };
-                            let sign = if tx.key_direction() == Direction::Rtl { -1.0 } else { 1.0 };
-                            clamp_ratio(before + dir * sign * amount, avail, min_f, cfg.min_second)
-                        }
-                        (SplitAxis::Vertical, Key::Up | Key::Down) => {
-                            let amount = if ev.mods.shift { cfg.coarse } else { cfg.fine };
-                            let dir = if ev.key == Key::Down { 1.0 } else { -1.0 };
-                            clamp_ratio(before + dir * amount, avail, min_f, cfg.min_second)
-                        }
-                        (_, Key::Home) if !ev.mods.shift => clamp_ratio(0.0, avail, min_f, cfg.min_second),
-                        (_, Key::End) if !ev.mods.shift => clamp_ratio(1.0, avail, min_f, cfg.min_second),
-                        _ => return false,
+                    let (lo, hi) = ratio_bounds(avail, min_f, cfg.min_second);
+                    let dir = match cfg.axis {
+                        SplitAxis::Horizontal => DragDirection::from_reversed(tx.key_direction() == Direction::Rtl),
+                        SplitAxis::Vertical => DragDirection::Forward,
                     };
-                    if (next - before).abs() > f32::EPSILON { live_key.set(next); f_key(s, next, tx); } else { tx.live_only(); }
-                    true
+                    let key_cfg = SplitKeyConfig::new(cfg.axis.key_axis(), dir, cfg.fine, cfg.coarse, lo, hi).home(lo).end(hi);
+                    match step_key(live_key.get(), ev, &key_cfg) {
+                        SplitKeyOutcome::Unhandled => false,
+                        SplitKeyOutcome::Set { value, changed } => {
+                            if changed { live_key.set(value); f_key(s, value, tx); } else { tx.live_only(); }
+                            true
+                        }
+                    }
                 });
             }
             handle
@@ -486,7 +547,7 @@ impl SplitPane {
         let f = Rc::new(f);
         self.bind_double = Some(Box::new(move |handle: El, mut anchor: El, tab_stop: bool| {
             let f_dbl = Rc::clone(&f);
-            let handle = handle.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f_dbl(s, tx));
+            let handle = handle.on_double_press(move |s: &mut S, tx: &mut Tx| f_dbl(s, tx));
             if tab_stop {
                 anchor = anchor.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
                     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.shift { return false; }
@@ -503,23 +564,38 @@ impl SplitPane {
     pub fn build(self, k: &Kit) -> El {
         let axis = self.axis;
         let has_explicit_key = self.key.is_some();
-        let track_layout = has_explicit_key || self.overlay_below.is_some();
+        let track_layout = self.overlay_below.is_some();
+        let has_mins = self.min_first > 0.0 || self.min_second > 0.0;
         let container_key = self.key.unwrap_or_else(|| "split-pane".to_owned());
         let handle_key = self.handle_key.unwrap_or_else(|| {
             if has_explicit_key { format!("{container_key}-handle") } else { "split-handle".to_owned() }
         });
         let scrim_key = if has_explicit_key { format!("{container_key}-scrim") } else { "split-scrim".to_owned() };
-        let measured = track_layout.then(|| memo::layout_size(&container_key).map(|sz| axis.span(sz))).flatten();
+        let read_span = |key: &str| match axis {
+            SplitAxis::Horizontal => memo::layout_with(key, rect_width),
+            SplitAxis::Vertical => memo::layout_with(key, rect_height),
+        };
+        let measured = if track_layout {
+            read_span(&container_key)
+        } else if has_explicit_key && has_mins {
+            (rune::current_runtime_id() != 0)
+                .then(|| cached_span(&split_map(), &container_key, axis))
+                .flatten()
+                .or_else(|| read_span(&container_key))
+        } else {
+            None
+        };
+        let min_applies = self.min_applies;
         let overlay = measured.is_some_and(|sp| is_overlay_span(sp, self.overlay_below));
         let available = measured.map(|sp| (sp - self.divider_width).max(0.0)).unwrap_or(0.0);
         let eff_min_first = if overlay { 0.0 } else { self.min_first };
         let (min_r, max_r) = ratio_bounds(available, eff_min_first, self.min_second);
-        let clamped = clamp_ratio(self.ratio, available, eff_min_first, self.min_second);
+        let drawn = drawn_ratio(self.ratio, available, eff_min_first, self.min_second, min_applies);
         let divider_color = self.divider_color.unwrap_or(k.c.border_muted);
         let active_color = self.active_color.unwrap_or(k.c.border_focus);
         let label = self.label.unwrap_or_else(|| DEFAULT_LABEL.to_owned());
         let cfg = HandleCfg {
-            axis, ratio: clamped, min_first: self.min_first, min_second: self.min_second,
+            axis, ratio: drawn, min_first: self.min_first, min_second: self.min_second, min_applies,
             overlay_below: self.overlay_below, divider_width: self.divider_width,
             fine: self.step[0], coarse: self.step[1], tab_stop: self.tab_stop,
         };
@@ -527,7 +603,7 @@ impl SplitPane {
 
         let with_shield = |e: El| -> El {
             e.bind_path(move |slot_path, patch| {
-                if let Some((active_path, active_axis)) = active_drag(rune::current_runtime_id())
+                if let Some((active_path, active_axis)) = active_drag(&split_map())
                     && !path_contains(slot_path, &active_path)
                 {
                     patch.child(
@@ -543,7 +619,7 @@ impl SplitPane {
             with_shield(s)
         };
         let mut divider = el().key("split-divider").fill(divider_color).a11y_hidden().bind_path(move |div_path, patch| {
-            if let Some((active_path, _)) = active_drag(rune::current_runtime_id())
+            if let Some((active_path, _)) = active_drag(&split_map())
                 && div_path == format!("{active_path}/split-panes/split-divider")
             {
                 patch.child(
@@ -573,11 +649,11 @@ impl SplitPane {
             // non-focusable `role("none")` no-op handler so clicks never leak to `first` or the
             // dismiss scrim while children remain in the accessibility tree.
             let mut second_slot = k.elevate(
-                slot("split-second", 1.0 - clamped, self.second)
+                slot("split-second", 1.0 - drawn, self.second)
                     .role("none")
                     .fill(k.c.bg_base)
                     .hit()
-                    .on_press_tx_any(|tx| tx.live_only())
+                    .on_press(TxHandler::any(|tx| tx.live_only()))
                     .focusable(false),
                 &k.elevation.floating,
             );
@@ -590,7 +666,7 @@ impl SplitPane {
                 if let Some(bind_dismiss) = self.bind_dismiss {
                     (backdrop, second_slot) = bind_dismiss(backdrop, second_slot);
                 } else {
-                    backdrop = backdrop.on_press_tx_any(|tx| tx.live_only());
+                    backdrop = backdrop.on_press(TxHandler::any(|tx| tx.live_only()));
                 }
                 Some(backdrop)
             } else {
@@ -599,14 +675,14 @@ impl SplitPane {
             panes_base
                 .child(first_slot)
                 .children(scrim)
-                .child(spacer("split-overlay-spacer", clamped))
+                .child(spacer("split-overlay-spacer", drawn))
                 .child(divider)
                 .child(second_slot)
         } else {
             panes_base
-                .child(slot("split-first", clamped, self.first))
+                .child(slot("split-first", drawn, self.first))
                 .child(divider)
-                .child(slot("split-second", 1.0 - clamped, self.second))
+                .child(slot("split-second", 1.0 - drawn, self.second))
         };
 
         let pad = ((self.handle_size - self.divider_width) * 0.5).max(0.0);
@@ -615,11 +691,12 @@ impl SplitPane {
             .role("separator")
             .orientation(axis.aria_orientation())
             .label(label)
-            .range_value(f64::from(clamped), f64::from(min_r), f64::from(max_r))
+            .range_value(f64::from(drawn), f64::from(min_r), f64::from(max_r))
             .range_step(f64::from(self.step[0]))
             .cursor(axis.cursor())
             .fill(Color::TRANSPARENT)
             .transition(Transition::none());
+        if let Some(help) = self.help { handle = handle.help(help); }
         handle = match axis {
             SplitAxis::Horizontal => handle.pin(Some(-pad), Some(0.0), Some(-pad), Some(0.0)),
             SplitAxis::Vertical => handle.pin(Some(0.0), Some(-pad), Some(0.0), Some(-pad)),
@@ -637,31 +714,40 @@ impl SplitPane {
 
         let handle_track = match axis { SplitAxis::Horizontal => row(), SplitAxis::Vertical => col() }
             .key("split-handle-track").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .child(spacer("split-spacer-first", clamped))
+            .child(spacer("split-spacer-first", drawn))
             .child(handle_anchor)
-            .child(spacer("split-spacer-second", 1.0 - clamped));
+            .child(spacer("split-spacer-second", 1.0 - drawn));
 
         let (cell_bind, cell_layout) = (Rc::clone(&drag_cell), drag_cell);
         let (raw_ratio, min_first, min_second, divider_width) =
             (self.ratio, self.min_first, self.min_second, self.divider_width);
+        let key_for_bind = has_explicit_key.then(|| container_key.clone());
         el().key(container_key).w_full().h_full().min_w(0.0).min_h(0.0)
             .bind_path(move |path, patch| {
-                let rt_id = rune::current_runtime_id();
-                let drag = kept(rt_id, path, axis);
-                if let Some(sp) = measured { drag.span.set(sp); }
+                let map = split_map();
+                let drag = kept(&map, path, axis);
+                if let Some(k) = &key_for_bind {
+                    drag.key.get_or_init(|| k.clone());
+                }
+                if let Some(sp) = measured && (track_layout || drag.span.get() <= 0.0) {
+                    drag.span.set(sp);
+                }
                 cell_bind.get_or_init(|| drag);
-                patch.on_pointer_move_any(move |p, tx| {
-                    if !pointer_all(rt_id, [p.window_x, p.window_y]) { tx.live_only(); }
-                });
+                if has_active_drag(&map) {
+                    patch.on_pointer_move_any(move |p, tx| {
+                        if !pointer_all(&map, [p.window_x, p.window_y]) { tx.live_only(); }
+                    });
+                }
             })
             .on_layout_any(move |rect, tx| {
                 let Some(drag) = cell_layout.get() else { tx.live_only(); return; };
+                let prev_span = drag.span.get();
                 let new_span = axis.span([rect[2], rect[3]]);
-                if (drag.span.get() - new_span).abs() > 0.5 {
+                if (prev_span - new_span).abs() > f32::EPSILON {
                     drag.span.set(new_span);
-                    if !track_layout {
+                    if !track_layout && min_applies == MinApplies::LayoutAndChanges {
                         let next = clamp_ratio(raw_ratio, (new_span - divider_width).max(0.0), min_first, min_second);
-                        if (next - clamped).abs() > 1e-4 { return; }
+                        if (next - drawn).abs() > 1e-4 { tx.instant(); return; }
                     }
                 }
                 tx.live_only();

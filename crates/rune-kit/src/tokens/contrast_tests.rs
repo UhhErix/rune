@@ -169,3 +169,96 @@ fn icon_tokens_mix_toward_icon_base_preserving_hierarchy() {
     assert!(ratio_linear(more.c.icon_faint, bg) < ratio_linear(more.c.icon_muted, bg));
     assert!(ratio_linear(more.c.icon_muted, bg) < ratio_linear(more.c.icon_base, bg));
 }
+
+#[test]
+fn increased_contrast_lifts_meta_role_and_leaves_other_roles_unchanged() {
+    use crate::{TextRole, TextRoles};
+
+    let hasher = RandomState::new();
+    for dark in [false, true] {
+        // Unset roles.meta stays None and resolves to the lifted c.text_muted.
+        let base = Kit::neutral(dark);
+        let base_more = base.increased_contrast();
+        assert_eq!(base_more.roles.meta, None);
+        assert_eq!(base_more.role_color(TextRole::Meta), base_more.c.text_muted);
+        assert!(
+            ratio_linear(base_more.role_color(TextRole::Meta), base.c.bg_base)
+                > ratio_linear(base.role_color(TextRole::Meta), base.c.bg_base)
+        );
+
+        // Explicit roles.meta lifts halfway toward text_base (raising contrast and translucent alpha);
+        // other explicit role overrides stay unchanged.
+        let mut custom = Kit::neutral(dark);
+        let meta = if dark { hex("#888888").unwrap().alpha(0.7) } else { hex("#777777").unwrap().alpha(0.7) };
+        let link = hex("#38bdf8").unwrap();
+        let code = hex("#facc15").unwrap();
+        let added = hex("#22c55e").unwrap();
+        let removed = hex("#f43f5e").unwrap();
+        let error = hex("#ef4444").unwrap();
+        custom.roles = TextRoles {
+            meta: Some(meta),
+            link: Some(link),
+            code: Some(code),
+            added: Some(added),
+            removed: Some(removed),
+            error: Some(error),
+        };
+        let custom_more = custom.increased_contrast();
+        let lifted = meta.mix(custom.c.text_base, 0.5);
+        assert_eq!(custom_more.roles.meta, Some(lifted));
+        assert_eq!(custom_more.role_color(TextRole::Meta), lifted);
+        assert!(lifted.a > meta.a && lifted.a <= 1.0);
+        assert!(ratio_linear(lifted, custom.c.bg_base) > ratio_linear(meta, custom.c.bg_base));
+        assert!(ratio_over(lifted, custom.c.bg_base) > ratio_over(meta, custom.c.bg_base));
+        assert_ne!(hasher.hash_one(custom_more.roles), hasher.hash_one(custom.roles));
+
+        assert_eq!(custom_more.roles.link, Some(link));
+        assert_eq!(custom_more.roles.code, Some(code));
+        assert_eq!(custom_more.roles.added, Some(added));
+        assert_eq!(custom_more.roles.removed, Some(removed));
+        assert_eq!(custom_more.roles.error, Some(error));
+    }
+}
+
+#[test]
+fn change_tint_stays_opaque_and_caps_increased_contrast_tints_for_seven_to_one() {
+    for dark in [false, true] {
+        let base = Kit::neutral(dark);
+        let more = base.increased_contrast();
+        let hue = base.role_color(crate::TextRole::Added);
+        let bg = base.c.bg_base;
+
+        let normal_line = base.change_tint(bg, hue, if dark { 0.13 } else { 0.1 });
+        let hc_line = more.change_tint(bg, hue, if dark { 0.13 } else { 0.1 });
+        let hc_word = more.change_tint(bg, hue, if dark { 0.32 } else { 0.27 });
+
+        assert_eq!(normal_line.a, 1.0);
+        assert_eq!(hc_line.a, 1.0);
+        assert_eq!(hc_word.a, 1.0);
+
+        let dist = |a: Color, b: Color| {
+            let (a, b) = (a.to_oklab(), b.to_oklab());
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+        assert!(dist(hc_line, bg) > dist(normal_line, bg), "HC line tint pulls further toward hue (dark={dark})");
+
+        let pole = if dark { Color::WHITE } else { Color::BLACK };
+        assert!(contrast_ratio(pole, hc_line) >= 7.0, "HC line tint clears 7:1 (dark={dark})");
+        assert!(contrast_ratio(pole, hc_word) >= 7.0, "HC word tint clears 7:1 (dark={dark})");
+
+        // Translucent base still produces an opaque tint.
+        let translucent = bg.alpha(0.5);
+        assert_eq!(base.change_tint(translucent, hue, 0.15).a, 1.0);
+    }
+
+    // Bright neon hue on dark background must cap rather than push the word tint past 7:1.
+    let dark_hc = Kit::neutral(true).increased_contrast();
+    let neon = hex("#25ff18").unwrap();
+    let neon_word = dark_hc.change_tint(dark_hc.c.bg_base, neon, 0.32);
+    assert_eq!(neon_word.a, 1.0);
+    assert!(
+        contrast_ratio(Color::WHITE, neon_word) >= 7.0,
+        "bright neon word tint under HC must stay >= 7:1 for white text, got {}",
+        contrast_ratio(Color::WHITE, neon_word),
+    );
+}

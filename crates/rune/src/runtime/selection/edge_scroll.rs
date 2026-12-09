@@ -287,9 +287,13 @@ impl RuntimeCore {
     }
 
     /// Position in view points currently driving edge scroll (a dragged touch handle, else a held
-    /// pointer).
+    /// pointer or an active selection drag).
     fn edge_scroll_pos(&self) -> Option<(f32, f32)> {
-        self.edit.handle_drag.pos().or_else(|| self.pointer.pressing().then_some(self.pointer.pos).flatten())
+        self.edit.handle_drag.pos().or_else(|| {
+            (self.pointer.pressing() || self.edit.selectable.phase.dragging())
+                .then_some(self.pointer.pos)
+                .flatten()
+        })
     }
 
     /// The node holding the active selection drag: a selectable text or a multiline `text_input`.
@@ -388,22 +392,30 @@ impl RuntimeCore {
     fn edge_scroll_by(&mut self, view: View, by: f64) {
         let id = view.id;
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
-        let moved = if view.horizontal {
+        let delta = if view.horizontal {
             let before = st.x.offset;
             st.x.offset = (st.x.offset + by).clamp(0.0, st.x.max);
             st.x.motion = XMotion::Rest;
             st.moved();
-            st.x.offset != before
+            st.x.offset - before
         } else {
             let before = st.offset;
             st.offset = (st.offset + by).clamp(0.0, st.max);
             st.moved();
             st.land(false);
-            st.offset != before
+            st.offset - before
         };
-        if moved {
+        if delta != 0.0 {
             st.note_source(crate::ScrollSource::Direct);
             self.pointer.scroll_cancels_press(&self.tree, id);
+            if self.edit.handle_drag.is_host() {
+                self.edit.selectable.edge_scroll_rev = self.edit.selectable.edge_scroll_rev.wrapping_add(1);
+                if view.horizontal {
+                    self.edit.selectable.host_scroll_delta[0] += delta as f32;
+                } else {
+                    self.edit.selectable.host_scroll_delta[1] += delta as f32;
+                }
+            }
         }
     }
 
@@ -412,12 +424,18 @@ impl RuntimeCore {
     /// scroll that way, then the innermost horizontal one's left or right (as drawn, inside its
     /// clips and the window), how fast that scrolls, and how far it still can.
     fn edge_at(&self, x: f32, y: f32) -> Option<Edge> {
-        if !self.edit.handle_drag.is_active() && (!self.dragging_selection() || !self.pointer.pressing()) {
+        if !self.edit.handle_drag.is_active()
+            && (!self.dragging_selection() || !(self.pointer.pressing() || self.edit.selectable.phase.dragging()))
+        {
             return None;
         }
-        let holder = self.drag_holder()?;
+        let host_group = self.edit.handle_drag.host_group_path();
+        let holder = if host_group.is_some() { None } else { Some(self.drag_holder()?) };
         let innermost = |horizontal: bool| {
-            std::iter::successors(Some(holder), |&p| self.tree.nodes[p].parent)
+            if let Some(gp) = host_group {
+                return self.host_edge_scroll_viewport(gp, horizontal);
+            }
+            std::iter::successors(holder, |&p| self.tree.nodes[p].parent())
                 .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.has(horizontal))
         };
         let v = innermost(false).and_then(|i| self.edge_of(i, false, y));
@@ -432,7 +450,7 @@ impl RuntimeCore {
     fn edge_of(&self, i: usize, horizontal: bool, at: f32) -> Option<Edge> {
         let id = self.tree.nodes[i].id;
         let st = self.scroll.scrolls.get(&id)?;
-        let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent).map(|v| v / self.env.scale);
+        let clip = self.screen_clip_of_parent(self.tree.nodes[i].parent()).map(|v| v / self.env.scale);
         let vis_h = if !horizontal && self.edit.handle_drag.is_active() {
             let kb = self.host.keyboard_inset();
             if kb > 0.0 { (self.viewport.1 - kb / self.host.zoom.k.max(1e-3)).max(0.0) } else { self.viewport.1 }

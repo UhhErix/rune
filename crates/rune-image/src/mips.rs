@@ -102,7 +102,7 @@ pub(super) fn downsample_rgba_to_with_max_source(
 /// Validates opaque sRGB RGB8 `bytes` and resamples them in linear light directly into opaque
 /// sRGB RGBA8 (`a = 255`) at `(nw, nh)`, avoiding a full-size RGBA8 intermediate buffer.
 #[cfg(test)]
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 pub(super) fn downsample_rgb_to_rgba(
     w: u32,
     h: u32,
@@ -115,7 +115,7 @@ pub(super) fn downsample_rgb_to_rgba(
 
 /// Like `downsample_rgb_to_rgba`, allowing source sides up to `max_source_side` while keeping
 /// output sides within [`super::MAX_SIDE`].
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 pub(super) fn downsample_rgb_to_rgba_with_max_source(
     w: u32,
     h: u32,
@@ -144,7 +144,7 @@ pub(super) fn downsample_rgb_to_rgba_with_max_source(
 
 /// Validates straight-alpha RGBA8 `bytes` and, when `max_px` is `Some` and smaller than the
 /// longest side, downsamples them in linear-premultiplied light to fit `max_px`.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(super) fn maybe_downsample_rgba(
     w: u32,
     h: u32,
@@ -517,6 +517,35 @@ fn downsample_rows_odd(
         out.extend_from_slice(&[srgb.encode(r, a), srgb.encode(g, a), srgb.encode(b, a), a]);
     }}
 }
+/// Chooses the mip level for `drawn` under `filter`, stepping down until both sides fit `limit`
+/// (or reaching the smallest available level).
+pub(crate) fn pick_mip_level(
+    mips: &[Mip],
+    drawn: [f32; 2],
+    filter: crate::place::ImageFilter,
+    limit: u32,
+) -> usize {
+    let mut level = if filter == crate::place::ImageFilter::Linear {
+        select_mip_level(mips, drawn).unwrap_or(0)
+    } else {
+        0
+    };
+    while mips[level].width.max(mips[level].height) > limit && level + 1 < mips.len() {
+        level += 1;
+    }
+    level
+}
+
+/// Linear-premultiplied mip bytes back to straight-alpha RGBA8 in the stored pixels' native
+/// [`ColorGamut`] (sRGB or Display P3, both sharing the sRGB transfer curve) without gamut
+/// conversion or Display P3 clipping.
+///
+/// Opaque pixels (`a == 255`) pass through unchanged, translucent pixels (`1..=254`) undo
+/// linear-light premultiplication, and fully transparent pixels (`a == 0`) zero RGB.
+pub(crate) fn straight_rgba_native(pixels: &[u8]) -> Vec<u8> {
+    straight_rgba_for_gamut(pixels, ColorGamut::Srgb)
+}
+
 /// Linear-premultiplied mip bytes back to straight-alpha sRGB RGBA8, undoing [`MipSteps::new`]:
 /// opaque sRGB pixels are unchanged, translucent ones un-premultiply in linear light, and
 /// [`ColorGamut::DisplayP3`] pixels convert to clamped sRGB in linear light.
@@ -536,7 +565,12 @@ pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u
                 }
             }
         }
-        ColorGamut::DisplayP3 => {
+        ColorGamut::DisplayP3 | ColorGamut::Bt2020 => {
+            let to_srgb: fn([f32; 3]) -> [f32; 3] = if gamut == ColorGamut::Bt2020 {
+                rune_core::color::linear_bt2020_to_srgb
+            } else {
+                rune_core::color::linear_p3_to_srgb
+            };
             for p in out.as_chunks_mut::<4>().0 {
                 match p[3] {
                     0 => *p = [0; 4],
@@ -555,7 +589,7 @@ pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u
                                 srgb.decode[p[2] as usize] * inv_a,
                             ]
                         };
-                        let [sr, sg, sb] = rune_core::color::linear_p3_to_srgb(lin);
+                        let [sr, sg, sb] = to_srgb(lin);
                         p[0] = srgb.encode(sr, 255);
                         p[1] = srgb.encode(sg, 255);
                         p[2] = srgb.encode(sb, 255);
@@ -567,10 +601,7 @@ pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u
     out
 }
 
-/// Converts straight-alpha Display P3 RGBA8 pixels in place to clamped sRGB RGBA8 (for sRGB-only
-/// callers such as `png_rgba8` on `cICP`-tagged Display P3 PNGs).
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
+fn convert_straight_gamut_to_srgb(rgba: &mut [u8], to_srgb: fn([f32; 3]) -> [f32; 3]) {
     let srgb = &*SRGB;
     for p in rgba.as_chunks_mut::<4>().0 {
         let lin = [
@@ -578,20 +609,32 @@ pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
             srgb.decode[p[1] as usize],
             srgb.decode[p[2] as usize],
         ];
-        let [sr, sg, sb] = rune_core::color::linear_p3_to_srgb(lin);
+        let [sr, sg, sb] = to_srgb(lin);
         p[0] = srgb.encode(sr, 255);
         p[1] = srgb.encode(sg, 255);
         p[2] = srgb.encode(sb, 255);
     }
 }
 
+/// Converts straight-alpha Display P3 RGBA8 pixels in place to clamped sRGB RGBA8 (for sRGB-only
+/// callers such as `png_rgba8` on `cICP`-tagged Display P3 PNGs and `Pixels::to_rgba` /
+/// `Pixels::with_copy_pixels` on Display P3 `Pixels` buffers).
+pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
+    convert_straight_gamut_to_srgb(rgba, rune_core::color::linear_p3_to_srgb);
+}
+
+/// Converts straight-alpha BT.2020 RGBA8 pixels in place to clamped sRGB RGBA8.
+pub(super) fn convert_straight_bt2020_to_srgb(rgba: &mut [u8]) {
+    convert_straight_gamut_to_srgb(rgba, rune_core::color::linear_bt2020_to_srgb);
+}
+
 pub(super) fn byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 }
 
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 #[inline(always)]
 pub(super) fn srgb_decode_f64(b: u8) -> f64 { f64::from(SRGB.decode[b as usize]) }
 
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 #[inline(always)]
 pub(super) fn srgb_encode_f64(v: f64, a: u8) -> u8 { SRGB.encode(v as f32, a) }
 

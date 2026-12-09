@@ -5,8 +5,24 @@ use std::rc::Rc;
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use rune::{El, col, el, row, spacer, text};
 
-use super::props::{self, Atom, OwnedValue, Props, Value};
+use super::host::{HostNode, ui_host};
+use super::props::{self, Atom, Props, Value};
 use super::{Callback, Env, Frame, Reuse, Slots, top, unwrap_handle, wrap_handle};
+
+#[cfg(test)]
+thread_local! {
+    static MATERIALIZED_HOST_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_materialized_host_nodes() {
+    MATERIALIZED_HOST_NODES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn materialized_host_nodes() -> usize {
+    MATERIALIZED_HOST_NODES.with(std::cell::Cell::get)
+}
 
 type BuiltinFn = fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>;
 
@@ -24,9 +40,52 @@ pub(crate) fn install_builtins(ctx: &mut HostCtx<'_>, ui: Val) {
         ("hex", ui_hex),
     ];
     for (name, f) in fns {
-        let fn_val = ctx.new_local_fn(name, f);
+        let fn_val = ctx.new_static_fn(name, f);
         ctx.obj_set_str(ui, name, fn_val);
     }
+}
+
+/// Installs lazy custom `HostNode` getters on `@rune/ui` through a single per-VM materializer
+/// callback, and returns that resolver for lazy JSX tag lookup without eagerly allocating
+/// `local_fn` closures for unreferenced nodes at boot.
+pub(crate) fn install_host_nodes(
+    ctx: &mut HostCtx<'_>,
+    ui: Val,
+    install_fn: Val,
+    nodes: &Rc<[HostNode]>,
+) -> Result<Val, crate::ScriptError> {
+    if nodes.is_empty() {
+        return Ok(Val::NULL);
+    }
+    let mut name_vals = Vec::with_capacity(nodes.len());
+    for node in nodes.iter() {
+        name_vals.push(ctx.new_str(&node.name));
+    }
+    let names_arr = ctx.new_array_from(&name_vals);
+    let nodes_ref = Rc::clone(nodes);
+    let materialize = ctx.new_local_fn("__rune_ui_node", move |ctx, args| {
+        let arg0 = args.get(0);
+        if let Some(n) = arg0.as_f64() {
+            if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && (n as usize) < nodes_ref.len() {
+                let index = n as usize;
+                #[cfg(test)]
+                MATERIALIZED_HOST_NODES.with(|c| c.set(c.get() + 1));
+                return Ok(ctx.new_indexed_fn(&nodes_ref[index].name, index, ui_host));
+            }
+            return Ok(Val::UNDEFINED);
+        }
+        if let Some(name) = ctx.as_str(arg0) {
+            // Return the last-write-wins index so JS shares one materialized-function cache
+            // across `ui[name]` and JSX `<tag />` without allocating a duplicate `local_fn`.
+            return Ok(nodes_ref
+                .iter()
+                .rposition(|n| n.name.as_ref() == name)
+                .map_or(Val::UNDEFINED, |i| Val::num(i as f64)));
+        }
+        Ok(Val::UNDEFINED)
+    });
+    ctx.call_fn_val(install_fn, Val::UNDEFINED, &[ui, names_arr, materialize])
+        .map_err(|e| crate::ScriptError::new(crate::ErrorKind::Runtime, ctx.format_val(e)))
 }
 
 fn ui_hex(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
@@ -155,61 +214,67 @@ fn ui_text(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
 
 /// Interpolates `{1}`, `{2}`... placeholders in argument 0 from arguments starting at `values_start`.
 fn words(ctx: &HostCtx<'_>, args: DirectArgs<'_>, values_start: usize) -> Result<String, String> {
-    let template = match props::read(ctx, args.get(0)) {
-        OwnedValue::Str(s) => {
-            if args.len() <= values_start {
-                return Ok(s);
-            }
-            s
+    let first = args.get(0);
+    if args.len() <= values_start {
+        if let Some(s) = ctx.as_str(first) {
+            return Ok(s);
         }
-        OwnedValue::Num(n) => return Ok(props::format_num(n)),
-        other => {
-            return Err(format!(
-                "ui.text needs a string, got {}",
-                props::name(other.as_ref())
-            ));
+        if let Some(n) = first.as_f64() {
+            return Ok(props::format_num(n));
         }
-    };
-    let count = args.len() - values_start;
-    let mut out = String::with_capacity(template.len() + 8 * count);
-    let mut rest = template.as_str();
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 || after.as_bytes().get(digits) != Some(&b'}') {
-            out.push('{');
-            rest = after;
-            continue;
-        }
-        let written = &after[..digits];
-        let at = written
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|k| values_start.checked_add(k))
-            .filter(|&at| at < args.len());
-        let Some(at) = at else {
-            return Err(format!("ui.text: {{{written}}} has no value"));
-        };
-        props::with_value(ctx, args.get(at), |val| match val {
-            Value::Str(s) => {
-                out.push_str(s);
-                Ok(())
-            }
-            Value::Num(n) => {
-                props::push_num(&mut out, n);
-                Ok(())
-            }
-            other => Err(format!(
-                "ui.text: {{{written}}} must be a string or a number, got {}",
-                props::name(other)
-            )),
-        })?;
-        rest = &after[digits + 1..];
+        let what = props::with_value(ctx, first, props::name);
+        return Err(format!("ui.text needs a string, got {what}"));
     }
-    out.push_str(rest);
-    Ok(out)
+    if let Some(n) = first.as_f64() {
+        return Ok(props::format_num(n));
+    }
+    if !first.is_str() {
+        let what = props::with_value(ctx, first, props::name);
+        return Err(format!("ui.text needs a string, got {what}"));
+    }
+    ctx.with_str(first, |template| {
+        let count = args.len() - values_start;
+        let mut out = String::with_capacity(template.len() + 8 * count);
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            out.push_str(&rest[..open]);
+            let after = &rest[open + 1..];
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 || after.as_bytes().get(digits) != Some(&b'}') {
+                out.push('{');
+                rest = after;
+                continue;
+            }
+            let written = &after[..digits];
+            let at = written
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|k| values_start.checked_add(k))
+                .filter(|&at| at < args.len());
+            let Some(at) = at else {
+                return Err(format!("ui.text: {{{written}}} has no value"));
+            };
+            props::with_value(ctx, args.get(at), |val| match val {
+                Value::Str(s) => {
+                    out.push_str(s);
+                    Ok(())
+                }
+                Value::Num(n) => {
+                    props::push_num(&mut out, n);
+                    Ok(())
+                }
+                other => Err(format!(
+                    "ui.text: {{{written}}} must be a string or a number, got {}",
+                    props::name(other)
+                )),
+            })?;
+            rest = &after[digits + 1..];
+        }
+        out.push_str(rest);
+        Ok(out)
+    })
+    .unwrap_or_else(|| Err("ui.text needs a string, got null".into()))
 }
 
 /// Whether `v` is a props object (plain object, not an array, not nullish).
@@ -472,28 +537,40 @@ fn decode_props(
 const MAX_CHILDREN: usize = 1_000_000;
 const MAX_CHILD_NEST_DEPTH: usize = 32;
 
-/// Takes a rendered root or memo result: `null`/`undefined` becomes an empty element, a UI node
-/// handle is unwrapped, and a Fragment array yields empty / single unwrapped element / `col`.
-pub(crate) fn take_node_or_fragment(ctx: &HostCtx<'_>, out: Val, what: &str) -> Result<El, String> {
+/// Takes a rendered root result, keeping `null`/`undefined` distinct (`Ok(None)`) from an
+/// explicitly rendered empty fragment array (`Ok(Some(rune::el()))`).
+pub(crate) fn take_node_or_fragment_opt(
+    ctx: &HostCtx<'_>,
+    out: Val,
+    what: &str,
+) -> Result<Option<El>, String> {
     if out.is_nullish() {
-        return Ok(rune::el());
+        return Ok(None);
     }
     if let Some(handle) = unwrap_handle(ctx, out) {
-        return top(|f| f.take(handle)).unwrap_or_else(|| Err("no render in progress".into()));
+        return top(|f| f.take(handle))
+            .unwrap_or_else(|| Err("no render in progress".into()))
+            .map(Some);
     }
     if ctx.is_array(out) {
         let mut els = top(|f| take_children(ctx, out, f))
             .unwrap_or_else(|| Err("no render in progress".into()))?;
-        return Ok(match els.len() {
+        return Ok(Some(match els.len() {
             0 => rune::el(),
             1 => els.swap_remove(0),
             _ => col().children(els),
-        });
+        }));
     }
     Err(format!(
         "{what} must return a ui node, not a {}",
         ctx.type_name(out)
     ))
+}
+
+/// Takes a rendered root or memo result: `null`/`undefined` becomes an empty element, a UI node
+/// handle is unwrapped, and a Fragment array yields empty / single unwrapped element / `col`.
+pub(crate) fn take_node_or_fragment(ctx: &HostCtx<'_>, out: Val, what: &str) -> Result<El, String> {
+    take_node_or_fragment_opt(ctx, out, what).map(|el| el.unwrap_or_else(rune::el))
 }
 
 /// Takes elements from a children array (flattening nested arrays such as JSX Fragments);
@@ -605,25 +682,19 @@ impl Iterator for Children<'_, '_> {
                     }
                 }
             }
-            match props::read(self.ctx, item).as_ref() {
-                Value::Str(s) => {
-                    let mut t = text(s.to_owned());
-                    t.set_color(self.env.text_color());
-                    return Some(t);
-                }
-                Value::Num(n) => {
-                    let mut t = text(props::format_num(n));
-                    t.set_color(self.env.text_color());
-                    return Some(t);
-                }
-                other => {
-                    *self.failed = Some(format!(
-                        "child {i} is a {}, not a ui node",
-                        props::name(other)
-                    ));
-                    return None;
-                }
+            if let Some(s) = self.ctx.as_str(item) {
+                let mut t = text(s);
+                t.set_color(self.env.text_color());
+                return Some(t);
             }
+            if let Some(n) = item.as_f64() {
+                let mut t = text(props::format_num(n));
+                t.set_color(self.env.text_color());
+                return Some(t);
+            }
+            let what = props::with_value(self.ctx, item, props::name);
+            *self.failed = Some(format!("child {i} is a {what}, not a ui node"));
+            return None;
         }
         None
     }

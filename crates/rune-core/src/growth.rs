@@ -267,7 +267,7 @@ pub struct GrowTrack {
     pub age: f32,
     /// Presented feather height (points).
     pub mask: f32,
-    /// A live tail grows under a linear ramp (negative width in the renderer).
+    /// A live tail takes its full growth feather at once instead of ramping `mask` from zero.
     #[doc(hidden)]
     pub linear_edge: bool,
     /// `El::streaming`: this row climbs on its stream's pace, which overrides its whole or fold
@@ -401,6 +401,19 @@ impl GrowTrack {
             Lift::None => 0.0,
             Lift::Riding { pinned } => (pinned - self.h).max(0.0),
             Lift::Easing { a, b } => (a + b * self.h).max(0.0),
+        }
+    }
+
+    /// Whether this row lifts its contents now or before reaching its current glide aim.
+    #[doc(hidden)]
+    pub fn has_lift(&self) -> bool {
+        match self.lift {
+            Lift::None => false,
+            Lift::Riding { pinned } => pinned > self.h.min(self.target) + 1e-4,
+            Lift::Easing { a, b } => {
+                let aim = self.stage.aim(self.target);
+                (a + b * self.h).max(a + b * aim) > 1e-4
+            }
         }
     }
 
@@ -567,7 +580,14 @@ impl GrowTrack {
         let spring = spring.with_duration(spring.duration.max(self.duration) * edge.duration.max(0.05));
         let aim = self.stage.aim(self.target);
         let rem = aim - self.h;
-        if self.stage.is_set() && rem.abs() < 1.0 {
+        // `RideTo` lifts visible contents at slope `b`, so landing at `rem` steps their screen `y`
+        // by `(1 + b) × rem`: scale the landing threshold by `1 + |b|` so the final frame never
+        // lurches visible rows on screen when `restore` hands `lift` off to the pinned scroll.
+        let stage_eps = match (self.stage, self.lift) {
+            (Stage::RideTo(_), Lift::Easing { b, .. }) => (0.5 / (1.0 + b.abs())).max(1.0 / 64.0),
+            _ => 1.0,
+        };
+        if self.stage.is_set() && rem.abs() < stage_eps {
             // The glide carried the row to the window's edge: the rest lands at once, out of view,
             // and contents still lifted come back above it.
             self.restore += self.lift();
@@ -576,7 +596,7 @@ impl GrowTrack {
             self.v = 0.0;
             self.a = 0.0;
             self.stage = Stage::Free;
-        } else if self.at_rest(rem) {
+        } else if !self.stage.is_set() && self.at_rest(rem) {
             self.h = self.target;
             self.v = 0.0;
             self.a = 0.0;

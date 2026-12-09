@@ -1,8 +1,8 @@
 use rune::{Color, El, Icon, RichStyle, Span, TextEdit, TextStyle, Tx, el, icon, row};
 
-use crate::{Acts, Kit, State};
+use crate::{Acts, Kit, State, headless};
 
-use super::{ActionButton, EditActs, action_button, editor_input, field_shell, name_field, trailing_slot};
+use super::{ActionButton, EditActs, action_button, editor_input, field_shell, trailing_slot};
 
 enum Leading {
     Icon(&'static Icon),
@@ -26,7 +26,7 @@ pub struct TextInput {
     height: Option<f32>,
     width: Option<f32>,
     leading: Option<Leading>,
-    leading_size: f32,
+    leading_size: Option<f32>,
     plain: bool,
     trailing: Option<El>,
     copy: bool,
@@ -77,7 +77,7 @@ impl TextInput {
         self
     }
     pub fn animate_edit_layout(mut self) -> Self {
-        self.edits.handlers.push(Box::new(El::animate_edit_layout));
+        self.edits.animate_edit_layout();
         self
     }
     /// The value's direction (`El::dir`): `Direction::Auto` takes it from the text's first strong
@@ -107,7 +107,7 @@ impl TextInput {
             height: None,
             width: Some(280.0),
             leading: None,
-            leading_size: 16.0,
+            leading_size: None,
             plain: false,
             trailing: None,
             copy: false,
@@ -169,10 +169,10 @@ impl TextInput {
         self.leading = Some(Leading::Icon(i));
         self
     }
-    /// The leading icon's side in points (default 16). The icon stays vertically centred in the
-    /// box and the text's start moves with it. Applies to [`Self::leading_icon`].
+    /// The leading icon's side in points (default 16 at the kit's [`Kit::text_scale`](crate::Kit::text_scale)).
+    /// The icon stays vertically centred in the box and the text's start moves with it. Applies to [`Self::leading_icon`].
     pub fn leading_icon_size(mut self, points: f32) -> Self {
-        self.leading_size = points.max(1.0);
+        self.leading_size = Some(points.max(1.0));
         self
     }
     /// Leading accessory element before the editor (e.g. a text prefix such as `"1:"` or a
@@ -282,6 +282,12 @@ impl TextInput {
         self.edits.edit(f);
         self
     }
+    /// Fallible [`Self::on_edit`] ([`El::on_edit_opt`](rune::El::on_edit_opt)): returning `None`
+    /// drops events and focus sync for this field when its [`TextEdit`] is gone.
+    pub fn on_edit_opt<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit> + 'static) -> Self {
+        self.edits.edit_opt(f);
+        self
+    }
     pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.edits.submit(f);
         self
@@ -289,6 +295,34 @@ impl TextInput {
     /// The trailing copy or clear button's press.
     pub fn on_action<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.copy_acts.press_tx(f);
+        self
+    }
+    pub(crate) fn on_edit_lens(mut self, lens: rune::EditLens) -> Self {
+        self.edits.edit_lens(lens);
+        self
+    }
+    pub(crate) fn on_change_handler(mut self, handler: rune::TxHandler) -> Self {
+        self.edits.change_handler(handler);
+        self
+    }
+    pub(crate) fn on_submit_handler(mut self, handler: rune::TxHandler) -> Self {
+        self.edits.submit_handler(handler);
+        self
+    }
+    pub(crate) fn on_key_handler(mut self, handler: rune::KeyHandler) -> Self {
+        self.edits.key_handler(handler);
+        self
+    }
+    pub(crate) fn on_input_paste_handler(mut self, handler: rune::InputPasteHandler) -> Self {
+        self.edits.paste_handler(handler);
+        self
+    }
+    pub(crate) fn on_blur_handler(mut self, handler: rune::TxHandler) -> Self {
+        self.edits.blur_handler(handler);
+        self
+    }
+    pub(crate) fn on_focus_change_handler(mut self, handler: rune::BoolHandler) -> Self {
+        self.edits.focus_change_handler(handler);
         self
     }
     field_hook_forwarders!("TextInput::new(&s.edit)");
@@ -304,31 +338,30 @@ impl TextInput {
         let m = k.field_metrics();
         let base: f32 = if self.large { m.large_height } else { m.height };
         let height = self.height.map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
-        let field = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint)
-            .single_line()
+        let raw = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint)
             .grow(1.0)
             .shrink()
             .min_w(0.0);
-        let mut field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
+        let field = headless::TextField::wrap(raw)
+            .single_line()
+            .label_opt(self.label)
+            .placeholder_text(self.placeholder)
+            .description_opt(self.description)
+            .disabled(disabled)
             .invalid(self.invalid)
-            .read_only(self.read_only);
-        if self.secure {
-            field = field.secure();
-        }
-        if let Some(mode) = self.auto_complete {
-            field = field.auto_complete(mode);
-        }
-        if let Some(key) = self.active.clone() {
-            field = field.active_descendant(key);
-        }
-        let field = self.edits.apply(field, disabled);
+            .read_only(self.read_only)
+            .secure(self.secure)
+            .auto_complete_opt(self.auto_complete)
+            .active_descendant(self.active)
+            .with_edits(self.edits)
+            .build();
         // The value stops at the box's padding: a placeholder or value longer than the box is cut
         // there, as an `input` cuts its own text, rather than running on to the border.
         let mut value = row().key("value").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y().clip_rounded(0.0);
         match self.leading {
             Some(Leading::Icon(i)) => {
                 value = value.child(
-                    el().key("leading").pl(m.padding_x).center().child(icon(i, self.leading_size).color(c.icon_muted)).a11y_hidden(),
+                    el().key("leading").pl(m.padding_x).center().child(icon(i, self.leading_size.unwrap_or_else(|| k.text_size(16.0))).color(c.icon_muted)).a11y_hidden(),
                 );
             }
             Some(Leading::El(l)) => {
@@ -341,8 +374,7 @@ impl TextInput {
         }
         value = value.child(field);
         // The editor inside carries the name; the box only routes presses to it.
-        let mut e = row()
-            .role("textbox")
+        let mut e = headless::TextField::textbox_container(row())
             .h(height)
             .pr(m.padding_x)
             .gap(8.0)

@@ -19,6 +19,11 @@ impl El {
 
     /// Shows `pixels` at its own aspect ratio, centred: `Fit` letterboxes the whole image inside
     /// the rect (the corner radius rounds the image), `Fill` covers the rect and crops the overflow.
+    ///
+    /// Use [`SurfaceFit::source_point`](crate::SurfaceFit::source_point) (or
+    /// [`source_point_scaled`](crate::SurfaceFit::source_point_scaled) for logical points at
+    /// `Env::scale`, and the `_clamped` variants for drags) with [`SurfacePlace`](crate::SurfacePlace)
+    /// to map element-local pointer coordinates back to source pixels with the same snapping.
     pub fn pixels_fit(mut self, pixels: &crate::pixels::Pixels, fit: crate::SurfaceFit) -> Self {
         let cold = self.vis.cold_mut();
         cold.pixels = Some(pixels.clone());
@@ -107,26 +112,6 @@ impl El {
         self
     }
 
-    /// Saturation filter for image elements ([`Self::pixels`], [`Self::pixels_fit`],
-    /// [`Self::pixels_wrap`], [`Self::pixels_tile`] and colour icons), like CSS
-    /// `filter: saturate(amount)`: `0.0` is greyscale, `1.0` unchanged and values above `1.0`
-    /// boost saturation (up to `64.0`). Negative values clamp to `0.0`; non-finite values fall
-    /// back to `1.0`. Applied in the shader at 1/256 steps, with no CPU re-encode.
-    ///
-    /// ```
-    /// # use rune::{SurfaceFit, el};
-    /// # let cover = rune::Pixels::new();
-    /// let muted = el().pixels_fit(&cover, SurfaceFit::Fill).saturate(0.45);
-    /// # let _ = muted;
-    /// ```
-    pub fn saturate(mut self, amount: f32) -> Self {
-        let s = if amount.is_finite() { amount.clamp(0.0, 64.0) } else { 1.0 };
-        if s != 1.0 || !self.vis.cold.is_empty() {
-            self.vis.cold_mut().saturation = s;
-        }
-        self
-    }
-
     /// Chooses how this element's [`Self::pixels`] / [`Self::pixels_fit`] / [`Self::pixels_wrap`] /
     /// [`Self::pixels_tile`] / [`Self::native_surface`] / [`Self::video`] / [`Self::web_image`] is sampled when scaled: [`ImageFilter::Linear`](crate::ImageFilter::Linear) (default, bilinear with
     /// prefiltered mips) or [`ImageFilter::Nearest`](crate::ImageFilter::Nearest)
@@ -148,6 +133,12 @@ impl El {
     }
 
     /// Paint the newest video frame inside this node. Node dimensions are in points.
+    ///
+    /// Frames pushed with an [`Orient`](crate::native_surface::Orient) are rotated or flipped while
+    /// sampling without rotating this element's layout or hit-testing box; `fit`,
+    /// [`surface_anchor`](Self::surface_anchor), and [`surface_unscaled`](Self::surface_unscaled)
+    /// place [`Orient::upright`](crate::native_surface::Orient::upright) inside the node, so size
+    /// the element to the upright dimensions (swapped for quarter turns) to avoid bars or cropping.
     pub fn native_surface(mut self, surface: &crate::NativeSurface, fit: crate::SurfaceFit) -> Self {
         self.vis.cold_mut().surface = Some((surface.clone(), fit));
         self

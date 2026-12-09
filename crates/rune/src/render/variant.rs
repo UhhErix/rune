@@ -4,7 +4,7 @@
 //! their outlines: its WGSL, layout and precompiled libraries are unchanged, so a Mac that keeps
 //! the default text path draws exactly what it drew before. `Windfoil` is shader.wgsl with
 //! outline.wgsl, whose glyphs can also draw from the outline store (binding 4). Renderers start
-//! with Windfoil except on macOS (and with GPU springs, which keep Classic); a Classic renderer
+//! with Windfoil except on macOS; a Classic renderer
 //! builds Windfoil the first time text asks for outlines. A Windfoil that can't be built leaves
 //! the renderer Classic for good (`Unavailable`), and text falls back to its other rasterisers.
 
@@ -15,6 +15,8 @@ use crate::machine::Effects;
 const _: () = {
     assert!(shader_consts::PINNED_KIND < 0.0);
     assert!(!shader_consts::OUTLINE_SUBPIXEL);
+    // Keep `crates/rune/build.rs`'s `PINNED_KINDS` table locked to `Kind` discriminants.
+    assert!(Kind::Rect.as_u8() == 0 && Kind::Shadow.as_u8() == 1 && Kind::Glyph.as_u8() == 2);
 };
 
 /// Windfoil's WGSL: shader.wgsl with outline.wgsl's glyph branch, joined when Rune builds
@@ -51,18 +53,47 @@ fn fs(i: Out) -> DualOut {
 }
 "#;
 
-/// The kinds the frame pass has a pipeline of its own for (`KIND_RECT`, `KIND_SHADOW`, `KIND_GLYPH`):
+/// The kinds with precompiled DX12 fragments (`KIND_RECT`, `KIND_SHADOW`, `KIND_GLYPH`):
 /// what most of a frame's fragments draw.
 pub(crate) const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::Glyph.as_u32()];
+
+/// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
+/// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite).
+pub(super) const PINNED_SLOTS: usize = 7;
+pub(super) const PINNED_SLOT_RECT: usize = 0;
+pub(super) const PINNED_SLOT_SHADOW: usize = 1;
+pub(super) const PINNED_SLOT_GLYPH: usize = 2;
+pub(super) const PINNED_SLOT_IMAGE: usize = 3;
+pub(super) const PINNED_SLOT_IMAGE_FAST: usize = 4;
+pub(super) const PINNED_SLOT_GLYPH_ATLAS: usize = 5;
+pub(super) const PINNED_SLOT_LAYER: usize = 6;
+
+/// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+pub(crate) fn image_fast_wgsl() -> &'static str { super::uber_wgsl::IMAGE_FAST }
+
+/// Whether Vulkan pinned pipelines compile asynchronously for this adapter (hardware Vulkan on
+/// Android/Linux backed by `wgpu::PipelineCache`; skipped on CPU rasterizers and non-Vulkan).
+#[cfg_attr(not(any(target_os = "android", target_os = "linux", test)), allow(dead_code))]
+pub(super) const fn should_build_vulkan_pinned(backend: wgpu::Backend, device_type: wgpu::DeviceType) -> bool {
+    matches!(backend, wgpu::Backend::Vulkan) && !matches!(device_type, wgpu::DeviceType::Cpu)
+}
 
 /// shader.wgsl's marker for the kind a fragment draws: -1, every kind.
 const PINNED_OFF: &str = shader_consts::PINNED_KIND_OFF_DECL;
 
-/// Windfoil's WGSL with its fragment entry pinned to `kind` (shader.wgsl `fragment_kind`): the
-/// compiler drops every other kind's code. The vertex stage is unchanged.
+/// Windfoil's WGSL pinned to `kind` (shader.wgsl `fragment_kind`). Vertex stage is unchanged.
 pub(crate) fn pinned_wgsl(kind: u32) -> Option<String> {
     let windfoil = windfoil_wgsl();
     (windfoil.matches(PINNED_OFF).count() == 1).then(|| windfoil.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1))
+}
+
+/// Classic's WGSL (without `outline.wgsl` or binding 5) pinned to `kind`, for outline-free Vulkan
+/// atlas glyphs and non-glyph pinned pipelines.
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+pub(crate) fn pinned_classic_wgsl(kind: u32) -> Option<String> {
+    let classic = super::uber_wgsl::classic();
+    (classic.matches(PINNED_OFF).count() == 1).then(|| classic.replacen(PINNED_OFF, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1))
 }
 
 /// outline.wgsl's switch for subpixel outline glyphs, off but in the subpixel variant.
@@ -95,14 +126,14 @@ pub(super) enum Lcd {
 }
 
 /// Classic's bindings and the outline store's.
-pub(crate) const fn windfoil_bind_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
-    let [a, b, c, d] = metallib::uber_bind_entries();
+pub(crate) const fn windfoil_bind_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+    let [a, b, c, d, e] = metallib::uber_bind_entries();
     let outlines = wgpu::BindingType::Texture {
         sample_type: wgpu::TextureSampleType::Uint,
         view_dimension: wgpu::TextureViewDimension::D2,
         multisampled: false,
     };
-    [a, b, c, d, wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: outlines, count: None }]
+    [a, b, c, d, e, wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: outlines, count: None }]
 }
 
 /// Windfoil's pipeline ABI, as `metallib::uber_abi_hash` hashes Classic's.
@@ -189,13 +220,14 @@ pub(super) struct BuildContext<'a> {
     pub vertex_entry: &'static str,
     pub globals: &'a wgpu::Buffer,
     pub stand_in: &'a wgpu::Texture,
+    pub image_sampler: &'a wgpu::Sampler,
 }
 
 /// A built Windfoil: its layouts, shader and frame pipeline.
 pub(super) struct Built {
     pub bind_layout: wgpu::BindGroupLayout,
     pub layout: wgpu::PipelineLayout,
-    pub shader: dxbc::Shaders,
+    pub shader: Option<dxbc::Shaders>,
     pub pipeline: wgpu::RenderPipeline,
     pub source: Source,
 }
@@ -272,6 +304,20 @@ impl Renderer {
         atlas.outlines.limit_rows(self.max_texture_dim);
     }
 
+    /// Marks Windfoil permanently unavailable on a Classic renderer after an external link check
+    /// rejected it, leaving the renderer in [`Uber::Unavailable`] (`Support::Unavailable`).
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "webgl")), allow(dead_code))]
+    pub(crate) fn mark_windfoil_unavailable(&mut self) {
+        debug_assert!(
+            !matches!(self.uber, Uber::Windfoil { .. }),
+            "cannot mark Windfoil unavailable on a Windfoil renderer",
+        );
+        if matches!(self.uber, Uber::Classic) {
+            self.uber = Uber::Unavailable;
+        }
+    }
+
     /// Steps the shader machine `state` on `event`, carrying out each effect (building Windfoil
     /// feeds `Built` or `Refused` back in) until none is left; with the Windfoil pipeline it
     /// built on the way, if it built one.
@@ -301,18 +347,33 @@ impl Renderer {
                     if let Some(c) = &device_cache
                         && let Some(cached) = c.get_uber(uber_key)
                     {
+                        let mut shader = cached.shader;
                         let uber_pipe = match c.get_uber_pipeline(pipe_key) {
                             Some(p) => Ok(p),
                             None => super::shader_check::checked_sync(device, || {
-                                Self::pipeline(device, &cached.layout, &cached.shader, cx.format, cx.vertex_entry, Blend::SourceOver)
+                                Self::build_uber_pipeline_lazy(device, uber_key, &cached.layout, &mut shader, cx.format, cx.vertex_entry, Blend::SourceOver)
                             })
-                            .inspect(|p| c.put_uber_pipeline(pipe_key, p.clone()))
+                            .map(|(p, rebuilt)| {
+                                if rebuilt && let Some(s) = &shader {
+                                    c.set_uber_shader(uber_key, s.clone());
+                                }
+                                c.put_uber_pipeline(pipe_key, p.clone());
+                                p
+                            })
                             .map_err(String::from),
                         };
                         let next = match uber_pipe {
                             Ok(pipeline) => {
                                 let fill_pipe = c.get_fill_pipeline(uber_key).unwrap_or_else(|| {
-                                    let p = fill::FillPass::build_pipeline(device, &cached.layout, &cached.shader);
+                                    let p = match &shader {
+                                        Some(s) => fill::FillPass::build_pipeline(device, &cached.layout, s),
+                                        None => {
+                                            let (s, p) = Self::compile_uber_for_key(device, uber_key, |s| fill::FillPass::build_pipeline(device, &cached.layout, s));
+                                            c.set_uber_shader(uber_key, s.clone());
+                                            shader = Some(s);
+                                            p
+                                        }
+                                    };
                                     c.put_fill_pipeline(uber_key, p.clone());
                                     p
                                 });
@@ -321,12 +382,13 @@ impl Renderer {
                                     globals: cx.globals,
                                     outlines: &outlines,
                                     stand_in: cx.stand_in,
+                                    image_sampler: cx.image_sampler,
                                 });
                                 let event = Event::Built { source: cached.source, outlines, fill };
                                 built = Some(Built {
                                     bind_layout: cached.bind_layout,
                                     layout: cached.layout,
-                                    shader: cached.shader,
+                                    shader,
                                     pipeline,
                                     source: cached.source,
                                 });
@@ -339,7 +401,7 @@ impl Renderer {
                     }
 
                     let fill_pass = |layout: &wgpu::PipelineLayout, bind_layout: &wgpu::BindGroupLayout, shader: &dxbc::Shaders| {
-                        fill::FillPass::new(device, layout, shader, fill::FillBindings { layout: bind_layout, globals: cx.globals, outlines: &outlines, stand_in: cx.stand_in })
+                        fill::FillPass::new(device, layout, shader, fill::FillBindings { layout: bind_layout, globals: cx.globals, outlines: &outlines, stand_in: cx.stand_in, image_sampler: cx.image_sampler })
                     };
                     // The fill pass's pipeline is made while the uber pipeline is (`beside`).
                     let made = std::sync::Mutex::new(None);
@@ -348,12 +410,13 @@ impl Renderer {
                     };
                     let next = match Self::build_windfoil(device, cx.format, cx.vertex_entry, &with) {
                         Ok(b) => {
-                            let fill = made.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| fill_pass(&b.layout, &b.bind_layout, &b.shader));
+                            let fill = made.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| {
+                                fill_pass(&b.layout, &b.bind_layout, b.shader.as_ref().expect("fresh build carries shader"))
+                            });
                             if let Some(c) = &device_cache {
                                 c.put_uber(uber_key, cache::CachedUber {
                                     bind_layout: b.bind_layout.clone(),
                                     layout: b.layout.clone(),
-                                    spring_layout: None,
                                     shader: b.shader.clone(),
                                     source: b.source,
                                 });
@@ -383,7 +446,7 @@ impl Renderer {
     /// Steps this renderer's shader machine on `event`, taking any Windfoil pipeline it builds;
     /// whether it took one (the caller then makes its atlas pages ones the GPU can fill).
     pub(super) fn select(&mut self, device: &wgpu::Device, event: Event) -> bool {
-        let cx = BuildContext { format: self.format, vertex_entry: self.vertex_entry, globals: &self.globals, stand_in: &self.stand_in };
+        let cx = BuildContext { format: self.format, vertex_entry: self.vertex_entry, globals: &self.globals, stand_in: &self.stand_in, image_sampler: &self.image_sampler };
         if let Some(built) = Self::run(device, &cx, &mut self.uber, event) {
             self.adopt(device, built);
             self.rebind_all(device);
@@ -397,9 +460,6 @@ impl Renderer {
     /// that shader and layout (the atlas fill pass's pipeline) while the pipeline is made
     /// ([`beside`]); it runs again for each shader tried.
     pub(super) fn build_windfoil(device: &wgpu::Device, format: wgpu::TextureFormat, vertex_entry: &'static str, with: &With<'_>) -> Result<Built, String> {
-        if vertex_entry != "vs" {
-            return Err("GPU springs draw the classic shader".into());
-        }
         #[cfg(test)]
         if super::shader_check::refuse_windfoil() {
             return Err("windfoil shader refused by test hook".into());
@@ -409,14 +469,14 @@ impl Renderer {
         let make_pipeline = |shader: &dxbc::Shaders| beside(|| with(&layout, &bind_layout, shader), || Self::pipeline(device, &layout, shader, format, vertex_entry, Blend::SourceOver));
         #[cfg(target_os = "windows")]
         if let Some((shader, pipeline)) = dxbc::uber(device, make_pipeline) {
-            return Ok(Built { bind_layout, layout, shader, pipeline, source: Source::Precompiled });
+            return Ok(Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Precompiled });
         }
         #[cfg(target_os = "macos")]
         if let Some((shader, pipeline)) = windfoil_metallib::load(device, make_pipeline) {
-            return Ok(Built { bind_layout, layout, shader: dxbc::Shaders::one(shader), pipeline, source: Source::Precompiled });
+            return Ok(Built { bind_layout, layout, shader: Some(dxbc::Shaders::one(shader)), pipeline, source: Source::Precompiled });
         }
         let (shader, pipeline) = compile(device, windfoil_wgsl(), make_pipeline)?;
-        Ok(Built { bind_layout, layout, shader, pipeline, source: Source::Compiled })
+        Ok(Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Compiled })
     }
 
     /// Whether this frame's subpixel text can blend by channel, starting the pipeline the first
@@ -567,12 +627,8 @@ impl Renderer {
         Ok(())
     }
 
-    /// Starts making the frame pass's pipelines pinned to one kind each (`PINNED`) from the shipped bytecode, on a
-    /// thread of their own, for Windows renderers drawing Windfoil from its precompiled shader: on a cold driver cache
-    /// (the first launch after an install or a driver update) the driver takes about 150 ms for the three, which no
-    /// frame should wait for. The general shader draws every kind until they arrive (`take_pinned`), the same picture.
-    /// Anywhere else, or when the bytecode doesn't match, none: every kind draws with the one shader, as before.
-    /// Never from WGSL, which takes FXC tens of seconds each.
+    /// Spawns background compilation of per-kind pinned pipelines (shipped DXBC on Windows;
+    /// `wgpu::PipelineCache`-backed WGSL on hardware Vulkan). General shader draws until ready.
     #[allow(unsafe_code)]
     pub(super) fn start_pinned(&mut self, device: &wgpu::Device) {
         self.pinned = None;
@@ -601,6 +657,27 @@ impl Renderer {
                     sent.send(pinned).ok();
                 });
             if spawned.is_ok() {
+                self.pinned_building = Some((format, done));
+                return;
+            }
+        }
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if matches!(self.uber, Uber::Windfoil { .. }) && self.vertex_entry == "vs"
+            && should_build_vulkan_pinned(device.adapter_info().backend, device.adapter_info().device_type)
+        {
+            let device_cache = super::pipelines::cache::for_device(device);
+            if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_pinned(self.format, false)) {
+                self.pinned = Some(cached);
+                return;
+            }
+            let (sent, done) = std::sync::mpsc::channel();
+            let (device, layout, format) = (device.clone(), self.layout.clone(), self.format);
+            if std::thread::Builder::new().name("rune-pinned-pipelines".into()).spawn(move || {
+                let pinned = make_pinned_vulkan(&device, &layout, format);
+                if !pinned.is_empty() && let Some(c) = &device_cache { c.put_pinned(format, false, pinned.clone()); }
+                super::pipelines::cache::flush_pipeline_cache_async(&device);
+                sent.send(pinned).ok();
+            }).is_ok() {
                 self.pinned_building = Some((format, done));
                 return;
             }
@@ -651,10 +728,12 @@ impl Renderer {
         self.pipeline = built.pipeline;
         for index in 0..self.extra.len() {
             let format = self.extra[index].0;
-            self.extra[index].1 = Self::cached_uber_pipeline(device, self.uber_key, &self.layout, &self.shader, format, self.vertex_entry, Blend::SourceOver);
+            self.extra[index].1 = self.cached_uber_pipeline(device, format, self.vertex_entry, Blend::SourceOver);
         }
         self.shader_changed(device);
         // Built on the old bind layout; made again at the next backdrop blur and subpixel frame.
+        self.layers.blend_pipelines.clear();
+        self.layers.affine = None;
         self.backdrop_blur = None;
         self.lcd = Lcd::Unbuilt;
         // The pinned pipelines again from the new shader, on their thread: the general shader draws until they're in.
@@ -699,5 +778,22 @@ fn make_pinned(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgp
         let old: usize = PINNED.iter().filter_map(|&kind| super::pinned_wgsl_blake3(kind)).map(|h| h.len()).sum();
         eprintln!("rune-warm pinned pipelines: {:.0} us to make {} of 3 on their thread (the run-time check they replace: {:.0} us, {old} hex)", made.as_secs_f64() * 1e6, pinned.iter().filter(|p| p.is_some()).count(), checked.elapsed().as_secs_f64() * 1e6);
     }
+    if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() }
+}
+
+/// Builds Vulkan pinned pipelines (`Rect`, `Shadow`, Windfoil `Glyph`, `Image`, `image_fast`,
+/// outline-free `GlyphAtlas`, outline-free `Layer`) on a background thread using `wgpu::PipelineCache`.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn make_pinned_vulkan(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat) -> Vec<Option<wgpu::RenderPipeline>> {
+    let slot = |wgsl: &str, label: &str| compile(device, wgsl, |s| Renderer::pipeline_with(device, layout, s, format, "vs", label, super::blend_state(Blend::SourceOver))).ok().map(|(_, p)| p);
+    let pinned = vec![
+        pinned_classic_wgsl(Kind::Rect.as_u32()).and_then(|w| slot(&w, "uber pinned rect")),
+        pinned_classic_wgsl(Kind::Shadow.as_u32()).and_then(|w| slot(&w, "uber pinned shadow")),
+        pinned_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph")),
+        pinned_classic_wgsl(Kind::Image.as_u32()).and_then(|w| slot(&w, "uber pinned image")),
+        slot(image_fast_wgsl(), "uber pinned image fast"),
+        pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
+        pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
+    ];
     if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() }
 }

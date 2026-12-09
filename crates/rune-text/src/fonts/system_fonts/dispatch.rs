@@ -23,7 +23,7 @@ use super::windows_fast_path::{
     step_segoe,
 };
 use super::{
-    load_preloaded, present_families, system_fonts_enabled,
+    load_preloaded, present_families,
 };
 use super::SYMBOL_FAMILIES;
 #[cfg(not(target_arch = "wasm32"))]
@@ -629,7 +629,7 @@ impl TextSystem {
         if self.system_mono.is_some() {
             return self.system_mono.as_deref().unwrap_or_default();
         }
-        if !system_fonts_enabled() {
+        if !self.allows_system_fonts() {
             self.system_mono = Some(Vec::new());
             return self.system_mono.as_deref().unwrap_or_default();
         }
@@ -686,8 +686,15 @@ impl TextSystem {
     }
 
     pub(crate) fn load_installed_maybe_async(&mut self, list: &str, emoji_mode: bool) {
-        if !system_fonts_enabled() {
+        if !self.allows_system_fonts() {
             return;
+        }
+        if !emoji_mode && self.installed_lists.contains(list) {
+            return;
+        }
+        #[cfg(test)]
+        if !emoji_mode {
+            self.installed_list_parses = self.installed_list_parses.saturating_add(1);
         }
         let parsed = if emoji_mode {
             super::emoji_family_list(list)
@@ -735,6 +742,9 @@ impl TextSystem {
             );
             let aliased = self.family_aliases.record_requested(&mut self.font_cx.collection, &name, &added);
             changed |= !added.is_empty() || aliased || self.font_files.len() > files_before;
+        }
+        if !emoji_mode && self.installed_lists.len() < 512 {
+            self.installed_lists.insert(list.to_owned());
         }
         if changed {
             self.sync_cjk_fallbacks();

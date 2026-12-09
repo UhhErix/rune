@@ -3,13 +3,15 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDrawable, MTLEvent, MTLSharedEvent,
+    MTLAccelerationStructureCommandEncoder, MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLSharedEvent,
 };
 use objc2_quartz_core::CAMetalDrawable;
 use objc2::rc::autoreleasepool;
@@ -19,12 +21,18 @@ use wgpu::custom::*;
 
 use rune_core::machine::Effects;
 
-use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
-use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, clear_subresource, is_full_mip, place, replace_texture};
-use super::resource::{BufferRaw, MetalBuffer, MetalTexture, TextureRaw};
-use super::surface::MetalOutput;
-use super::write_check::check_write;
+use crate::lazy_init::{Effect, Subresource};
+use super::encode::clear_subresource;
+use super::resource::TextureRaw;
 use super::{Obj, Shared};
+
+/// Total `MTLBlitCommandEncoder` instances created across Metal devices in this process.
+static BLIT_ENCODERS_CREATED: AtomicU64 = AtomicU64::new(0);
+
+fn gpu_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0"))
+}
 
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
 /// usage guards decremented when the buffer retires or is dropped.
@@ -50,6 +58,14 @@ impl Keep {
     pub(super) fn use_texture(&mut self, uses: &Arc<AtomicUsize>) {
         uses.fetch_add(1, Ordering::AcqRel);
         self.texture_uses.push(uses.clone());
+    }
+
+    pub(super) fn texture_use_count(&self, uses: &Arc<AtomicUsize>) -> usize {
+        self.texture_uses.iter().filter(|u| Arc::ptr_eq(u, uses)).count()
+    }
+
+    pub(super) fn uses_texture(&self, uses: &Arc<AtomicUsize>) -> bool {
+        self.texture_uses.iter().any(|u| Arc::ptr_eq(u, uses))
     }
 
     pub(super) fn append(&mut self, other: &mut Self) {
@@ -89,23 +105,26 @@ const SPARE_KEEPS: usize = 8;
 pub(super) enum Callback {
     Map(BufferMapCallback),
     Done(BoxSubmittedWorkDoneCallback),
+    BlasCompact(Arc<super::ray_query::BlasRaw>, u64, BlasCompactCallback),
     /// The device's loss, heard before the callbacks of what failed.
     Lost(BoxDeviceLostCallback, wgpu::DeviceLostReason, String),
 }
 
 /// A committed command buffer and the resources it references without retaining.
-struct Pending {
-    value: u64,
-    cb: Obj<dyn MTLCommandBuffer>,
-    keep: Keep,
-    drawable: Option<Obj<dyn CAMetalDrawable>>,
+pub(super) struct Pending {
+    pub(super) value: u64,
+    pub(super) cb: Obj<dyn MTLCommandBuffer>,
+    pub(super) keep: Keep,
+    pub(super) drawable: Option<Obj<dyn CAMetalDrawable>>,
+    pub(super) has_external_wait: bool,
 }
 
 /// A frame's command buffer waiting for `present` so `presentDrawable` lands on the same buffer.
-struct Held {
-    cb: Obj<dyn MTLCommandBuffer>,
-    value: u64,
-    keep: Keep,
+pub(super) struct Held {
+    pub(super) cb: Obj<dyn MTLCommandBuffer>,
+    pub(super) value: u64,
+    pub(super) keep: Keep,
+    pub(super) has_external_wait: bool,
 }
 
 #[derive(Default)]
@@ -116,14 +135,14 @@ pub(crate) struct State {
     retired: u64,
     /// A frame's command buffer waiting for its drawable's present. While one is held it is the
     /// last assigned value, and every other commit commits it first.
-    held: Option<Held>,
+    pub(super) held: Option<Held>,
     clears: Option<Clears>,
     uploads: Option<Uploads>,
     retire: VecDeque<Pending>,
     pub(super) callbacks: VecDeque<(u64, Callback)>,
     /// Callbacks popped from `callbacks` and currently executing outside the state lock.
     running: usize,
-    frames: VecDeque<u64>,
+    pub(super) frames: VecDeque<u64>,
     pub(super) spare: Vec<Keep>,
 }
 
@@ -182,12 +201,79 @@ impl std::fmt::Debug for State {
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> { self.state.lock() }
+    pub(super) fn lock(&self) -> MutexGuard<'_, State> { self.state.lock() }
 
-    /// A command buffer that doesn't retain what it uses. Made in a pool of its own, so the
-    /// buffer is freed when its last owner here drops it rather than when the thread's pool drains.
-    pub(super) fn command_buffer(&self) -> Obj<dyn MTLCommandBuffer> {
-        autoreleasepool(|_| self.queue.commandBufferWithUnretainedReferences()).expect("a Metal command buffer")
+    /// Records an `MTLBlitCommandEncoder` creation. When multiple operations share one open blit
+    /// encoder (`Rec::blit` or `Shared::upload`), `reason` names the first caller that opened it.
+    fn note_blit_encoder(&self, reason: &'static str) {
+        let total = BLIT_ENCODERS_CREATED.fetch_add(1, Ordering::Relaxed) + 1;
+        let device = self.blit_encoders.fetch_add(1, Ordering::Relaxed) + 1;
+        if gpu_log_enabled() {
+            eprintln!("rune: metal blit encoder #{total} ({reason}, device #{device})");
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn blit_encoders(&self) -> u64 {
+        self.blit_encoders.load(Ordering::Relaxed)
+    }
+
+    /// A command buffer that doesn't retain what it uses, or `None` when Metal refuses to create
+    /// one. Made in a pool of its own, so the buffer is freed when its last owner here drops it
+    /// rather than when the thread's pool drains.
+    pub(super) fn command_buffer(&self) -> Option<Obj<dyn MTLCommandBuffer>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::COMMAND_BUFFER) { return None }
+        autoreleasepool(|_| self.queue.commandBufferWithUnretainedReferences())
+    }
+
+    pub(super) fn blit_encoder(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        reason: &'static str,
+    ) -> Option<Obj<dyn MTLBlitCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::BLIT_ENCODER) { return None }
+        let blit = autoreleasepool(|_| cb.blitCommandEncoder())?;
+        self.note_blit_encoder(reason);
+        Some(blit)
+    }
+
+    pub(super) fn blit_encoder_with_descriptor(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        d: &MTLBlitPassDescriptor,
+        reason: &'static str,
+    ) -> Option<Obj<dyn MTLBlitCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::BLIT_ENCODER) { return None }
+        let blit = autoreleasepool(|_| cb.blitCommandEncoderWithDescriptor(d))?;
+        self.note_blit_encoder(reason);
+        Some(blit)
+    }
+
+    pub(super) fn clear_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, d: &MTLRenderPassDescriptor) -> Option<Obj<dyn MTLRenderCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::CLEAR_ENCODER) { return None }
+        autoreleasepool(|_| cb.renderCommandEncoderWithDescriptor(d))
+    }
+
+    pub(super) fn render_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, d: &MTLRenderPassDescriptor) -> Option<Obj<dyn MTLRenderCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::RENDER_ENCODER) { return None }
+        autoreleasepool(|_| cb.renderCommandEncoderWithDescriptor(d))
+    }
+
+    pub(super) fn compute_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>, d: &MTLComputePassDescriptor) -> Option<Obj<dyn MTLComputeCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::COMPUTE_ENCODER) { return None }
+        autoreleasepool(|_| cb.computeCommandEncoderWithDescriptor(d))
+    }
+
+    pub(super) fn accel_encoder(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<Obj<dyn MTLAccelerationStructureCommandEncoder>> {
+        #[cfg(test)]
+        if self.take_fault(super::device::fault::ACCEL_ENCODER) { return None }
+        autoreleasepool(|_| cb.accelerationStructureCommandEncoder())
     }
 
     /// An empty keep list, reusing one a retired command buffer emptied.
@@ -205,22 +291,15 @@ impl Shared {
 
     /// Signals `value` on the shared event, commits `cb`, and tracks `cb` with its unretained
     /// resources until Metal marks `cb` completed.
-    fn commit_pending(
-        &self,
-        st: &mut State,
-        value: u64,
-        cb: Obj<dyn MTLCommandBuffer>,
-        keep: Keep,
-        drawable: Option<Obj<dyn CAMetalDrawable>>,
-    ) {
-        cb.encodeSignalEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*self.event), value);
-        cb.commit();
-        st.retire.push_back(Pending { value, cb, keep, drawable });
+    pub(super) fn commit_pending(&self, st: &mut State, pending: Pending) {
+        pending.cb.encodeSignalEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*self.event), pending.value);
+        pending.cb.commit();
+        st.retire.push_back(pending);
     }
 
-    fn flush_held(&self, st: &mut State) {
-        if let Some(Held { cb, value, keep }) = st.held.take() {
-            self.commit_pending(st, value, cb, keep, None);
+    pub(super) fn flush_held(&self, st: &mut State) {
+        if let Some(Held { cb, value, keep, has_external_wait }) = st.held.take() {
+            self.commit_pending(st, Pending { value, cb, keep, drawable: None, has_external_wait });
         }
     }
 
@@ -230,19 +309,19 @@ impl Shared {
         self.flush_held(&mut st);
     }
 
-    fn commit_clears(&self, st: &mut State) {
+    pub(super) fn commit_clears(&self, st: &mut State) {
         let Some(Clears { cb, keep }) = st.clears.take() else { return };
         st.last += 1;
         let value = st.last;
-        self.commit_pending(st, value, cb, keep, None);
+        self.commit_pending(st, Pending { value, cb, keep, drawable: None, has_external_wait: false });
     }
 
-    fn commit_uploads(&self, st: &mut State) {
+    pub(super) fn commit_uploads(&self, st: &mut State) {
         let Some(Uploads { blit, cb, keep }) = st.uploads.take() else { return };
         blit.endEncoding();
         st.last += 1;
         let value = st.last;
-        self.commit_pending(st, value, cb, keep, None);
+        self.commit_pending(st, Pending { value, cb, keep, drawable: None, has_external_wait: false });
     }
 
     /// Encodes lazy clear-only render passes into the pre-submit clears command buffer.
@@ -256,50 +335,137 @@ impl Shared {
 
     /// Encodes clear-only render passes for `subresources` into the pre-submit clears command buffer.
     pub(super) fn clear_subresources(&self, texture: &Arc<TextureRaw>, subresources: impl IntoIterator<Item = Subresource>) {
+        if !texture.is_valid() { return }
         let mut iter = subresources.into_iter().peekable();
         if iter.peek().is_none() { return }
-        let mut st = self.lock();
-        let State { clears, spare, .. } = &mut *st;
-        let clears = clears.get_or_insert_with(|| {
-            let cb = self.command_buffer();
-            #[cfg(debug_assertions)]
-            cb.setLabel(Some(&NSString::from_str("rune metal lazy clears")));
-            let keep = spare.pop().unwrap_or_else(|| Keep::with_capacity(8));
-            Clears { cb, keep }
-        });
-        for sub in iter {
-            clear_subresource(&clears.cb, texture, sub.mip, sub.layer);
-        }
-        clears.keep.push(texture.clone());
+        let dispatch = {
+            let mut st = self.lock();
+            if st.clears.is_none() {
+                let Some(cb) = self.command_buffer() else {
+                    let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
+                    drop(st);
+                    if lost { self.dispatch(); }
+                    return;
+                };
+                #[cfg(debug_assertions)]
+                cb.setLabel(Some(&NSString::from_str("rune metal lazy clears")));
+                let keep = st.spare.pop().unwrap_or_else(|| Keep::with_capacity(8));
+                st.clears = Some(Clears { cb, keep });
+            }
+            let mut failed = false;
+            if let Some(clears) = st.clears.as_mut() {
+                for sub in iter {
+                    if !clear_subresource(self, &clears.cb, texture, sub.mip, sub.layer) {
+                        failed = true;
+                        break;
+                    }
+                }
+                if !failed {
+                    clears.keep.push(texture.clone());
+                }
+            }
+            if failed {
+                if let Some(Clears { cb, mut keep }) = st.clears.take() {
+                    drop(cb);
+                    keep.clear();
+                }
+                self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a clear render encoder".to_owned())
+            } else {
+                false
+            }
+        };
+        if dispatch { self.dispatch(); }
     }
 
     /// Encodes a staged write into the blit buffer the next submit commits first.
     pub(super) fn upload(
         &self,
+        reason: &'static str,
         encode: impl FnOnce(&ProtocolObject<dyn MTLBlitCommandEncoder>),
         keep: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>,
         texture_use: Option<&Arc<AtomicUsize>>,
     ) {
-        let mut st = self.lock();
-        let State { uploads, spare, .. } = &mut *st;
-        let uploads = uploads.get_or_insert_with(|| {
-            let cb = self.command_buffer();
-            let blit = autoreleasepool(|_| cb.blitCommandEncoder()).expect("a Metal blit encoder");
-            #[cfg(debug_assertions)]
-            {
-                cb.setLabel(Some(&NSString::from_str("rune metal uploads")));
-                blit.setLabel(Some(&NSString::from_str("rune metal uploads blit")));
+        let dispatch = {
+            let mut st = self.lock();
+            if st.uploads.is_none() {
+                let Some(cb) = self.command_buffer() else {
+                    let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
+                    drop(st);
+                    if lost { self.dispatch(); }
+                    return;
+                };
+                let Some(blit) = self.blit_encoder(&cb, reason) else {
+                    drop(cb);
+                    let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a blit encoder".to_owned());
+                    drop(st);
+                    if lost { self.dispatch(); }
+                    return;
+                };
+                #[cfg(debug_assertions)]
+                {
+                    cb.setLabel(Some(&NSString::from_str("rune metal uploads")));
+                    blit.setLabel(Some(&NSString::from_str("rune metal uploads blit")));
+                }
+                let keep = st.spare.pop().unwrap_or_else(|| Keep::with_capacity(8));
+                st.uploads = Some(Uploads { blit, cb, keep });
             }
-            let keep = spare.pop().unwrap_or_else(|| Keep::with_capacity(8));
-            Uploads { blit, cb, keep }
-        });
-        encode(&uploads.blit);
-        uploads.keep.extend(keep);
-        if let Some(uses) = texture_use { uploads.keep.use_texture(uses); }
+            if let Some(uploads) = st.uploads.as_mut() {
+                encode(&uploads.blit);
+                uploads.keep.extend(keep);
+                if let Some(uses) = texture_use { uploads.keep.use_texture(uses); }
+            }
+            false
+        };
+        if dispatch { self.dispatch(); }
+    }
+
+    /// Queues a BLAS compaction-size readback callback once submitted GPU work finishes.
+    pub(super) fn after_blas_compact(
+        &self,
+        blas: Arc<super::ray_query::BlasRaw>,
+        generation: u64,
+        callback: BlasCompactCallback,
+    ) {
+        self.after(Callback::BlasCompact(blas, generation, callback));
+    }
+
+    /// Commits a standalone acceleration-structure command buffer (for `Queue::compact_blas`),
+    /// strictly ordered after prior clears, uploads, and held work.
+    pub(super) fn submit_accel_command(
+        &self,
+        encode: impl FnOnce(&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>),
+        keep: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>,
+    ) -> bool {
+        let mut st = self.lock();
+        self.flush_held(&mut st);
+        self.commit_clears(&mut st);
+        self.commit_uploads(&mut st);
+        let Some(cb) = self.command_buffer() else {
+            let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
+            drop(st);
+            if lost { self.dispatch(); }
+            return false;
+        };
+        let Some(as_enc) = self.accel_encoder(&cb) else {
+            let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, "Metal could not create an acceleration structure command encoder".to_owned());
+            drop(st);
+            if lost { self.dispatch(); }
+            return false;
+        };
+        #[cfg(debug_assertions)]
+        cb.setLabel(Some(&NSString::from_str("rune metal compact blas")));
+        encode(&as_enc);
+        as_enc.endEncoding();
+        let mut k = st.spare.pop().unwrap_or_else(|| Keep::with_capacity(4));
+        k.extend(keep);
+        st.last += 1;
+        let value = st.last;
+        self.commit_pending(&mut st, Pending { value, cb, keep: k, drawable: None, has_external_wait: false });
+        true
     }
 
     /// `callback` once the work submitted so far finished; at once (in order) on a lost device.
-    fn after(&self, callback: Callback) {
+    pub(super) fn after(&self, callback: Callback) {
         let lost = {
             let mut st = self.lock();
             let at = st.last;
@@ -319,6 +485,65 @@ impl Shared {
     /// (`Queue::write_buffer`, `Queue::write_texture`, `Staging`'s in-place writers) that only
     /// need completed buffers' keep lists gone, whose caller may hold a lock a callback takes.
     pub(super) fn reap(&self) -> u64 { self.retire_inner(false, false) }
+
+    /// Waits for committed command buffers referencing `uses` to complete, then reaps them without
+    /// running callbacks so an Apple Silicon shared texture can be updated via `replaceRegion`
+    /// without opening a `MTLBlitCommandEncoder`.
+    ///
+    /// Returns `false` immediately without waiting when any reference is held outside submitted
+    /// work (an open encoder, finished-unsubmitted command buffer, or queued `Uploads` blit).
+    pub(super) fn wait_texture_idle(&self, uses: &Arc<AtomicUsize>) -> bool {
+        if uses.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        self.reap();
+        if uses.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let target = {
+            let mut st = self.lock();
+            let total = uses.load(Ordering::Acquire);
+            if total == 0 {
+                return true;
+            }
+            let in_retire: usize = st.retire.iter().map(|p| p.keep.texture_use_count(uses)).sum();
+            let in_held: usize = st.held.as_ref().map_or(0, |h| h.keep.texture_use_count(uses));
+            let submitted = in_retire + in_held;
+            if submitted == 0 || total > submitted {
+                return false;
+            }
+            // Refuse to block when any pending or held buffer up to `target` waits on an
+            // external `MTLEvent`: its signaler may live on another queue or API, so blocking
+            // here could stall unboundedly; fall back to staging instead.
+            if in_held > 0 {
+                let Some(held) = st.held.as_ref() else { return false };
+                if held.has_external_wait || st.retire.iter().any(|p| p.has_external_wait && !completed(&p.cb)) {
+                    return false;
+                }
+                let value = held.value;
+                self.flush_held(&mut st);
+                value
+            } else {
+                let Some(value) = st.retire.iter().rev().find(|p| p.keep.uses_texture(uses)).map(|p| p.value) else {
+                    return false;
+                };
+                if st.retire.iter().any(|p| p.value <= value && p.has_external_wait && !completed(&p.cb)) {
+                    return false;
+                }
+                value
+            }
+        };
+        loop {
+            let cb = {
+                let st = self.lock();
+                st.retire.iter().find(|p| p.value <= target && !completed(&p.cb)).map(|p| p.cb.clone())
+            };
+            let Some(cb) = cb else { break };
+            cb.waitUntilCompleted();
+        }
+        self.retire_inner(true, false);
+        uses.load(Ordering::Acquire) == 0
+    }
 
     /// The front command buffer, taken off once complete (`check_unsignaled`: see
     /// `retire_inner`). One that failed loses the device under the same lock where the retired
@@ -390,6 +615,7 @@ impl Shared {
             match callback {
                 Callback::Map(f) => f(if lost { Err(wgpu::BufferAsyncError) } else { Ok(()) }),
                 Callback::Done(f) => f(),
+                Callback::BlasCompact(blas, generation, f) => super::ray_query::finish_prepare_compact(&blas, generation, lost, f),
                 Callback::Lost(f, reason, message) => f(reason, message),
             }
         }
@@ -400,6 +626,7 @@ impl Shared {
             // Empty only as of the value retire ran callbacks up to: work finishing after it
             // still has callbacks to run, so the caller polls again.
             let done = self.retire();
+            self.trim_spares(false);
             let st = self.lock();
             let idle = done >= st.last && st.queue_empty();
             return Ok(if idle { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::Poll });
@@ -414,7 +641,11 @@ impl Shared {
         if let Some(t) = timeout {
             if t.is_zero() {
                 let done = self.retire();
-                if done < target { return Err(wgpu::PollError::Timeout); }
+                if done < target {
+                    self.trim_spares(false);
+                    return Err(wgpu::PollError::Timeout);
+                }
+                self.trim_spares(submission_index.is_none());
                 let st = self.lock();
                 return Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded });
             }
@@ -435,19 +666,24 @@ impl Shared {
             cb.waitUntilCompleted();
         }
         self.retire_inner(true, true);
+        self.trim_spares(submission_index.is_none());
         let st = self.lock();
         Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded })
     }
 
-    /// Waits until at most `IN_FLIGHT - 1` presented frames are still on the GPU.
+    /// Waits until at most `IN_FLIGHT - 1` presented frames are still on the GPU, then reaps any
+    /// completed command buffers so their `CAMetalDrawable`s return to the layer pool before
+    /// `nextDrawable`.
     pub(super) fn pace(&self) {
         let oldest = {
             let mut st = self.lock();
             if st.frames.len() < IN_FLIGHT { return }
             st.frames.pop_front()
         };
-        if let Some(at) = oldest.filter(|at| self.event.signaledValue() < *at) {
-            self.event.waitUntilSignaledValue_timeoutMS(at, 1000);
+        if let Some(at) = oldest.filter(|at| self.event.signaledValue() < *at)
+            && self.event.waitUntilSignaledValue_timeoutMS(at, 1000)
+        {
+            self.reap();
         }
     }
 
@@ -462,7 +698,7 @@ impl Shared {
             self.commit_uploads(&mut st);
             st.last += 1;
             let value = st.last;
-            self.commit_pending(&mut st, value, cb, Keep::default(), None);
+            self.commit_pending(&mut st, Pending { value, cb, keep: Keep::default(), drawable: None, has_external_wait: false });
         }
         self.retire();
     }
@@ -502,128 +738,5 @@ impl Drop for Shared {
             cb.waitUntilCompleted();
         }
         self.retire_inner(true, true);
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct MetalQueue(pub(super) Arc<Shared>);
-
-impl QueueInterface for MetalQueue {
-    #[allow(unsafe_code)]
-    fn write_buffer(&self, buffer: &DispatchBuffer, offset: wgpu::BufferAddress, data: &[u8]) {
-        if data.is_empty() { return }
-        let store = &buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").store;
-        // Written now if nothing recorded uses the storage, or into a spare if only submitted
-        // work does: an encoder recorded earlier and submitted later must read these bytes too.
-        // Staged, it pins the storage, since a later swap would copy the rest without this write.
-        // An encoder counts in `recording` before it reads any storage, which it does under the
-        // store's lock, the one `may_swap` is asked under.
-        let idle = || self.0.recording.load(Ordering::Acquire) == 0;
-        if store.write_ahead(&self.0, offset, data, idle) { return }
-        let target = store.gpu_write();
-        let staging = Arc::new(BufferRaw::with_bytes(&self.0, data, Some("rune metal write_buffer")));
-        self.0.upload(|blit| {
-            // SAFETY: both ranges are in bounds; wgpu checked the target's.
-            unsafe { blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&staging.raw, 0, &target.raw, offset as usize, data.len()) }
-        }, [staging.clone() as _, target.clone() as _], None);
-    }
-    fn create_staging_buffer(&self, _: wgpu::BufferSize) -> Option<DispatchQueueWriteBuffer> { None }
-    fn validate_write_buffer(&self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: wgpu::BufferSize) -> Option<()> { Some(()) }
-    fn write_staging_buffer(&self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: &DispatchQueueWriteBuffer) {
-        super::unsupported!("Queue::write_buffer_with")
-    }
-    fn write_texture(&self, dst: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
-        let texture = dst.texture.as_custom::<MetalTexture>().expect("a Metal texture").raw.clone();
-        let span = match check_write(place(&dst, &texture), size, layout, data.len()) {
-            Ok(Some(span)) => span,
-            Ok(None) => return,
-            Err(err) => panic!("Queue::write_texture: invalid write ({err:?}), which wgpu reports as a validation error"),
-        };
-        if dst.aspect == wgpu::TextureAspect::All
-            && self.0.recording.load(Ordering::Acquire) == 0
-            && texture.is_idle(&self.0)
-        {
-            replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
-            return;
-        }
-        let data = &data[span.bytes()];
-        let span = span.rebased();
-        if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
-            let range = SubresourceRange {
-                base_mip: dst.mip_level,
-                mips: 1,
-                base_layer: dst.origin.z,
-                layers: size.depth_or_array_layers,
-            };
-            let event = if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
-                Event::WriteFull(range)
-            } else {
-                Event::WritePartial(range)
-            };
-            self.0.clear_effects(&texture, lazy.step(event));
-        }
-        let staging = Arc::new(BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")));
-        let uses = texture.uses.clone();
-        self.0.upload(
-            |blit| buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
-            [staging.clone() as _, texture.clone() as _],
-            uses.as_ref(),
-        );
-    }
-    fn submit(&self, command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>) -> u64 {
-        let last = {
-            let mut st = self.0.lock();
-            self.0.flush_held(&mut st);
-            self.0.commit_clears(&mut st);
-            self.0.commit_uploads(&mut st);
-            for buffer in command_buffers {
-                let Some(recorded) = buffer.as_custom::<MetalCommandBuffer>().and_then(MetalCommandBuffer::take) else { continue };
-                self.0.flush_held(&mut st);
-                let drawable = recorded.drawable;
-                let (cb, keep) = recorded.close();
-                st.last += 1;
-                let value = st.last;
-                if drawable {
-                    st.held = Some(Held { cb, value, keep });
-                } else {
-                    self.0.commit_pending(&mut st, value, cb, keep, None);
-                }
-            }
-            st.last
-        };
-        self.0.retire();
-        last
-    }
-    fn get_timestamp_period(&self) -> f32 { 1.0 }
-    fn on_submitted_work_done(&self, callback: BoxSubmittedWorkDoneCallback) { self.0.after(Callback::Done(callback)) }
-    fn compact_blas(&self, _: &DispatchBlas) -> (Option<u64>, DispatchBlas) { super::unsupported!("ray tracing") }
-    fn present(&self, detail: &DispatchSurfaceOutputDetail) {
-        let Some(output) = detail.as_custom::<MetalOutput>() else { return };
-        let Some(drawable) = &output.drawable else { return };
-        let mtl_drawable = ProtocolObject::<dyn MTLDrawable>::from_ref(&**drawable);
-        let wait_cb = {
-            let mut st = self.0.lock();
-            let Held { cb, value, keep } = match st.held.take() {
-                Some(held) => held,
-                None => {
-                    let cb = self.0.command_buffer();
-                    #[cfg(debug_assertions)]
-                    cb.setLabel(Some(&NSString::from_str("rune metal present")));
-                    st.last += 1;
-                    Held { cb, value: st.last, keep: Keep::default() }
-                }
-            };
-            if !output.transaction {
-                cb.presentDrawable(mtl_drawable);
-            }
-            let wait_cb = output.transaction.then(|| cb.clone());
-            self.0.commit_pending(&mut st, value, cb, keep, Some(drawable.clone()));
-            st.frames.push_back(value);
-            wait_cb
-        };
-        if let Some(cb) = wait_cb {
-            cb.waitUntilScheduled();
-            mtl_drawable.present();
-        }
     }
 }

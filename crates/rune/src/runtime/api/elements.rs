@@ -5,10 +5,18 @@ use super::*;
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
     #[inline(always)]
-    pub fn element_is_secure(&self, path: &str) -> bool { self.core().tree.element_is_secure(path) }
+    pub fn element_is_secure(&self, path: &str) -> bool { self.core().element_is_secure(path) }
 
     #[inline(always)]
     pub fn elements(&self) -> Vec<ElementInfo> { self.core().elements() }
+
+    /// Snapshot of the element paths rebuilt/repainted by the last commit and the damage
+    /// rectangles redrawn by the last presented window frame (in logical window points).
+    ///
+    /// Callable directly (including inside [`App::on_frame_drawn`](crate::App::on_frame_drawn));
+    /// from handlers and `poll`, use [`Tx::read_frame_damage`](crate::Tx::read_frame_damage).
+    #[inline(always)]
+    pub fn frame_damage(&self) -> FrameDamage { self.core().frame_damage() }
 
     #[inline(always)]
     pub fn matched_handovers(&self) -> Vec<MatchedHandover> { self.core().matched_handovers() }
@@ -64,6 +72,23 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> { self.core().presented(key) }
+
+    /// Visible surfaces drawn strictly on top of `key`'s subtree on the last built frame, in
+    /// paint order (back-to-front) and view points (convertible with [`Self::to_window`]).
+    ///
+    /// Follows Rune's true paint order ([`El::raise`](crate::El::raise),
+    /// [`El::paint_order`](crate::El::paint_order), sticky headers, anchored overlays, and
+    /// matched flights), followed by any painted [`El::help`](crate::El::help) tooltips and any
+    /// active in-app drag preview. Reports filled surfaces (fills, gradients, images,
+    /// video/native surfaces, `backdrop_blur`, `system_material`, `effect`, custom shaders, and
+    /// terminal grids) while skipping transparent containers, glyphs, icons, borders, outlines,
+    /// and shadows, and omits surfaces wholly contained inside an earlier opaque occluder.
+    ///
+    /// Intended for cutting out opaque overlays and tinting under translucent scrims on host
+    /// views placed above the canvas (such as a web DOM `<iframe>` from
+    /// [`App::on_frame_drawn`](crate::App::on_frame_drawn) or a native web view).
+    #[inline(always)]
+    pub fn drawn_above(&self, key: &str) -> Vec<Occluder> { self.core().drawn_above(key) }
 
     #[inline(always)]
     pub fn element_at(&self, x: f32, y: f32) -> Option<Picked> { self.core().element_at(x, y) }
@@ -137,6 +162,17 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn text_offset_at(&self, key: &str, x: f32, y: f32) -> Option<usize> { self.core().text_offset_at(key, x, y) }
+
+    /// The trailing visual caret rect `[x, y, w, h]` in window points of the last grapheme that
+    /// has started to appear inside the mounted, non-exiting, non-secure text element or
+    /// container subtree named `key` (key or key path).
+    ///
+    /// Advances frame-by-frame while streaming reveal plays (even when no new text chunk arrives)
+    /// and settles at the end of the text once reveal completes or under reduced motion. Running
+    /// handlers can use [`Tx::read_reveal_caret`](crate::Tx::read_reveal_caret), and views can
+    /// bind a zero-commit live rect with [`El::reveal_caret_into`](crate::El::reveal_caret_into).
+    #[inline(always)]
+    pub fn reveal_caret(&self, key: &str) -> Option<[f32; 4]> { self.core().reveal_caret(key) }
 
     /// The visual line holding byte `byte` of the text field named `key`, focused or not, from
     /// the last layout: its box in window points and the first bytes of it and the lines

@@ -125,7 +125,7 @@ fn record_mark(book: &mut Book, name: &'static str, at: Instant) {
     if !book.marks.iter().any(|(n, _)| *n == name) {
         book.marks.push((name, at));
         // A page's marks are the browser's too: its performance timeline and DevTools show them.
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         page_mark(name);
     }
 }
@@ -145,7 +145,7 @@ pub fn mark_at(name: &'static str, at: Instant) {
     record_mark(&mut book, name, at);
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn page_mark(name: &str) {
     use wasm_bindgen::JsCast;
     let Ok(performance) = js_sys::Reflect::get(&js_sys::global(), &"performance".into()) else { return };
@@ -176,7 +176,10 @@ pub fn metrics() -> Vec<(&'static str, u64)> {
     with_local(|s| s.book.metrics.clone()).unwrap_or_else(|| book().metrics.clone())
 }
 
-/// What Rune chose on the way: `uber` names the uber shader the first renderer drew with.
+/// What Rune chose on the way: `uber` names the uber shader the first renderer drew with,
+/// `adapter` names the GPU adapter, and when a CPU-first frame falls back to the GPU
+/// (`cpu_first.needs_gpu`), `cpu_first.needs_gpu` records the `NeedsGpu` variant name (plus
+/// `cpu_first.needs_gpu.element` with the keyed element path when available).
 pub fn notes() -> Vec<(&'static str, &'static str)> {
     with_local(|s| s.book.notes.clone()).unwrap_or_else(|| book().notes.clone())
 }

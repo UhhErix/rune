@@ -189,7 +189,7 @@ a scroll moves only that band and rebuilds nothing.
 
 Above the canvas Rune keeps a DOM mirror of the scene: landmarks and semantic containers
 (`main`, `region`, `navigation`, `banner`, `contentinfo`, `complementary`, `article`,
-`figure`, `list`, `listitem`, `listbox`, `dialog`, `alertdialog`, `tablist`, `tabpanel`,
+`figure`, `list`, `listitem`, `description-list`, `term`, `definition`, `listbox`, `dialog`, `alertdialog`, `tablist`, `tabpanel`,
 `radiogroup`, `menu`, `menubar`, `tree`, `treegrid`, `toolbar`, `table`, `grid`,
 `rowgroup`, `row`, `cell`, `gridcell`, `columnheader`, `rowheader`, `form`, `search`,
 `status`, `alert`, `log`), headings with their level, paragraphs, links, images, and controls
@@ -216,7 +216,7 @@ to the fonts the app draws with.
 ### A static first frame
 
 `--html out.html` lays the app out without a GPU, lets entrance motion land, and writes the
-scene as HTML and CSS: each element's flexbox style, paint and text, with the same tags the
+scene as HTML and CSS: each element's layout style, paint and text, with the same tags the
 mirror uses. The browser draws that page before the wasm arrives, and a reader without WebGPU
 (or with scripts off) keeps a readable page:
 
@@ -230,9 +230,21 @@ taken. `--html-template` fills `<!-- rune:css -->` and `<!-- rune:body -->` in a
 carries your meta tags. When Rune's first frame is on screen it removes the exported elements
 (`[data-rune-static]`), keeping the section at the top of the window where it was, and the
 canvas dispatches a bubbling `runepresent` event. An image is exported as `<img>` when its
-pixels came from `ImageCache::url` or `ImageCache::file`; shapes become inline SVG. Grid layout
-and effects drawn by shaders (`rune-fx`, materials) aren't exported; give such an element a
-fill to stand in for it.
+pixels came from `ImageCache::url` or `ImageCache::file`; shapes become inline SVG.
+
+For grid layout, the exporter emits `display: grid`, `grid-template-columns` (single tracks and
+`repeat()` with a fixed count, `auto-fill`, or `auto-fit`, using `px`, `%`, `fr`, `auto`,
+`min-content`, `max-content`, `fit-content`, or `minmax()`), child `grid-column` and `grid-row`
+placements in numeric `line`, `line / line`, `line / span`, or `span` form (covering
+`El::equal_columns`, `El::auto_fit_columns`, `El::auto_fill_columns`, `El::grid_columns`,
+`El::grid_place`, and `El::grid_cell`), plus `row-gap`, `column-gap`, `align-items`,
+`align-self`, `align-content`, and `justify-content`. Other grid properties aren't exported:
+`grid-template-rows`, `grid-template-areas`, `grid-auto-rows`, `grid-auto-columns`,
+`grid-auto-flow`, `justify-items`, `justify-self`, named grid lines, other placement forms
+(such as end-anchored `auto / line`, `auto / span`, or `span / line`), and column track lists
+containing an unsupported sizing function (such as `calc`) or an empty `repeat()` (which omits
+`grid-template-columns`). Effects drawn by shaders (`rune-fx`, materials) aren't exported; give
+such an element a fill to stand in for it.
 
 ## Images
 
@@ -477,9 +489,11 @@ adding `web-video`.
 ## Scope and verification
 
 By default this target needs WebGPU; enable the opt-in `webgl` feature to fall back to WebGL2
-when WebGPU is unavailable (a page made with `--html` stays readable without either). It has no
-overlays,
-extra windows, native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
+when WebGPU is unavailable (a page made with `--html` stays readable without either). `open_window`,
+`App::window` (without `canvas_id`), and `App::overlay` / `AppHandle::overlay` composite as
+in-canvas windows and overlays over the main canvas (on both CPU 2D and WebGPU/WebGL2) with z-order,
+click-to-focus, draggable title bars, edge resize handles, close buttons, and `WindowHandle`
+placement/close support. It has no native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
 built-in HTTP client (see [HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
 Native configuration types remain source-compatible, but their desktop host paths are not
 used on wasm. Unsupported window requests warn in the console; Show/Open are ignored.

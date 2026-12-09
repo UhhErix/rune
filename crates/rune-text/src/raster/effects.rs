@@ -364,7 +364,7 @@ impl TextSystem {
         };
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(a.page, a.w * a.h);
+                self.atlas.touch(u16::from(a.page), a.texels());
                 out.push(atlas_quad(a, fx, fy, ink, byte));
                 return Placed::Atlas(a, [subpx, subpy]);
             }
@@ -435,7 +435,7 @@ impl TextSystem {
     }
 
     /// Effect mask fallback for browser-drawn `platform_face` glyphs on `wasm32`.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_platform_effect_glyph(
         &mut self,
@@ -477,7 +477,7 @@ impl TextSystem {
         };
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(a.page, a.w * a.h);
+                self.atlas.touch(u16::from(a.page), a.texels());
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
             return Placed::Other;

@@ -12,15 +12,24 @@ use std::rc::Rc;
 use rune::{El, Live, ScrollPos};
 
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
+use super::virtual_rows::VirtualMeasure;
 
-/// Upper bound on cached list entries across views; once exceeded, stale entries clear and
-/// rebuild cleanly on their next commit.
+/// Upper bound on cached list entries across views; once exceeded, unreferenced entries are
+/// dropped first, clearing the map only if `KEPT` live entries are still held.
 const KEPT: usize = 64;
 
 pub(crate) struct MeasuredItem {
     pub id: String,
     pub label: String,
     pub rect: Live<[f32; 4]>,
+    pub allow_drop_onto: bool,
+}
+
+#[derive(Default)]
+struct SnapshotCache {
+    layout: SortableLayout,
+    /// Per-group, per-item effective `allow_drop_onto` flags aligned with `layout.groups`.
+    drop_onto: Vec<Vec<bool>>,
 }
 
 pub(crate) struct MeasuredGroup {
@@ -42,41 +51,48 @@ pub(crate) struct SortableMeasure {
     has_viewport: Cell<bool>,
     host_is_scrolled: Cell<bool>,
     groups: RefCell<Vec<MeasuredGroup>>,
-    /// Plain-data mirror of `groups` kept between pointer events. Its `id`/`label` strings and
-    /// `Vec` capacities are built once per view build, then only the rects are refreshed in place
-    /// on each frame or pointer move.
-    layout: RefCell<SortableLayout>,
+    /// Plain-data mirror of `groups` and per-item drop-onto flags kept between pointer events.
+    /// Its `id`/`label` strings and `Vec` capacities are built once per view build, then only the
+    /// rects are refreshed in place on each frame or pointer move.
+    cache: RefCell<SnapshotCache>,
+    virtual_state: VirtualMeasure,
 }
 
-thread_local! {
-    static MEASURES: RefCell<HashMap<(u64, String), Rc<SortableMeasure>>> = RefCell::new(HashMap::new());
+#[derive(Default)]
+struct MeasureMap(HashMap<String, Rc<SortableMeasure>>);
+
+fn measure_map() -> Rc<RefCell<MeasureMap>> {
+    rune::runtime_slot(MeasureMap::default, None)
 }
 
 /// Returns the live measurement handle for the sortable list keyed `list_key` in the current
 /// runtime.
 pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
-    let id = (rune::current_runtime_id(), list_key.to_owned());
-    MEASURES.with(|map| {
-        let mut map = map.borrow_mut();
-        if map.len() >= KEPT && !map.contains_key(&id) {
+    let slot = measure_map();
+    let mut guard = slot.borrow_mut();
+    let map = &mut guard.0;
+    if map.len() >= KEPT && !map.contains_key(list_key) {
+        map.retain(|_, measure| Rc::strong_count(measure) > 1);
+        if map.len() >= KEPT {
             map.clear();
         }
-        map.entry(id)
-            .or_insert_with(|| {
-                Rc::new(SortableMeasure {
-                    viewport_rect: Live::new([0.0; 4]),
-                    host_rect: Live::new([0.0; 4]),
-                    ghost_offset: Live::new([0.0; 2]),
-                    scroll_pos: Cell::new(ScrollPos::default()),
-                    painted_scroll: Cell::new([0.0; 2]),
-                    has_viewport: Cell::new(false),
-                    host_is_scrolled: Cell::new(false),
-                    groups: RefCell::new(Vec::new()),
-                    layout: RefCell::new(SortableLayout::default()),
-                })
+    }
+    map.entry(list_key.to_owned())
+        .or_insert_with(|| {
+            Rc::new(SortableMeasure {
+                viewport_rect: Live::new([0.0; 4]),
+                host_rect: Live::new([0.0; 4]),
+                ghost_offset: Live::new([0.0; 2]),
+                scroll_pos: Cell::new(ScrollPos::default()),
+                painted_scroll: Cell::new([0.0; 2]),
+                has_viewport: Cell::new(false),
+                host_is_scrolled: Cell::new(false),
+                groups: RefCell::new(Vec::new()),
+                cache: RefCell::new(SnapshotCache::default()),
+                virtual_state: VirtualMeasure::new(),
             })
-            .clone()
-    })
+        })
+        .clone()
 }
 
 /// Wires an external scroll viewport `scroll` so a [`SortableList`](super::SortableList) with key
@@ -145,12 +161,12 @@ impl SortableMeasure {
     /// The plain-data mirror is rebuilt in place, so only a view build pays for the `id`/`label`
     /// strings; pointer moves never reallocate it.
     pub(crate) fn sync_groups(&self, next: Vec<MeasuredGroup>) {
-        let mut layout = self.layout.borrow_mut();
+        let mut cache = self.cache.borrow_mut();
 
         // A rebuild can arrive before any input handler ran `with_snapshot`, so refresh the
         // mirror from the live handles first: seeding from a stale mirror would reset every rect
         // to zero or restore pre-scroll rects after a paint.
-        self.refresh_rects(&mut layout);
+        self.refresh_rects(&mut cache.layout);
 
         // Unchanged order (every 120 Hz `Lift` drag frame) resolves positionally, O(1) per item
         // with no allocation; a lookup built on the first positional miss keeps reorders and
@@ -158,8 +174,9 @@ impl SortableMeasure {
         {
             let mut item_rects: Option<HashMap<&str, [f32; 4]>> = None;
             for (g_idx, g) in next.iter().enumerate() {
-                let positional = layout.groups.get(g_idx).filter(|old| old.id == g.id);
-                let old = positional.or_else(|| layout.groups.iter().find(|old| old.id == g.id));
+                let positional = cache.layout.groups.get(g_idx).filter(|old| old.id == g.id);
+                let old =
+                    positional.or_else(|| cache.layout.groups.iter().find(|old| old.id == g.id));
                 if let Some(old) = old {
                     if let (Some(hr), Some(r)) = (&g.header_rect, old.header_rect) {
                         hr.set(r);
@@ -178,7 +195,8 @@ impl SortableMeasure {
                         .or_else(|| {
                             item_rects
                                 .get_or_insert_with(|| {
-                                    layout
+                                    cache
+                                        .layout
                                         .groups
                                         .iter()
                                         .flat_map(|group| group.items.iter())
@@ -195,7 +213,8 @@ impl SortableMeasure {
             }
         }
 
-        rebuild_layout(&mut layout.groups, &next);
+        let SnapshotCache { layout, drop_onto } = &mut *cache;
+        rebuild_layout(&mut layout.groups, drop_onto, &next);
         *self.groups.borrow_mut() = next;
     }
 
@@ -214,15 +233,24 @@ impl SortableMeasure {
     /// Refreshes the cached plain-data layout from the live rect handles and lends it to `f`
     /// without cloning any `id`/`label` strings or reallocating its vectors.
     pub(crate) fn with_snapshot<R>(&self, f: impl FnOnce(&SortableLayout) -> R) -> R {
-        let mut layout = self.layout.borrow_mut();
-        self.refresh_rects(&mut layout);
+        self.with_drag_snapshot(|layout, _| f(layout))
+    }
+
+    /// Like [`Self::with_snapshot`], also lending the per-group, per-item `allow_drop_onto` mask
+    /// from the latest view build.
+    pub(crate) fn with_drag_snapshot<R>(
+        &self,
+        f: impl FnOnce(&SortableLayout, &[Vec<bool>]) -> R,
+    ) -> R {
+        let mut cache = self.cache.borrow_mut();
+        self.refresh_rects(&mut cache.layout);
 
         let pos = self.scroll_pos.get();
         let vr = self.viewport_rect.get();
-        layout.viewport_rect = (self.has_viewport.get() && vr[3] > 0.0).then_some(vr);
-        layout.scroll_offset = pos.offset[1];
-        layout.max_scroll = pos.max[1];
-        f(&layout)
+        cache.layout.viewport_rect = (self.has_viewport.get() && vr[3] > 0.0).then_some(vr);
+        cache.layout.scroll_offset = pos.offset[1];
+        cache.layout.max_scroll = pos.max[1];
+        f(&cache.layout, &cache.drop_onto)
     }
 
     /// Updates the cached vertical scroll offset immediately after an auto-scroll step, before
@@ -248,6 +276,19 @@ impl SortableMeasure {
         (pos.offset[0], pos.max[0])
     }
 
+    /// Per-list bounded measurement state used when rendering via [`SortableList::virtual_rows`].
+    pub(crate) fn virtual_measure(&self) -> &VirtualMeasure {
+        &self.virtual_state
+    }
+
+    /// Reads `(viewport_rect, scroll_offset_y, max_scroll_y)` without touching group snapshots.
+    pub(crate) fn viewport_snapshot(&self) -> (Option<[f32; 4]>, f32, f32) {
+        let pos = self.scroll_pos.get();
+        let vr = self.viewport_rect.get();
+        let viewport = (self.has_viewport.get() && vr[3] > 0.0).then_some(vr);
+        (viewport, pos.offset[1], pos.max[1])
+    }
+
     /// Reads a plain-data [`SortableLayout`] snapshot, cloning the cached layout.
     #[allow(dead_code)]
     pub(crate) fn snapshot(&self) -> SortableLayout {
@@ -255,8 +296,19 @@ impl SortableMeasure {
     }
 }
 
-fn rebuild_layout(out: &mut Vec<SortableGroupLayout>, next: &[MeasuredGroup]) {
+fn rebuild_layout(
+    out: &mut Vec<SortableGroupLayout>,
+    drop_onto: &mut Vec<Vec<bool>>,
+    next: &[MeasuredGroup],
+) {
     for (idx, measured) in next.iter().enumerate() {
+        if idx >= drop_onto.len() {
+            drop_onto.push(measured.items.iter().map(|it| it.allow_drop_onto).collect());
+        } else {
+            let flags = &mut drop_onto[idx];
+            flags.clear();
+            flags.extend(measured.items.iter().map(|it| it.allow_drop_onto));
+        }
         if idx >= out.len() {
             out.push(SortableGroupLayout {
                 id: measured.id.clone(),
@@ -299,4 +351,38 @@ fn rebuild_layout(out: &mut Vec<SortableGroupLayout>, next: &[MeasuredGroup]) {
         slot.items.truncate(measured.items.len());
     }
     out.truncate(next.len());
+    drop_onto.truncate(next.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measures_retains_live_handles_before_falling_back_to_clear() {
+        let map = measure_map();
+        map.borrow_mut().0.clear();
+        let live = for_list("live-list");
+        for i in 0..KEPT {
+            let stale = for_list(&format!("stale-{i}"));
+            drop(stale);
+        }
+        assert!(
+            Rc::ptr_eq(&for_list("live-list"), &live),
+            "live watched SortableMeasure handle must survive stale eviction"
+        );
+        assert!(
+            map.borrow().0.len() < KEPT,
+            "stale unreferenced entries should be pruned"
+        );
+
+        // When KEPT live handles are held simultaneously, fall back to clear() to stay bounded.
+        map.borrow_mut().0.clear();
+        let held: Vec<Rc<SortableMeasure>> = (0..KEPT).map(|i| for_list(&format!("held-{i}"))).collect();
+        let overflow = for_list("overflow-list");
+        assert_eq!(map.borrow().0.len(), 1);
+        assert!(Rc::ptr_eq(&for_list("overflow-list"), &overflow));
+        assert!(!Rc::ptr_eq(&for_list("held-0"), &held[0]));
+        drop(held);
+    }
 }

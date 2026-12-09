@@ -27,13 +27,16 @@ impl Scene {
             || self.order_pos.capacity() > node_floor
             || self.dirty_slots.capacity() > node_floor
             || self.out.capacity() > node_floor
+            || self.paint_changed.capacity() > node_floor
             || self.late.capacity() > 64
             || self.exiting.capacity() > 64
             || self.to_remove.capacity() > 64
             || self.travelling.capacity() > 64
             || self.intents.capacity() > 64
             || self.handovers.capacity() > 64
-            || self.transition_motion.capacity() > (self.transition_motion.len().saturating_mul(2)).max(64);
+            || self.transition_motion.capacity() > (self.transition_motion.len().saturating_mul(2)).max(64)
+            || self.transition_opacity_motion.capacity() > (self.transition_opacity_motion.len().saturating_mul(2)).max(64)
+            || self.presence_opacity_tracks.capacity() > (self.presence_opacity_tracks.len().saturating_mul(2)).max(64);
 
         if scene_sparse {
             let old_len = self.nodes.len();
@@ -79,6 +82,7 @@ impl Scene {
             shrink_vec(&mut self.dirty_slots, live.max(16));
             self.order_dirty = true;
             shrink_vec(&mut self.out, live.max(16));
+            shrink_vec(&mut self.paint_changed, live.max(16));
             shrink_vec(&mut self.late, 16);
             shrink_vec(&mut self.exiting, 16);
             self.exited.shrink();
@@ -89,6 +93,14 @@ impl Scene {
             let tm_cap = (self.transition_motion.len().saturating_mul(2)).max(16);
             if self.transition_motion.capacity() > tm_cap {
                 self.transition_motion.shrink_to(tm_cap);
+            }
+            let tom_cap = (self.transition_opacity_motion.len().saturating_mul(2)).max(16);
+            if self.transition_opacity_motion.capacity() > tom_cap {
+                self.transition_opacity_motion.shrink_to(tom_cap);
+            }
+            let pot_cap = (self.presence_opacity_tracks.len().saturating_mul(2)).max(16);
+            if self.presence_opacity_tracks.capacity() > pot_cap {
+                self.presence_opacity_tracks.shrink_to(pot_cap);
             }
         }
 
@@ -103,6 +115,16 @@ impl Scene {
                         }
                     }
                 }
+            }
+            if !self.presence_opacity_tracks.is_empty() {
+                self.presence_opacity_tracks.retain(|_, id| {
+                    if let Some(&new_idx) = track_remap.get(id.index_usize()) && new_idx != NONE {
+                        id.set_index(new_idx);
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
         }
     }

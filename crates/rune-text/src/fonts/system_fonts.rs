@@ -17,7 +17,7 @@ mod apple_names;
 #[cfg(test)]
 mod apple_names_tests;
 mod async_load;
-mod blobs;
+pub(crate) mod blobs;
 #[cfg(any(target_vendor = "apple", test))]
 mod chinese;
 #[cfg(test)]
@@ -33,6 +33,9 @@ mod dispatch;
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 mod fontconfig;
 mod installed;
+mod keyboard;
+#[cfg(test)]
+mod keyboard_tests;
 mod loaded_files;
 mod switch;
 mod warm;
@@ -57,7 +60,7 @@ mod platform {
     pub(super) fn prewarm() {}
 }
 pub use dirs::system_font_files;
-pub use installed::{InstalledFamily, installed_families};
+pub use installed::{InstalledFamily, family_coverage, family_maps, installed_families};
 pub use switch::{set_system_fonts, system_fonts_enabled};
 
 #[cfg_attr(
@@ -87,6 +90,12 @@ pub fn prewarm_system_fonts() {
         return;
     }
     platform::prewarm();
+}
+
+/// Releases process-wide idle platform font discovery state (e.g. Linux fontconfig `SYSTEM`).
+pub(crate) fn rest_platform() {
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    fontconfig::rest();
 }
 
 // Common-script symbols can inherit the script of adjacent letters. Put these families at
@@ -371,7 +380,7 @@ pub(super) fn register_system_cjk_ids(
 #[derive(Default)]
 pub(crate) struct Fallbacks {
     /// The families registered from the app's initial font slices, deduplicated in registration order.
-    own_families: Vec<FamilyId>,
+    pub(crate) own_families: Vec<FamilyId>,
     /// Characters already looked up (Windows: each asked of DirectWrite once).
     asked: std::collections::HashSet<char>,
     /// The locales the system's CJK fonts were looked up for (Windows), or whether they were
@@ -395,6 +404,8 @@ pub(crate) struct Fallbacks {
     windows_fast: windows_fast_path::WindowsFastPathState,
     /// Cached colour-table check (`COLR`, `CBDT` or `sbix`) per registered `FamilyId`.
     color_families: HashMap<FamilyId, bool>,
+    /// Cached fixed-pitch check (`post.isFixedPitch` / `OS/2` PANOSE) per registered `FamilyId`.
+    monospace_families: HashMap<FamilyId, bool>,
     /// Off-thread fallback loading state (live windows only; disabled in headless/test runs).
     async_load: async_load::AsyncFallbacks,
 }
@@ -412,6 +423,7 @@ impl Fallbacks {
 
     pub(crate) fn clear_color_family_cache(&mut self) {
         self.color_families.clear();
+        self.monospace_families.clear();
     }
 }
 
@@ -565,7 +577,7 @@ impl TextSystem {
     /// its text falls back to, once, so a missing family draws in the system's font, not
     /// nothing (`load_fallbacks` loads nothing for Latin text). Run where the slots are set.
     pub(crate) fn load_slot_fallbacks(&mut self) {
-        if !system_fonts_enabled() {
+        if !self.allows_system_fonts() {
             return;
         }
         let collection = &mut self.font_cx.collection;

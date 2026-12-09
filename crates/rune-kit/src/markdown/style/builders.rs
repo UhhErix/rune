@@ -165,6 +165,13 @@ impl MarkdownStyle {
         self.inline_code_pad = pad;
         self
     }
+    /// Whether closed, unlinked inline code spans that name only a keyboard shortcut
+    /// (`` `⌘⇧K` ``, `` `⌥⌘K` ``, `` `⌘⏎` ``, `` `Esc` ``, `` `Ctrl+Shift+P` ``) render as
+    /// inline keycap chips while keeping their authored text on copy (`true` by default).
+    pub fn shortcut_keycaps(mut self, on: bool) -> Self {
+        self.shortcut_keycaps = on;
+        self
+    }
     pub fn strong_weight(mut self, w: f32) -> Self {
         self.strong_weight = w;
         self
@@ -328,7 +335,9 @@ impl MarkdownStyle {
         self
     }
     /// Whether code blocks are coloured (on by default): fences in a language the highlighter
-    /// knows (see [`Markdown::highlight`]). Off, every code block draws in the text colour.
+    /// knows (see [`Markdown::highlight`]). Built-in colouring requires the default `syntax`
+    /// feature; when `syntax` is disabled without a custom highlighter, this is a no-op and
+    /// code blocks draw as plain monospace text. Off, every code block draws in the text colour.
     pub fn syntax_highlight(mut self, on: bool) -> Self {
         self.highlight = on;
         self

@@ -53,7 +53,36 @@ impl ModuleLoader {
     /// Evaluates the script's entry module and returns its exports.
     pub(crate) fn load_entry(self: &Rc<Self>, ctx: &mut HostCtx<'_>) -> Result<Val, Val> {
         let entry = self.compiled.entry.clone();
-        self.load_file(ctx, &entry)
+        let res = self.load_file(ctx, &entry);
+        self.shrink_after_load();
+        res
+    }
+
+    fn shrink_after_load(&self) {
+        // Loaded `.psbc` slots are already released immediately after `eval_compiled`
+        // in `load_file`. Keep unloaded sibling slots in the shared `Compiled` bundle
+        // warm for peer VMs via `Compiled::with_entry`; `Script::collect_garbage`
+        // sweeps any remaining cached slots.
+        {
+            let mut loading = self.loading.borrow_mut();
+            if loading.is_empty() && loading.capacity() > 0 {
+                loading.shrink_to_fit();
+            }
+        }
+        {
+            let mut cache = self.cache.borrow_mut();
+            let cap = cache.len().saturating_mul(2).max(8);
+            if cache.capacity() > cap {
+                cache.shrink_to(cap);
+            }
+        }
+        {
+            let mut builtins = self.builtins.borrow_mut();
+            let bcap = builtins.len().saturating_mul(2).max(8);
+            if builtins.capacity() > bcap {
+                builtins.shrink_to(bcap);
+            }
+        }
     }
 
     fn resolve_and_load(
@@ -184,7 +213,14 @@ impl ModuleLoader {
 
         self.loading.borrow_mut().push(path.to_owned());
         let outcome = (|| -> Result<Val, Val> {
-            let factory = ctx.eval_compiled(&compiled_mod)?;
+            let eval_res = ctx.eval_compiled(&compiled_mod);
+            // `Vm::load_module` deep-clones `FuncProto`s into `vm.protos` and clones
+            // `Arc<ModuleSource>` into `vm.loaded_code`, so `.psbc`-backed `CompiledModule`s can be
+            // released immediately (re-decoded lazily on demand) before descending into recursive
+            // `require()` calls; source-only slots stay cached for incremental reuse.
+            drop(compiled_mod);
+            module.release_compiled();
+            let factory = eval_res?;
             let req = self.make_require(ctx, path.to_owned());
             let exports_obj = ctx.new_object(4);
             let module_obj = ctx.new_object_with(&[(KEY_EXPORTS, exports_obj)]);

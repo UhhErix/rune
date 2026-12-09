@@ -197,7 +197,7 @@ impl<S: 'static> Lightbox<S> {
         if self.close_on_backdrop {
             let get_mut_b = get_mut.clone();
             let on_close_b = on_close.clone();
-            backdrop = backdrop.on_press_tx(move |s: &mut S, tx| {
+            backdrop = backdrop.on_press(move |s: &mut S, tx: &mut Tx| {
                 get_mut_b(s).close();
                 if let Some(cb) = &on_close_b {
                     cb(s, tx);
@@ -298,8 +298,8 @@ impl<S: 'static> Lightbox<S> {
         let gm_close = get_mut.clone();
         let on_close_btn = on_close.clone();
         actions = actions.child(
-            pill(format!("{root_key}-close"), "Close viewer", "×", true).on_press_tx(
-                move |s: &mut S, tx| {
+            pill(format!("{root_key}-close"), "Close viewer", "×", true).on_press(
+                move |s: &mut S, tx: &mut Tx| {
                     gm_close(s).close();
                     if let Some(cb) = &on_close_btn {
                         cb(s, tx);
@@ -370,7 +370,7 @@ impl<S: 'static> Lightbox<S> {
                 .h(44.0)
                 .min_w(44.0);
             if can_prev {
-                prev_btn = prev_btn.on_press_tx(move |s: &mut S, tx| {
+                prev_btn = prev_btn.on_press(move |s: &mut S, tx: &mut Tx| {
                     let st = gm_prev(s);
                     if st.prev(count)
                         && let Some(new_idx) = st.current_index(count)
@@ -392,7 +392,7 @@ impl<S: 'static> Lightbox<S> {
                 .h(44.0)
                 .min_w(44.0);
             if can_next {
-                next_btn = next_btn.on_press_tx(move |s: &mut S, tx| {
+                next_btn = next_btn.on_press(move |s: &mut S, tx: &mut Tx| {
                     let st = gm_next(s);
                     if st.next(count)
                         && let Some(new_idx) = st.current_index(count)
@@ -449,7 +449,7 @@ impl<S: 'static> Lightbox<S> {
                 .focusable(true)
                 .tab_index(-1)
                 .autofocus()
-                .modal_tx(false, move |s: &mut S, tx| {
+                .modal_tx(false, move |s: &mut S, tx: &mut Tx| {
                     if gm_dismiss(s).handle_escape() {
                         if let Some(cb) = &on_close_dismiss {
                             cb(s, tx);

@@ -17,7 +17,11 @@ mod drag_out_scroll_tests;
 mod group;
 #[cfg(test)]
 mod group_tests;
+#[cfg(test)]
+mod help_tests;
 mod layout;
+#[cfg(test)]
+mod overflow_tests;
 mod tab;
 #[cfg(test)]
 mod tests;
@@ -74,6 +78,22 @@ impl TabOverflow {
     pub const HORIZONTAL_DEFAULT: Self = Self::ShrinkThenScroll { min_width: 28.0, max_width: 224.0, pinned_width: 36.0, fade_width: 24.0 };
     /// OpenCode's side tabs: 16 point fades.
     pub const VERTICAL_DEFAULT: Self = Self::Scroll { fade_width: 16.0 };
+    /// Minimum horizontal tab width at large text (points at text scale 1); see [`TabStrip::title_floor`].
+    pub const TITLE_FLOOR: f32 = 96.0;
+
+    /// Raises `ShrinkThenScroll::min_width` toward `floor * scale` between text scale `1.0` and `1.3`.
+    pub fn with_title_floor(self, floor: f32, scale: f32) -> Self {
+        let Self::ShrinkThenScroll { min_width, max_width, pinned_width, fade_width } = self else { return self };
+        if !scale.is_finite() || !floor.is_finite() || min_width.is_nan() {
+            return self;
+        }
+        let ramp = ((scale - 1.0) / 0.3).clamp(0.0, 1.0);
+        if ramp <= 0.0 {
+            return self;
+        }
+        let raised = min_width + (floor.max(0.0) * scale - min_width) * ramp;
+        Self::ShrinkThenScroll { min_width: min_width.max(raised), max_width, pinned_width, fade_width }
+    }
 
     pub fn density_for(width: f32) -> TabDensity {
         if width <= 44.0 {
@@ -92,12 +112,7 @@ impl TabOverflow {
     /// bound open. `f32::INFINITY` for `Scroll`.
     pub fn tab_width(&self, available: f32, unpinned: usize, pinned: usize, gap: f32) -> f32 {
         let Self::ShrinkThenScroll { min_width, max_width, pinned_width, .. } = *self else { return f32::INFINITY };
-        let hi = max_width.max(min_width);
-        if unpinned == 0 {
-            return hi;
-        }
-        let gaps = (unpinned + pinned).saturating_sub(1) as f32 * gap;
-        ((available - pinned as f32 * pinned_width - gaps) / unpinned as f32).max(min_width).min(hi)
+        rune_headless::tab_strip::shrink_tab_width(available, unpinned, pinned, pinned_width, min_width, max_width, gap)
     }
 
     pub(super) fn fade(&self) -> f32 {
@@ -330,6 +345,19 @@ impl<'a, S: 'static> TabItem<'a, S> {
     /// A second, muted line under the title in a vertical strip (a project's name); the row
     /// grows to 45 points.
     pub fn subtitle(mut self, subtitle: impl Into<Cow<'a, str>>) -> Self { self.core.subtitle = Some(subtitle.into()); self }
+    /// Explicit hover tooltip ([`El::help`]) on the tab slot. When set, skips the strip's
+    /// automatic truncated-title and hidden-title tooltips (including vertical subtitles) and
+    /// ignores [`Self::help_detail`], so inner labels never shadow it. Pass `""` to suppress
+    /// tooltips on this tab.
+    pub fn help(mut self, text: impl Into<String>) -> Self { self.core.help = Some(text.into()); self }
+    /// Secondary hover tooltip row on the tab slot that composes with automatic title truncation.
+    ///
+    /// When set and non-empty (and [`Self::help`] is unset), the tab slot always shows `text`, and
+    /// whenever [`TabStrip::help_when_truncated`] is enabled (and not inline-editing via
+    /// [`Self::editor`]) and the title is non-empty and truncated or hidden (`Compact`,
+    /// `IconOnly`, or pinned), the full title is prepended as the first tooltip row
+    /// ([`El::help_row`]) above `text`. Passing `""` leaves automatic tooltips unchanged.
+    pub fn help_detail(mut self, text: impl Into<String>) -> Self { self.core.help_detail = Some(text.into()); self }
     /// A 16 point leading element: a project's avatar.
     pub fn avatar(mut self, avatar: El) -> Self { self.core.avatar = Some(avatar); self }
     /// A 16 point leading icon in place of an avatar (a draft's pencil), muted until active.
@@ -409,7 +437,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
 
     fn bind_close_button(&self, button: IconButton, id: String, lock: f32) -> IconButton {
         let (access, on_close) = (self.access.clone(), self.close.clone());
-        button.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        button.on_press(move |s: &mut S, tx: &mut Tx| {
             if let Some(a) = access.as_ref().filter(|_| lock > 0.0) {
                 a(s).width_lock = Some(lock);
             }
@@ -451,7 +479,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         }
         {
             let (id, select, reveal, access) = (ctx.id.to_owned(), self.select.clone(), reveal.clone(), access.clone());
-            slot = slot.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            slot = slot.on_press(move |s: &mut S, tx: &mut Tx| {
                 if let Some(a) = &access && a(s).take_swallowed_click() {
                     tx.live_only();
                     return;
@@ -464,7 +492,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         }
         if let Some(f) = self.double.clone() {
             let id = ctx.id.to_owned();
-            slot = slot.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
+            slot = slot.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
         }
         if ctx.drag_out {
             return if select_early && self.select.is_some() { slot.press_on_down() } else { slot };
@@ -511,7 +539,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         let access = self.access.clone();
         if let Some(press) = self.group_press.clone() {
             let (id, access) = (ctx.lane.id.clone(), access.clone());
-            header = header.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            header = header.on_press(move |s: &mut S, tx: &mut Tx| {
                 if let Some(a) = &access && a(s).take_swallowed_click() {
                     tx.live_only();
                     return;
@@ -649,6 +677,15 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// The overflow policy (default [`TabOverflow::HORIZONTAL_DEFAULT`] or
     /// [`TabOverflow::VERTICAL_DEFAULT`]).
     pub fn overflow(mut self, policy: TabOverflow) -> Self { self.core.overflow = Some(policy); self }
+    /// Narrowest horizontal tab at large text in points at text scale 1 (default `Some(TabOverflow::TITLE_FLOOR)`). `None` disables the floor.
+    pub fn title_floor(mut self, points: Option<f32>) -> Self { self.core.title_floor = points; self }
+    /// Whether a horizontal strip overlays [`ScrollOverflow`](crate::ScrollOverflow) paging chevrons when overflowing (default `true`).
+    pub fn overflow_chevrons(mut self, on: bool) -> Self { self.core.chevrons = on; self }
+    /// Whether an unconsumed plain vertical mouse wheel scrolls an overflowing horizontal strip
+    /// sideways (default `true`; ignored on vertical strips). Pass `false` to opt out and let
+    /// plain vertical wheels pass through to enclosing vertical scrollers (see
+    /// [`El::scroll_x_wheel`]).
+    pub fn scroll_x_wheel(mut self, enabled: bool) -> Self { self.core.scroll_x_wheel = enabled; self }
     /// Minimum width (points) for unpinned horizontal tabs under [`TabOverflow::Scroll`] (default
     /// `28.0`, matching [`TabOverflow::HORIZONTAL_DEFAULT`]). Ignored for vertical strips and
     /// [`TabOverflow::ShrinkThenScroll`], whose variant carries its own bounds. When greater than
@@ -666,7 +703,7 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// Points between tabs (default 6 horizontal, 3 vertical).
     pub fn gap(mut self, points: f32) -> Self { self.core.gap = Some(points.max(0.0)); self }
     /// A tab's height (default 28).
-    pub fn row_height(mut self, points: f32) -> Self { self.core.row_height = points.max(1.0); self }
+    pub fn row_height(mut self, points: f32) -> Self { self.core.row_height = Some(points.max(1.0)); self }
     /// Whether a press selects the tab as the button goes down, so a drag selects it too (default
     /// true, as tab-nav.tsx's onMouseDown does in either orientation), or the release does and
     /// a drag leaves the selection (for touch, where a long press opens a menu).
@@ -684,7 +721,7 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// scrolling, with the space past it left bare.
     pub fn trailing_action(mut self, action: El) -> Self { self.core.trailing = Some(action); self }
     /// The trailing action's width, which the tabs leave it (default 28, a large icon button).
-    pub fn trailing_width(mut self, points: f32) -> Self { self.core.trailing_width = points.max(0.0); self }
+    pub fn trailing_width(mut self, points: f32) -> Self { self.core.trailing_width = Some(points.max(0.0)); self }
     /// The strip's gestures, kept in the app's state; `access` finds them there. Without it the
     /// tabs select and close but don't drag, and closing doesn't lock their width.
     pub fn drag_state(mut self, state: &TabDragState, access: impl for<'s> Fn(&'s mut S) -> &'s mut TabDragState + 'static) -> Self {
@@ -704,6 +741,13 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// fades clear of both, as a hover shows them.
     pub fn hover_none(mut self, on: bool) -> Self { self.core.hover_none = on; self }
     pub fn close_tab_stop(mut self, on: bool) -> Self { self.core.close_tab_stop = on; self }
+    /// Whether tabs without an explicit [`TabItem::help`] automatically show hover tooltips across
+    /// the whole tab pill when their visible title label is truncated (or hidden/omitted on
+    /// `Compact`, `IconOnly`, and pinned tabs), and on truncated vertical subtitles. Composes with
+    /// [`TabItem::help_detail`] by prepending the full title as the first tooltip row. Suppressed
+    /// while inline-editing via [`TabItem::editor`]. Default `true`; pass `false` for strips using
+    /// a `HoverCard` or custom [`TabItem::decorate`] tips.
+    pub fn help_when_truncated(mut self, enabled: bool) -> Self { self.core.help_when_truncated = enabled; self }
     /// What a busy tab shows (default the kit's spinner at 14 points).
     pub fn busy_indicator(mut self, f: fn(&Kit) -> El) -> Self { self.core.busy = f; self }
     /// The tab list's accessible name (default "Tabs").

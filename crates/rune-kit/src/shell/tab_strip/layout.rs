@@ -1,6 +1,7 @@
 //! Non-generic layout, virtualization band and assembly for [`TabStrip`](super::TabStrip).
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{Color, El, Icon, ScrollFade, ScrollSpec, Spring, col, el, row};
@@ -8,7 +9,7 @@ use rune::{Color, El, Icon, ScrollFade, ScrollSpec, Spring, col, el, row};
 use super::drag::{Lane, TabDragState, TearOutSpec};
 use super::group::{GroupBindCtx, PreparedGroups, TabGroupCore};
 use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
-use crate::{IconButton, Kit, Spinner};
+use crate::{IconButton, Kit, ScrollOverflow, Spinner};
 
 pub(super) type Wrap<'a> = Box<dyn FnOnce(El, TabDensity) -> El + 'a>;
 pub(super) type Build<'a> = Box<dyn FnMut(usize) -> TabItemCore<'a> + 'a>;
@@ -41,6 +42,8 @@ pub(super) struct TabItemCore<'a> {
     pub id: Cow<'a, str>,
     pub title: Cow<'a, str>,
     pub subtitle: Option<Cow<'a, str>>,
+    pub help: Option<String>,
+    pub help_detail: Option<String>,
     pub avatar: Option<El>,
     pub icon: Option<&'static Icon>,
     pub status: Option<TabItemStatus>,
@@ -60,6 +63,8 @@ impl<'a> TabItemCore<'a> {
             id,
             title,
             subtitle: None,
+            help: None,
+            help_detail: None,
             avatar: None,
             icon: None,
             status: None,
@@ -103,6 +108,8 @@ pub(super) struct Strip {
     pub close_tab_stop: bool,
     /// `TabStrip::hover_none`.
     pub hover_none: bool,
+    /// `TabStrip::help_when_truncated`.
+    pub help_when_truncated: bool,
     pub busy: fn(&Kit) -> El,
     pub words: TabWords,
     pub scroll_key: String,
@@ -115,8 +122,20 @@ pub(super) struct Strip {
 
 /// OpenCode's activity ring: the kit's spinner at 14 points in the muted icon colour, the
 /// base one in dark mode, where the dim cells vanish.
+fn scaled_overflow(o: TabOverflow, k: &Kit) -> TabOverflow {
+    match o {
+        TabOverflow::ShrinkThenScroll { min_width, max_width, pinned_width, fade_width } => TabOverflow::ShrinkThenScroll {
+            min_width: k.text_size(min_width),
+            max_width: k.text_size(max_width),
+            pinned_width: k.text_size(pinned_width),
+            fade_width: k.text_size(fade_width),
+        },
+        TabOverflow::Scroll { fade_width } => TabOverflow::Scroll { fade_width: k.text_size(fade_width) },
+    }
+}
+
 fn busy_ring(k: &Kit) -> El {
-    Spinner::new().size(14.0).color(if k.dark { k.c.icon_base } else { k.c.icon_muted }).build(k)
+    Spinner::new().size(k.text_size(14.0)).color(if k.dark { k.c.icon_base } else { k.c.icon_muted }).build(k)
 }
 
 pub(super) struct TabStripCore<'a> {
@@ -129,22 +148,26 @@ pub(super) struct TabStripCore<'a> {
     pub active: Option<&'a str>,
     pub viewport: Option<f32>,
     pub overflow: Option<TabOverflow>,
+    pub title_floor: Option<f32>,
+    pub chevrons: bool,
     pub tab_min_width: Option<f32>,
     pub tab_max_width: Option<f32>,
     pub pinned_tab_width: Option<f32>,
     pub gap: Option<f32>,
-    pub row_height: f32,
+    pub row_height: Option<f32>,
     pub select_on_drag_start: Option<bool>,
     pub tear: Option<TearOutSpec>,
     pub matched: Option<&'a str>,
     pub spring: Spring,
     pub trailing: Option<El>,
-    pub trailing_width: f32,
+    pub trailing_width: Option<f32>,
     pub drag: Option<TabDragState>,
     pub fill: Option<Color>,
     pub close_icon: Option<&'static Icon>,
     pub close_tab_stop: bool,
     pub hover_none: bool,
+    pub help_when_truncated: bool,
+    pub scroll_x_wheel: bool,
     pub busy: fn(&Kit) -> El,
     pub label: String,
     pub words: TabWords,
@@ -162,22 +185,26 @@ impl<'a> TabStripCore<'a> {
             active: None,
             viewport: None,
             overflow: None,
+            title_floor: Some(TabOverflow::TITLE_FLOOR),
+            chevrons: true,
             tab_min_width: None,
             tab_max_width: None,
             pinned_tab_width: None,
             gap: None,
-            row_height: 28.0,
+            row_height: None,
             select_on_drag_start: None,
             tear: None,
             matched: None,
             spring: rune_motion::motion::SNAP,
             trailing: None,
-            trailing_width: 28.0,
+            trailing_width: None,
             drag: None,
             fill: None,
             close_icon: None,
             close_tab_stop: false,
             hover_none: false,
+            help_when_truncated: true,
+            scroll_x_wheel: true,
             busy: busy_ring,
             label: "Tabs".into(),
             words: TabWords::default(),
@@ -186,7 +213,9 @@ impl<'a> TabStripCore<'a> {
 
     pub(super) fn assemble(mut self, k: &Kit, mut layer: Option<&mut Vec<El>>, bind: &dyn TabBind) -> El {
         let vertical = self.orientation == TabOrientation::Vertical;
-        let overflow = self.overflow.unwrap_or(if vertical { TabOverflow::VERTICAL_DEFAULT } else { TabOverflow::HORIZONTAL_DEFAULT });
+        let overflow = self.overflow.unwrap_or_else(|| scaled_overflow(if vertical { TabOverflow::VERTICAL_DEFAULT } else { TabOverflow::HORIZONTAL_DEFAULT }, k));
+        let overflow = if vertical { overflow } else { self.title_floor.map_or(overflow, |floor| overflow.with_title_floor(floor, k.text_scale())) };
+        let row_height = self.row_height.unwrap_or_else(|| k.text_size(28.0));
         let gap = self.gap.unwrap_or(if vertical { 3.0 } else { 6.0 });
         let content_width = !vertical && matches!(overflow, TabOverflow::Scroll { .. });
         let (scroll_min_w, scroll_max_w, scroll_pinned_w) = scroll_bounds(self.tab_min_width, self.tab_max_width, self.pinned_tab_width);
@@ -201,7 +230,7 @@ impl<'a> TabStripCore<'a> {
                 let closable_slot = item.closable && has_close;
                 let has_slot = closable_slot || item.status.is_some();
                 let touch_status = hover_none && closable_slot && item.status.is_some();
-                clamp_tab_width(tab::intrinsic_width(&item.title, has_slot, touch_status, font), scroll_min_w, scroll_max_w)
+                clamp_tab_width(tab::intrinsic_width(&item.title, has_slot, touch_status, font, k), scroll_min_w, scroll_max_w)
             }
         };
         // Tabs given whole take the lazy path too: each is built once, in order.
@@ -266,7 +295,7 @@ impl<'a> TabStripCore<'a> {
             *r += *hr;
         }
         let visible_unpinned = (pinned..count).filter(|&i| !prepared.hidden[i]).count();
-        let trailing = if self.trailing.is_some() { self.trailing_width + gap } else { 0.0 };
+        let trailing = if self.trailing.is_some() { self.trailing_width.unwrap_or_else(|| k.icon_slot(crate::ControlSize::Large, 28.0)) + gap } else { 0.0 };
         // What a horizontal strip's tabs don't share: the trailing action, breaks, and group headers.
         let taken = trailing + room.iter().sum::<f32>();
         // A tab coming in from another strip takes its share already, so it lands in its gap as is.
@@ -279,11 +308,11 @@ impl<'a> TabStripCore<'a> {
             TabOverflow::Scroll { .. } => (f32::INFINITY, scroll_pinned_w),
         };
         // Each tab's length along the strip with the gap after it: its width across, its row down.
-        let two_line_height = 45.0;
+        let two_line_height = k.text_size(45.0);
         let pitch = |pin: bool, two_line: bool| match (vertical, pin) {
             (false, true) => pinned_w + gap,
             (false, false) => tab_w + gap,
-            (true, _) => (if two_line { two_line_height } else { self.row_height }) + gap,
+            (true, _) => (if two_line { two_line_height } else { row_height }) + gap,
         };
         let pitches: Rc<[f32]> = slots
             .iter()
@@ -347,7 +376,7 @@ impl<'a> TabStripCore<'a> {
             base: self.fill.unwrap_or(k.c.bg_deep),
             separator: if k.dark { k.c.layer_02 } else { k.c.layer_03 },
             gap,
-            row_height: self.row_height,
+            row_height,
             two_line_height,
             link_inset: 8.0,
             count,
@@ -358,6 +387,7 @@ impl<'a> TabStripCore<'a> {
             close_icon: self.close_icon,
             close_tab_stop: self.close_tab_stop,
             hover_none: self.hover_none,
+            help_when_truncated: self.help_when_truncated,
             busy: self.busy,
             words: self.words,
             auto,
@@ -373,7 +403,7 @@ impl<'a> TabStripCore<'a> {
         // Which tabs are built: past `BAND_PAST`, those near what the strip shows, and the ones a
         // gesture, a key or a menu is on wherever they are.
         let shown = (count > BAND_PAST).then(|| {
-            let along = if vertical { (self.row_height + gap) * 6.0 } else { (representative_w + gap) * 4.0 };
+            let along = if vertical { (row_height + gap) * 6.0 } else { (representative_w + gap) * 4.0 };
             let fallback = if vertical { 1200.0 } else { self.viewport.unwrap_or(2000.0) };
             let (lo, hi) = band(&st.list_key, &st.scroll_key, vertical, along.max(64.0), fallback);
             let mut start = 0.0;
@@ -463,6 +493,7 @@ impl<'a> TabStripCore<'a> {
                 *prev_was_tab = false;
             }
         };
+        let barriers: Vec<bool> = (0..=count).map(|j| broken[j] || prepared.boundaries[j]).collect();
         for i in 0..count {
             if broken[i] || group_starts[i] {
                 space(&mut tabs, &mut run, i);
@@ -490,12 +521,9 @@ impl<'a> TabStripCore<'a> {
                 Some(if pin { pinned_w } else { tab_w })
             };
             let tab_pitch = width.map_or(pitches[i], |w| w + gap);
-            let (lo, hi) = if pin { (0, pinned) } else { (pinned, count) };
             // A single-tab drag stops at breaks and group boundaries: tabs inside a group stay
             // inside their group, and ungrouped tabs stay outside groups.
-            let barrier = |j: usize| broken[j] || prepared.boundaries[j];
-            let lo = (lo..=i).rev().find(|&j| barrier(j)).unwrap_or(lo);
-            let hi = (i + 1..hi).find(|&j| barrier(j)).unwrap_or(hi);
+            let Range { start: lo, end: hi } = rune_headless::tab_strip::partition_bounds(i, count, pinned, pin, &barriers);
             let owning_group = prepared.tab_group[i];
             let at = tab::Place {
                 index: i,
@@ -505,7 +533,7 @@ impl<'a> TabStripCore<'a> {
                 group_accent: owning_group.and_then(|gi| group_colors[gi]),
                 width,
                 content_width,
-                density: if pin { TabDensity::IconOnly } else { width.map_or(TabDensity::Full, TabOverflow::density_for) },
+                density: if pin { TabDensity::IconOnly } else { width.map_or(TabDensity::Full, |w| TabOverflow::density_for(w / k.text_scale())) },
                 active: quiet(i),
                 separator: !vertical && prev_was_tab && !quiet(i) && prev_visible_tab.is_some_and(|p| !quiet(p)),
                 reach: [!tabs.is_empty() || run.is_some(), has_after[i]],
@@ -539,7 +567,7 @@ impl<'a> TabStripCore<'a> {
         }
         let fade = overflow.fade();
         let root = if vertical {
-            let list = col().key(st.list_key.clone()).role("tablist").label(self.label).focus_group().w_full().pb(fade).children(tabs);
+            let list = rune_headless::tab_strip::aria_tab_list(col().key(st.list_key.clone()), self.label, None).w_full().pb(fade).children(tabs);
             let scroll = col()
                 .key(st.scroll_key.clone())
                 .w_full()
@@ -552,9 +580,10 @@ impl<'a> TabStripCore<'a> {
             let scroll = auto_scroll::watch(scroll, &st.auto);
             col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing)
         } else {
-            let list = row().key(st.list_key.clone()).role("tablist").label(self.label).focus_group().gap(gap).center_y().children(tabs);
-            let scroll = row().key(st.scroll_key.clone()).h(st.row_height).shrink().min_w(0.0).scroll_x().scroll_fade(ScrollFade::strength(fade).linear().full_at(0.1)).child(list);
+            let list = rune_headless::tab_strip::aria_tab_list(row().key(st.list_key.clone()), self.label, None).gap(gap).center_y().children(tabs);
+            let scroll = row().key(st.scroll_key.clone()).h(st.row_height).shrink().min_w(0.0).scroll_x().scroll_x_wheel(self.scroll_x_wheel).scroll_fade(ScrollFade::strength(fade).linear().full_at(0.1)).scroll_margin(fade).child(list);
             let scroll = auto_scroll::watch(scroll, &st.auto);
+            let scroll = if self.chevrons { ScrollOverflow::new(st.scroll_key.clone(), scroll).fill(st.base).build(k).h(st.row_height).shrink().min_w(0.0) } else { scroll };
             // It grows into the space it's given, so its width is what the tabs may share.
             row().key(self.key).grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(scroll).children(self.trailing)
         };
@@ -607,9 +636,7 @@ fn scroll_bounds(min_opt: Option<f32>, max_opt: Option<f32>, pinned_opt: Option<
 /// Clamps a raw intrinsic tab width against `(min_w, max_w)` without panicking on inverted or
 /// `NaN` bounds (`min_w` wins when `min_w > max_w` or `max_w` is `NaN`).
 fn clamp_tab_width(raw: f32, min_w: f32, max_w: f32) -> f32 {
-    let base = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
-    let hi = max_w.max(min_w);
-    base.max(min_w).min(hi)
+    rune_headless::tab_strip::clamp_tab_width(raw, min_w, max_w)
 }
 
 /// The slot a tab dragged in from another strip lands in at `point` (view points): after each
@@ -618,16 +645,5 @@ fn clamp_tab_width(raw: f32, min_w: f32, max_w: f32) -> f32 {
 fn landing_slot(pitches: &[f32], room: &[f32], pinned: usize, point: [f32; 2], auto: &auto_scroll::View, vertical: bool) -> usize {
     let a = usize::from(vertical);
     let along = point[a] - auto_scroll::rect(auto)[a] + auto_scroll::offset(auto, vertical);
-    let mut start = 0.0;
-    for (i, &pitch) in pitches.iter().enumerate() {
-        start += room[i];
-        if pitch == 0.0 {
-            continue;
-        }
-        if i >= pinned && along < start + pitch / 2.0 {
-            return i;
-        }
-        start += pitch;
-    }
-    pitches.len()
+    rune_headless::tab_strip::landing_slot_along(pitches, room, pinned, along)
 }
