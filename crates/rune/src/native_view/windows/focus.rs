@@ -457,13 +457,13 @@ unsafe extern "system" fn parent_subclass_proc(
     if msg == WM_NCDESTROY {
         // SAFETY: clears `subclass_installed` before `RemoveWindowSubclass` so `ParentHook::drop`
         // can never detach a recycled `HWND`'s subclass or double-free `Rc<WinDispatch>`.
-        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(catch_unwind(AssertUnwindSafe(|| unsafe {
             if (*ptr).subclass_installed.replace(false)
                 && RemoveWindowSubclass(hwnd, Some(parent_subclass_proc), SUBCLASS_ID) != 0
             {
                 drop(Rc::from_raw(ptr));
             }
-        }));
+        })));
         // SAFETY: forwards `WM_NCDESTROY` down the subclass chain.
         return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
@@ -561,9 +561,9 @@ impl FocusHook {
 impl Drop for FocusHook {
     fn drop(&mut self) {
         let hook = self.hook;
-        let _ = FOCUS_HOOKS.try_with(|list| {
+        FOCUS_HOOKS.try_with(|list| {
             list.borrow_mut().retain(|entry| entry.hook != hook);
-        });
+        }).ok();
         if !hook.is_null() {
             // SAFETY: `hook` is a valid handle returned by `SetWinEventHook` on this thread.
             unsafe {
@@ -590,7 +590,7 @@ unsafe extern "system" fn win_event_focus_proc(
     {
         return;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    drop(catch_unwind(AssertUnwindSafe(|| {
         let dispatch = FOCUS_HOOKS
             .try_with(|list| {
                 let mut list = list.borrow_mut();
@@ -604,5 +604,5 @@ unsafe extern "system" fn win_event_focus_proc(
         if let Some(dispatch) = dispatch {
             dispatch.note_focus_changed(hwnd);
         }
-    }));
+    })));
 }

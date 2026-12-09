@@ -643,8 +643,8 @@ impl Native {
                     }
                     Err(e) => {
                         let current = context.icon.replace(ptr::null_mut());
-                        // SAFETY: The icon was created above and nothing else holds it.
                         if !current.is_null() {
+                            // SAFETY: The icon was created above and nothing else holds it.
                             unsafe { DestroyIcon(current) };
                         }
                         ready.send(Err(e)).ok();

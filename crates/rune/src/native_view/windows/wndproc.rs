@@ -97,9 +97,9 @@ pub(super) fn unregister_hwnd(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    let _ = SLOTS.try_with(|m| {
+    SLOTS.try_with(|m| {
         m.borrow_mut().remove(&(hwnd as usize));
-    });
+    }).ok();
 }
 
 fn lookup_slot(hwnd: HWND) -> Option<Rc<SlotWndState>> {
@@ -152,9 +152,9 @@ impl ParkingWindow {
             return None;
         }
         let parking = Rc::new(Self { hwnd });
-        let _ = PARKING.try_with(|slot| {
+        PARKING.try_with(|slot| {
             *slot.borrow_mut() = Rc::downgrade(&parking);
-        });
+        }).ok();
         Some(parking)
     }
 

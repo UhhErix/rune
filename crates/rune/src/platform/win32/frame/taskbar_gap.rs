@@ -31,6 +31,7 @@ impl TaskbarGap {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
+        // SAFETY: `monitor` was returned by `MonitorFromRect` and `info.cbSize` is set.
         if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
             self.clear_geometry();
             return;
