@@ -9955,7 +9955,7 @@ index 228c6f0..68e7893 100644
      CW_USEDEFAULT, FLASHWINFO, FLASHW_ALL, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY,
      GWLP_HINSTANCE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP,
      HTTOPLEFT, HTTOPRIGHT, MENU_ITEM_STATE, MFS_DISABLED, MFS_ENABLED, MF_BYCOMMAND, NID_READY,
-@@ -65,7 +66,7 @@ use crate::platform_impl::platform::ime::ImeContext;
+@@ -65,7 +65,7 @@ use crate::platform_impl::platform::ime::ImeContext;
  use crate::platform_impl::platform::keyboard::KeyEventBuilder;
  use crate::platform_impl::platform::monitor::{self, MonitorHandle};
  use crate::platform_impl::platform::window_state::{
@@ -9964,7 +9964,7 @@ index 228c6f0..68e7893 100644
  };
  use crate::platform_impl::platform::{util, Fullscreen, SelectedCursor, WindowId};
  use crate::window::{
-@@ -514,7 +515,7 @@ impl Window {
+@@ -514,7 +514,7 @@ impl Window {
              unsafe { ReleaseCapture() };
  
              unsafe {
@@ -9973,7 +9973,7 @@ index 228c6f0..68e7893 100644
              };
          });
      }
-@@ -776,8 +777,49 @@ impl Window {
+@@ -776,8 +776,49 @@ impl Window {
                  PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE);
              }
  
@@ -10025,7 +10025,7 @@ index 228c6f0..68e7893 100644
                  f.set(
                      WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
                      matches!(fullscreen, Some(Fullscreen::Exclusive(_))),
-@@ -788,59 +830,11 @@ impl Window {
+@@ -788,59 +829,11 @@ impl Window {
                  );
              });
  
@@ -10088,7 +10088,7 @@ index 228c6f0..68e7893 100644
              }
          });
      }
-@@ -960,7 +954,12 @@ impl Window {
+@@ -960,7 +953,12 @@ impl Window {
  
      #[inline]
      pub fn set_theme(&self, theme: Option<Theme>) {
@@ -10102,7 +10102,7 @@ index 228c6f0..68e7893 100644
      }
  
      #[inline]
-@@ -1246,7 +1245,12 @@ impl InitData<'_> {
+@@ -1246,7 +1244,12 @@ impl InitData<'_> {
              unsafe { DeleteObject(region) };
          }
  
@@ -10116,7 +10116,7 @@ index 228c6f0..68e7893 100644
          win.set_window_icon(self.attributes.window_icon.clone());
          win.set_taskbar_icon(self.attributes.platform_specific.taskbar_icon.clone());
  
-@@ -1328,6 +1332,11 @@ unsafe fn init(
+@@ -1328,6 +1331,11 @@ unsafe fn init(
      // Will be changed later using `window.set_enabled_buttons` but we need to set a default here
      // so the diffing later can work.
      window_flags.set(WindowFlags::CLOSABLE, true);
@@ -10128,7 +10128,7 @@ index 228c6f0..68e7893 100644
      window_flags.set(WindowFlags::CLIP_CHILDREN, attributes.platform_specific.clip_children);
  
      let mut fallback_parent = || match attributes.platform_specific.owner {
-@@ -1360,6 +1369,18 @@ unsafe fn init(
+@@ -1360,6 +1368,18 @@ unsafe fn init(
      let menu = attributes.platform_specific.menu;
      let fullscreen = attributes.fullscreen.clone();
      let maximized = attributes.maximized;
@@ -10147,7 +10147,7 @@ index 228c6f0..68e7893 100644
      let mut initdata = InitData { event_loop, attributes, window_flags, window: None };
  
      let (style, ex_style) = window_flags.to_window_styles();
-@@ -1369,10 +1390,10 @@ unsafe fn init(
+@@ -1369,10 +1389,10 @@ unsafe fn init(
              class_name.as_ptr(),
              title.as_ptr(),
              style,
@@ -10162,7 +10162,7 @@ index 228c6f0..68e7893 100644
              parent.unwrap_or(0),
              menu.unwrap_or(0),
              util::get_instance_handle(),
-@@ -1536,39 +1557,30 @@ unsafe fn force_window_active(handle: HWND) {
+@@ -1536,38 +1556,29 @@ unsafe fn force_window_active(handle: HWND) {
 -    // In some situation, calling SetForegroundWindow could not bring up the window,
 -    // This is a little hack which can "steal" the foreground window permission
 -    // We only call this function in the window creation, so it should be fine.
