@@ -431,11 +431,8 @@ mod zoomed_hwnd_tests {
             let data = (&*probe as *const Probe) as usize;
             // SAFETY: `hwnd` is a live window owned by this thread; `probe` has a stable heap
             // address and `Drop` removes the subclass before `probe` is dropped.
-            assert_ne!(
-                unsafe { SetWindowSubclass(hwnd, Some(probe_subclass), PROBE_SUBCLASS_ID, data) },
-                0,
-                "SetWindowSubclass failed"
-            );
+            let ok = unsafe { SetWindowSubclass(hwnd, Some(probe_subclass), PROBE_SUBCLASS_ID, data) };
+            assert_ne!(ok, 0, "SetWindowSubclass failed");
             Self { hwnd, probe }
         }
 
@@ -529,7 +526,9 @@ mod zoomed_hwnd_tests {
     fn hidden_maximized_resize_and_placement_stay_hidden_with_zero_show_window() {
         // 1. `apply_hwnd_frame` (e.g. `RevealEffect::ApplyFrame` before `OrderIn`).
         let win = ObservedHwnd::hidden_maximized(WS_OVERLAPPEDWINDOW);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let active_before = unsafe { GetActiveWindow() };
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let (plan, was_zoomed) = unsafe {
             apply_hwnd_frame(
                 win.hwnd,
@@ -548,6 +547,7 @@ mod zoomed_hwnd_tests {
         assert_ne!(plan.flags & SWP_NOACTIVATE, 0);
         assert_ne!(plan.flags & SWP_NOZORDER, 0);
         assert_ne!(plan.flags & SWP_NOOWNERZORDER, 0);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe {
             assert_eq!(IsWindowVisible(win.hwnd), 0, "hidden window must stay hidden");
             assert_eq!(IsZoomed(win.hwnd), 0, "WS_MAXIMIZE must be cleared");
@@ -563,7 +563,9 @@ mod zoomed_hwnd_tests {
 
         // 2. `set_hwnd_outer_frame` on a hidden maximized window.
         let outer = ObservedHwnd::hidden_maximized(WS_OVERLAPPEDWINDOW);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let active_before = unsafe { GetActiveWindow() };
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let (plan, was_zoomed) = unsafe {
             set_hwnd_outer_frame(outer.hwnd, (140.0, 110.0), (380.0, 260.0), 1.0)
         }
@@ -571,6 +573,7 @@ mod zoomed_hwnd_tests {
         assert!(was_zoomed);
         assert_ne!(plan.flags & SWP_FRAMECHANGED, 0);
         assert_ne!(plan.flags & SWP_NOACTIVATE, 0);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe {
             assert_eq!(IsWindowVisible(outer.hwnd), 0, "hidden window must stay hidden");
             assert_eq!(IsZoomed(outer.hwnd), 0, "WS_MAXIMIZE must be cleared");
@@ -584,13 +587,16 @@ mod zoomed_hwnd_tests {
 
         // 3. `resize_hwnd_no_activate` (core of `frame::request_inner_size`) on hidden maximized.
         let inner = ObservedHwnd::hidden_maximized(WS_OVERLAPPEDWINDOW);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let active_before = unsafe { GetActiveWindow() };
         let origin_before = {
             let r = inner.window_rect();
             (r[0], r[1])
         };
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let was_zoomed = unsafe { resize_hwnd_no_activate(inner.hwnd, |_| (360, 250)) };
         assert!(was_zoomed);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe {
             assert_eq!(IsWindowVisible(inner.hwnd), 0, "hidden window must stay hidden");
             assert_eq!(IsZoomed(inner.hwnd), 0, "WS_MAXIMIZE must be cleared");
@@ -607,6 +613,7 @@ mod zoomed_hwnd_tests {
         // while keeping the window hidden and unactivated.
         let borderless = ObservedHwnd::hidden_maximized(WS_POPUP);
         let before = borderless.window_rect();
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let (plan, was_zoomed) = unsafe {
             set_hwnd_outer_frame(
                 borderless.hwnd,
@@ -618,8 +625,10 @@ mod zoomed_hwnd_tests {
         .expect("move-only set_hwnd_outer_frame succeeded");
         assert!(was_zoomed);
         assert_eq!(plan.flags & (SWP_NOSIZE | SWP_FRAMECHANGED), SWP_NOSIZE | SWP_FRAMECHANGED);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe { notify_restored_size(borderless.hwnd) };
         let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe {
             assert_ne!(GetClientRect(borderless.hwnd, &mut client), 0);
             assert_eq!(IsWindowVisible(borderless.hwnd), 0);
@@ -642,7 +651,9 @@ mod zoomed_hwnd_tests {
     fn unfocused_visible_maximized_resize_and_placement_never_steal_focus_or_flash_normal_rect() {
         // 1. `apply_hwnd_frame` on unfocused visible maximized window.
         let win = ObservedHwnd::visible_unfocused_maximized();
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let active_before = unsafe { GetActiveWindow() };
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let (plan, was_zoomed) = unsafe {
             apply_hwnd_frame(
                 win.hwnd,
@@ -657,6 +668,7 @@ mod zoomed_hwnd_tests {
         }
         .expect("apply_hwnd_frame succeeded");
         assert!(was_zoomed);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe {
             assert_ne!(IsWindowVisible(win.hwnd), 0, "visible window must stay visible");
             assert_eq!(IsZoomed(win.hwnd), 0, "WS_MAXIMIZE must be cleared");
@@ -672,12 +684,15 @@ mod zoomed_hwnd_tests {
 
         // 2. `set_hwnd_outer_frame` on unfocused visible maximized window.
         let outer = ObservedHwnd::visible_unfocused_maximized();
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let active_before = unsafe { GetActiveWindow() };
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let (_, was_zoomed) = unsafe {
             set_hwnd_outer_frame(outer.hwnd, (150.0, 120.0), (380.0, 260.0), 1.0)
         }
         .expect("set_hwnd_outer_frame succeeded");
         assert!(was_zoomed);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe {
             assert_ne!(IsWindowVisible(outer.hwnd), 0);
             assert_eq!(IsZoomed(outer.hwnd), 0);
@@ -693,13 +708,16 @@ mod zoomed_hwnd_tests {
 
         // 3. `resize_hwnd_no_activate` on unfocused visible maximized window.
         let inner = ObservedHwnd::visible_unfocused_maximized();
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let active_before = unsafe { GetActiveWindow() };
         let origin_before = {
             let r = inner.window_rect();
             (r[0], r[1])
         };
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let was_zoomed = unsafe { resize_hwnd_no_activate(inner.hwnd, |_| (370, 250)) };
         assert!(was_zoomed);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe {
             assert_ne!(IsWindowVisible(inner.hwnd), 0);
             assert_eq!(IsZoomed(inner.hwnd), 0);
@@ -716,12 +734,15 @@ mod zoomed_hwnd_tests {
     fn visible_active_maximized_resize_and_placement_unmaximize_atomically() {
         // 1. `set_hwnd_outer_frame` cleanly unmaximizes and places directly at target rect.
         let win = ObservedHwnd::visible_active_maximized();
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let active_before = unsafe { GetActiveWindow() };
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let (_, was_zoomed) = unsafe {
             set_hwnd_outer_frame(win.hwnd, (160.0, 120.0), (400.0, 280.0), 1.0)
         }
         .expect("set_hwnd_outer_frame succeeded");
         assert!(was_zoomed);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe {
             assert_ne!(IsWindowVisible(win.hwnd), 0, "active window stays visible");
             assert_eq!(IsZoomed(win.hwnd), 0, "WS_MAXIMIZE must be cleared");
@@ -735,7 +756,9 @@ mod zoomed_hwnd_tests {
 
         // 2. `apply_hwnd_frame` cleanly unmaximizes and places directly at target rect.
         let framed = ObservedHwnd::visible_active_maximized();
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let active_before = unsafe { GetActiveWindow() };
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let (plan, was_zoomed) = unsafe {
             apply_hwnd_frame(
                 framed.hwnd,
@@ -750,6 +773,7 @@ mod zoomed_hwnd_tests {
         }
         .expect("apply_hwnd_frame succeeded");
         assert!(was_zoomed);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe {
             assert_ne!(IsWindowVisible(framed.hwnd), 0);
             assert_eq!(IsZoomed(framed.hwnd), 0);
@@ -761,13 +785,16 @@ mod zoomed_hwnd_tests {
 
         // 3. `resize_hwnd_no_activate` cleanly unmaximizes and resizes in place.
         let inner = ObservedHwnd::visible_active_maximized();
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let active_before = unsafe { GetActiveWindow() };
         let origin_before = {
             let r = inner.window_rect();
             (r[0], r[1])
         };
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         let was_zoomed = unsafe { resize_hwnd_no_activate(inner.hwnd, |_| (390, 270)) };
         assert!(was_zoomed);
+        // SAFETY: Win32 HWND query/mutation on a live test window owned by this thread.
         unsafe {
             assert_ne!(IsWindowVisible(inner.hwnd), 0);
             assert_eq!(IsZoomed(inner.hwnd), 0);

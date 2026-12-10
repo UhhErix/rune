@@ -149,11 +149,8 @@ mod live_hwnd_tests {
             let data = (&*probe as *const Probe) as usize;
             // SAFETY: `hwnd` is a live window owned by this thread and `probe` outlives the
             // subclass because `Drop` removes the subclass before `probe` drops.
-            assert_ne!(
-                unsafe { SetWindowSubclass(hwnd, Some(probe_subclass), PROBE_SUBCLASS_ID, data) },
-                0,
-                "SetWindowSubclass failed",
-            );
+            let ok = unsafe { SetWindowSubclass(hwnd, Some(probe_subclass), PROBE_SUBCLASS_ID, data) };
+            assert_ne!(ok, 0, "SetWindowSubclass failed");
             Self { hwnd, probe }
         }
 

@@ -502,7 +502,7 @@ mod win32 {
             }
         }
 
-        fn reachable<'a>(nodes: &'a HashMap<AkId, AkNode>, root: AkId) -> Vec<(AkId, &'a AkNode)> {
+        fn reachable(nodes: &HashMap<AkId, AkNode>, root: AkId) -> Vec<(AkId, &AkNode)> {
             let mut out = Vec::new();
             let mut stack = vec![root];
             while let Some(id) = stack.pop() {

@@ -394,9 +394,7 @@ fn run_menu_request<T>(
     }
 
     let mut phase = context.menu_phase.get();
-    let Some(resolved_anchor) = phase.begin_tracking() else {
-        return None;
-    };
+    let resolved_anchor = phase.begin_tracking()?;
     context.menu_phase.set(phase);
 
     let picked = track(&menu, resolved_anchor);

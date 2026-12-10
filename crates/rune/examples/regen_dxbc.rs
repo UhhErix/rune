@@ -72,8 +72,8 @@ fn main() {
          // it also writes the pinned fragments and their hashes (dxbc_pinned_hash.rs), which nothing else updates.\n\
          pub const UBER_DXBC_WGSL_BLAKE3: &str = \"{wgsl}\";\n\
          pub const UBER_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
-         #[cfg(any(test, feature = "test-hooks"))]\npub const UBER_DXBC_HLSL_BLAKE3: &str = \"{hlsl}\";\n\
-         #[cfg(any(test, feature = "test-hooks"))]\npub const UBER_DXBC_DUAL_HLSL_BLAKE3: &str = \"{dual}\";\n")).unwrap();
+         #[cfg(any(test, feature = \"test-hooks\"))]\npub const UBER_DXBC_HLSL_BLAKE3: &str = \"{hlsl}\";\n\
+         #[cfg(any(test, feature = \"test-hooks\"))]\npub const UBER_DXBC_DUAL_HLSL_BLAKE3: &str = \"{dual}\";\n")).unwrap();
     // What each pinned fragment was compiled from, and the bytes it was compiled beside: render/dxbc.rs uses one only
     // while build.rs finds the same WGSL hash and the same two files (`PINNED_FRESH`).
     let pinned_wgsl: Vec<String> = pinned_logged.iter()

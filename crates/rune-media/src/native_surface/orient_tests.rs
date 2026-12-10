@@ -241,7 +241,7 @@ fn image_rect_places_upright_size_when_orient_swaps() {
         [0.0, -80.0, 160.0, 320.0],
     );
     // Unscaled placement uses upright texel dimensions directly.
-    let unscaled = SurfacePlace { anchor: [Align::Start; 2], unscaled: true };
+    let unscaled = SurfacePlace::anchored(Align::Start, Align::Start).with_unscaled(true);
     assert_eq!(
         image_rect([0.0, 0.0, 200.0, 200.0], upright, SurfaceFit::Fit, unscaled),
         [0.0, 0.0, 80.0, 160.0],

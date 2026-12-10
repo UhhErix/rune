@@ -225,7 +225,7 @@ impl<S: 'static> Lightbox<S> {
                 .border(1.0, self.border_color)
                 .justify_center()
                 .items_center()
-                .child(text(caption).font(control_font.clone()).color(fg))
+                .child(text(caption).font(control_font).color(fg))
         };
 
         let mut top_bar = row()
@@ -248,7 +248,7 @@ impl<S: 'static> Lightbox<S> {
                     .items_center()
                     .child(
                         text(format!("{} / {}", idx + 1, count))
-                            .font(control_font.clone())
+                            .font(control_font)
                             .color(self.text_color),
                     ),
             );

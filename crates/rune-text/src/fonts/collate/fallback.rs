@@ -42,6 +42,7 @@ pub(super) fn cmp_digits(a: &str, b: &str) -> Ordering {
 
 /// Returns whether a BCP 47 tag uses Turkish/Azerbaijani dotted/dotless `I` case rules.
 #[cfg(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(super) fn uses_turkish_case(tag: Option<&str>) -> bool {
     Lang::from_tag(tag) == Lang::Turkish
 }

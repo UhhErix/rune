@@ -80,9 +80,7 @@ impl PointerDrag {
         accepted: bool,
     ) -> Option<String> {
         let Self::Dragging(d) = self else { return None };
-        let Some(((path, a), _)) = d.hovered.as_ref() else {
-            return None;
-        };
+        let ((path, a), _) = d.hovered.as_ref()?;
         if *a != accepted {
             return None;
         }

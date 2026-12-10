@@ -78,7 +78,7 @@ impl LayoutIds {
                 if !at_cap {
                     vac.insert(id);
                 } else {
-                    drop(vac);
+                    let _ = vac;
                     // The ids that have gone the longest without a build go first.
                     let mut ids: Vec<LayoutId> = self.by_address.values().copied().collect();
                     ids.sort_unstable();

@@ -282,12 +282,10 @@ mod windows_fence_tests {
         // SAFETY: null and INVALID_HANDLE_VALUE are explicitly validated and rejected.
         assert!(unsafe { ProducerFence::from_d3d12_raw_handle(std::ptr::null_mut(), 1) }.is_err());
         // SAFETY: as above.
-        assert!(
-            unsafe {
-                ProducerFence::from_d3d12_raw_handle((-1_isize) as *mut std::ffi::c_void, 1)
-            }
-            .is_err()
-        );
+        let invalid = unsafe {
+            ProducerFence::from_d3d12_raw_handle((-1_isize) as *mut std::ffi::c_void, 1)
+        };
+        assert!(invalid.is_err());
 
         let named = ProducerFence::from_d3d12_named_fence("Local\\rune-fence-test", 42)
             .unwrap()

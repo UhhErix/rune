@@ -378,9 +378,7 @@ fn refresh_fn() -> Option<unsafe extern "system" fn()> {
         unsafe {
             let module = super::load_system_dll("uxtheme.dll");
             if module.is_null() { return None; }
-            let Some(f) = GetProcAddress(module, 104 as *const u8) else {
-                return None;
-            };
+            let f = GetProcAddress(module, 104 as *const u8)?;
             Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(f))
         }
     })

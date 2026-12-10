@@ -204,7 +204,7 @@ pub(crate) fn to_json(draws: &[WebImageDraw]) -> String {
         }
         let pos = css_position(d.anchor);
         if pos != "50% 50%" {
-            obj.insert("p".into(), Value::String(pos.into()));
+            obj.insert("p".into(), Value::String(pos));
         }
         if d.nearest {
             obj.insert("n".into(), Value::Bool(true));

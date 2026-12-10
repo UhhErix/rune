@@ -134,6 +134,7 @@ struct MockHelper {
 }
 
 impl MockHelper {
+    #[allow(clippy::new_ret_no_self)]
     fn new(calls: Rc<RefCell<Vec<HelperCall>>>) -> IDropTargetHelper {
         Self { calls, data: RefCell::new(None) }.into()
     }

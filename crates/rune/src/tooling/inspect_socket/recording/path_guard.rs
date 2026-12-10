@@ -444,6 +444,7 @@ fn check_output_target_inner(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn check_output_target_with_roots_for_test(
     path: &Path,
     method: &str,

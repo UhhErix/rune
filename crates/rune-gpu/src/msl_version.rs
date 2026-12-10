@@ -124,6 +124,7 @@ pub(crate) struct CompileAttemptError {
 }
 
 /// Outcome of a single MSL version attempt inside [`compile_with_fallback`].
+#[allow(clippy::box_collection)]
 pub(crate) enum AttemptError {
     /// Naga failed to translate WGSL for this MSL version (for example, a shader feature requires
     /// a newer language standard). Stops downgrading immediately.

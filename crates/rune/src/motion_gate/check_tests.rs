@@ -626,7 +626,9 @@ fn assert_invariant_emits_coalesced_finding_on_failure_and_nothing_when_ok() {
         s.scrolled = [0.0, if *k < 20 { 4.0 * (*k as f32) } else { 80.0 + 160.0 }];
     }
     assert!(!kinds(&rebase).contains(&"reversal"), "{:?}", check(&rebase));
+}
 
+#[test]
 fn a_long_matched_flight_from_rest_pairs_and_a_hard_turn_across_it_is_jerk() {
     let flight = |from: [f32; 4], to: [f32; 4], start: usize| -> Vec<(usize, [f32; 4], f32)> {
         (0..30).map(|j| {

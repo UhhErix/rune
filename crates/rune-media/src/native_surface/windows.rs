@@ -6,7 +6,7 @@
 //! - a shared `ID3D11Texture2D` ([`SharedTexture::from_d3d11_texture`]) or `ID3D12Resource`
 //!   ([`SharedTexture::from_d3d12_resource`]), including indexed slices of texture arrays, or
 //! - a non-shared D3D11 decoder texture array copied on the GPU through [`D3d11FrameBridge`],
-//! on the adapter from [`adapter_luid`].
+//!   on the adapter from [`adapter_luid`].
 //!
 //! Rune copies a pushed frame into a pooled texture of its own the first time it draws it, so the
 //! shared texture is read once, in one short submission. When the frame names a release fence or

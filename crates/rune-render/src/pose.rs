@@ -407,10 +407,7 @@ impl Renderer {
         if !self.can_execute_pose_plan(&plan) {
             return None;
         }
-        let proj_buf = match self.pose.as_deref() {
-            Some(pose) => pose.projection_buf.clone(),
-            None => return None,
-        };
+        let proj_buf = self.pose.as_deref()?.projection_buf.clone();
         let proj_bytes: [u8; 16] = bytemuck::cast(plan.projection);
         // Record the 16-byte pose projection uniform write plus any changed bounded chrome slots
         // directly into this frame's encoder ahead of the render pass (0 child-instance uploads).

@@ -19,6 +19,7 @@ pub(crate) use path_guard::{
     ffmpeg_local_output_arg, validate_output_path, validate_recording_path,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(target_os = "windows", allow(unused_imports))]
 pub(crate) use path_guard::{
     PrivateStagingDir, check_output_target, check_output_target_with_roots_for_test,
     open_new_guarded_file, prepare_guarded_output_path,

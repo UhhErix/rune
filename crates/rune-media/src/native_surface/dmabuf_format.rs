@@ -87,6 +87,7 @@ pub(crate) enum VkFormatTag {
     G10X6B10X6R10X62Plane420Unorm3Pack16 = 6,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl VkFormatTag {
     pub(crate) const ALL: [Self; 7] = [
         Self::B8G8R8A8Unorm,

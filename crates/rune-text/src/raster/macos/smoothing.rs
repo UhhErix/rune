@@ -228,7 +228,7 @@ impl Smoothing {
                 if !at_cap {
                     *vac.insert(m)
                 } else {
-                    drop(vac);
+                    let _ = vac;
                     self.metrics.clear();
                     self.metrics.insert(key, m);
                     m
