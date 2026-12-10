@@ -95,7 +95,7 @@ pub struct OutlineStore {
     glyphs: HashMap<Key, Option<Glyph>, std::hash::BuildHasherDefault<rune_motion::Fx>>,
     /// Number of `None` entries currently cached in `glyphs`.
     empty_glyphs: usize,
-    hints: HashMap<[u32; 11], u32>,
+    hints: rune_core::HashMap<[u32; 11], u32>,
     /// Texel span `[start, end)` changed since the last upload.
     dirty_texels: Option<(usize, usize)>,
     /// A record didn't fit: start again at the next frame.
@@ -520,7 +520,20 @@ impl OutlineStore {
     /// Releases every outline record and frees its backing storage, keeping the renderer's
     /// [`Support`] and row limit.
     pub(crate) fn release(&mut self) {
-        self.backing = OutlineBacking::Cpu;
+        self.release_inner(true);
+    }
+
+    /// Like [`Self::release`], preserving [`OutlineBacking`] and the compiled design-space
+    /// diagram LRU so live GPU windows purge stale-scale records without falling back to flat CPU
+    /// texel retention.
+    pub(crate) fn release_keeping_backing(&mut self) {
+        self.release_inner(false);
+    }
+
+    fn release_inner(&mut self, reset_backing: bool) {
+        if reset_backing {
+            self.backing = OutlineBacking::Cpu;
+        }
         self.texels = Vec::new();
         self.texel_base = 0;
         self.used = 0;
@@ -531,7 +544,11 @@ impl OutlineStore {
         self.full = false;
         self.generation = self.generation.wrapping_add(1);
         self.diagram_texels_used = 0;
-        self.diagrams.release();
+        if reset_backing {
+            self.diagrams.release();
+        } else {
+            self.diagrams.clear_residents();
+        }
         self.sync_gauge();
     }
 

@@ -26,9 +26,14 @@ pub(crate) mod rich;
 pub(crate) mod run;
 mod shape;
 pub(crate) mod shape_styles;
+pub(crate) mod shaper_gauge;
+#[cfg(test)]
+mod shaper_tests;
 pub(crate) mod span;
 #[cfg(test)]
 mod span_style_tests;
 pub(crate) mod span_map;
 pub(crate) mod tabular;
+#[cfg(test)]
+mod trak_span_spacing_tests;
 pub(crate) mod underline;

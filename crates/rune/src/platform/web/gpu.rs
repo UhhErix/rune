@@ -447,9 +447,10 @@ pub(super) fn prepare_gpu_frame(
     let in_place = !images_changed && !compositor_draws_own;
     #[cfg(feature = "web-video")]
     let in_place = in_place && rt.surfaces.is_empty();
+    let fade_stops = rt.fade_stops();
     let cycle_ok = tick
         && in_place
-        && side.damage.can_patch_loop(side.renderer.last_instances(), &rt.instances, &slots, size, rt.clear_color(), swap, atlas).is_ok();
+        && side.damage.can_patch_loop(side.renderer.last_instances(), &rt.instances, &slots, size, rt.clear_color(), swap, atlas, fade_stops).is_ok();
     let armed_cycle = cycle_ok
         && side.renderer.arm_cycle(
             &side.gpu.device,
@@ -474,7 +475,7 @@ pub(super) fn prepare_gpu_frame(
         }).collect();
         (Some(rects), None)
     } else {
-        match side.damage.plan(side.renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, in_place) {
+        match side.damage.plan(side.renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, in_place) {
             crate::window::damage::Plan::All(why) => {
                 let reason = if images_changed {
                     "image"
@@ -500,7 +501,7 @@ pub(super) fn prepare_gpu_frame(
             }
         }
     };
-    side.renderer.next_instances(paint, armed_cycle.then_some(slots), &rt.instances);
+    side.renderer.next_instances_with_prefix(paint, armed_cycle.then_some(slots), rt.upload_prefix_proof(armed_cycle), &rt.instances);
     let encoder = side.gpu.device.create_command_encoder(&Default::default());
     PreparedGpu { frame, encoder, size, armed_cycle, part, whole_why, readback, copy: None, capture: None }
 }

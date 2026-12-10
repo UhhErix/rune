@@ -113,7 +113,7 @@ pub(in super::super) fn mark_built<'a>(
                 );
                 return;
             }
-            if seen.insert(Arc::as_ptr(&ib.raw) as usize) {
+            if seen.insert(Arc::as_ptr(&ib.raw).addr()) {
                 deps.push(ib.raw.clone());
             }
         }
@@ -352,7 +352,7 @@ fn prepare_tlas_entry(
         if br.device_id != device_id || !br.is_valid() {
             return Err(format!("{}: TLAS references an invalid or foreign-device BLAS ({})", raw.label, br.label));
         }
-        let ptr = Arc::as_ptr(br) as usize;
+        let ptr = Arc::as_ptr(br).addr();
         if !building_blases.contains(&ptr) && !br.state.lock().built {
             return Err(format!("{}: TLAS references unbuilt BLAS {}", raw.label, br.label));
         }
@@ -425,7 +425,7 @@ pub(in super::super) fn encode_build<'a>(
         for entry in &blas_list {
             match prepare_blas_entry(entry, device_id, &mut scratch_cursor) {
                 Ok(plan) => {
-                    building_blases.insert(Arc::as_ptr(&plan.blas) as usize);
+                    building_blases.insert(Arc::as_ptr(&plan.blas).addr());
                     blas_plans.push(plan);
                 }
                 Err(msg) => return Some((wgpu::ErrorFilter::Validation, msg)),
@@ -535,24 +535,28 @@ pub(in super::super) fn encode_build<'a>(
 
         rec.keep.push(scratch_keep);
         for plan in blas_plans {
-            {
+            let old_shape = {
                 let mut st = plan.blas.state.lock();
                 st.built = true;
                 st.generation = st.generation.wrapping_add(1);
-                st.last_shape = Some(plan.shape);
+                let old = st.last_shape.replace(plan.shape);
                 if !matches!(st.compact, CompactState::Compacted) {
                     st.compact = CompactState::Idle;
                 }
-            }
+                old
+            };
+            drop(old_shape);
             rec.keep.extend(plan.keep);
         }
         for plan in tlas_plans {
-            {
+            let (old_ids, old_deps) = {
                 let mut st = plan.tlas.state.lock();
                 st.built = true;
-                st.last_blas_ids = Some(plan.blas_ids);
-                st.dependencies = plan.dependencies;
-            }
+                let old_ids = st.last_blas_ids.replace(plan.blas_ids);
+                let old_deps = std::mem::replace(&mut st.dependencies, plan.dependencies);
+                (old_ids, old_deps)
+            };
+            drop((old_ids, old_deps));
             rec.keep.extend(plan.keep);
         }
         None

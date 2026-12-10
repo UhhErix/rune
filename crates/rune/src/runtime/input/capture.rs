@@ -421,6 +421,8 @@ pub(in crate::runtime) struct PointerState {
     pub(super) pointer_lock: super::pointer_lock::PointerLock,
     /// Locked owners for phased magnify, rotate, and touch-wheel gestures (`runtime/input/gesture.rs`).
     pub(super) gesture_owners: GestureOwners,
+    /// Active composable `GestureArena` hit-chain session (`runtime/input/arena/dispatch.rs`).
+    pub(super) gesture_arena: super::arena::GestureArenaState,
     /// Path of the topmost live hover hit (`top_hover_hit`), held across `HoverHold`.
     pub(in crate::runtime) hover_hit: Option<String>,
     /// Marked when pointer/capture/hover state mutates before `update_interaction` runs.
@@ -482,6 +484,7 @@ impl PointerState {
             other_buttons_down: Vec::new(),
             pointer_lock: super::pointer_lock::PointerLock::new(),
             gesture_owners: GestureOwners::default(),
+            gesture_arena: super::arena::GestureArenaState::default(),
             hover_hit: None,
             hover_dirty: true,
             last_interaction: None,
@@ -572,12 +575,15 @@ impl PointerState {
     /// waits for the release.
     #[inline]
     pub(in crate::runtime) fn captured(&self) -> bool {
-        self.press.is_held() || self.secondary.is_captured() || self.tint.path().is_some() || self.app_drag.owns_active() || self.dnd.is_dragging() || self.long_press.has_active_drag()
+        self.press.is_held() || self.secondary.is_captured() || self.tint.path().is_some() || self.app_drag.owns_active() || self.dnd.is_dragging() || self.long_press.has_active_drag() || self.gesture_arena.has_mouse_contact()
     }
 
     #[inline]
     pub(in crate::runtime) fn captured_path(&self) -> Option<&str> {
-        self.press.path().or(self.secondary.path())
+        self.press
+            .path()
+            .or_else(|| self.long_press.active_drag_path())
+            .or_else(|| self.secondary.path())
     }
 
     #[inline]
@@ -619,6 +625,7 @@ impl PointerState {
         if let Some((x, y)) = self.pos { self.pos = Some((x - dx, y - dy)); }
         if let Some(held) = self.press.held_mut() { held.at = (held.at.0 - dx, held.at.1 - dy); }
         self.long_press.window_moved(dx, dy);
+        self.gesture_arena.window_moved(dx, dy);
         if let Secondary::DismissRepost { down, .. } = &mut self.secondary { *down = (down.0 - dx, down.1 - dy); }
         self.hover_dirty = true;
     }
@@ -716,14 +723,23 @@ impl PointerState {
         self.drag_gone.clear();
     }
 
-    /// Follows a held press whose path shifted across an unkeyed ancestor's sibling change.
+    /// Follows a held press or active `on_long_press_drag` whose path shifted across an unkeyed
+    /// ancestor's sibling change.
     pub(in crate::runtime) fn rebind_press_path(&mut self, next: &str) {
-        let Some(held) = self.press.held_mut() else { return };
-        let old = std::mem::replace(&mut held.path, next.to_owned());
-        self.press_repeat.rebind(&old, next);
-        self.app_drag.rebind_path(&old, next);
-        self.long_press.rebind_path(&old, next);
-        self.hover_dirty = true;
+        if let Some(held) = self.press.held_mut() {
+            let old = std::mem::replace(&mut held.path, next.to_owned());
+            self.press_repeat.rebind(&old, next);
+            self.app_drag.rebind_path(&old, next);
+            self.long_press.rebind_path(&old, next);
+            self.gesture_arena.rebind_path(&old, next);
+            self.hover_dirty = true;
+            return;
+        }
+        if let Some(old) = self.long_press.active_drag_path().map(str::to_owned) {
+            self.long_press.rebind_path(&old, next);
+            self.gesture_arena.rebind_path(&old, next);
+            self.hover_dirty = true;
+        }
     }
 
     #[inline]
@@ -759,6 +775,7 @@ impl PointerState {
         self.press_clicks.clear();
         self.pointer_lock.step(super::pointer_lock::LockEvent::Released);
         self.gesture_owners.clear();
+        self.gesture_arena.clear();
         self.touch.clear_edge_state();
         self.touch.raw.clear();
         self.long_press.clear();

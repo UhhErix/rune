@@ -2,7 +2,9 @@
 //! idle metering and rewind recording.
 use super::*;
 
+pub(super) mod completion;
 pub(super) mod content_slide;
+pub(super) mod flight_clip;
 pub(super) mod flights;
 pub(super) mod launches;
 pub(super) mod fold_hold;
@@ -21,6 +23,8 @@ pub(super) mod timer_wake;
 pub(super) mod tracks;
 pub(super) mod unseen_presence;
 
+#[cfg(test)]
+mod completion_tests;
 #[cfg(test)]
 mod rest_within_tests;
 #[cfg(test)]

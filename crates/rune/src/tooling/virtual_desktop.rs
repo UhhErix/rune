@@ -300,10 +300,12 @@ impl Desk {
 
     /// Pointer input at `at` in output points: to the window a press captured, else the one under it.
     fn pointer_input(&mut self, kind: &Kind, at: (f32, f32)) {
-        let captured = match self.pointer {
-            Pointer::Pressed(i) if matches!(kind, Kind::Move) || kind.is_up() => Some(i),
-            _ => None,
-        };
+        if matches!(kind, Kind::PointerLeave) {
+            if let Some(h) = self.pointer.window() { self.members[h].leave(); }
+            if !matches!(self.pointer, Pointer::Pressed(_)) { self.pointer = Pointer::Out; }
+            return;
+        }
+        let captured = match self.pointer { Pointer::Pressed(i) if matches!(kind, Kind::Move) || kind.is_up() => Some(i), _ => None };
         let target = captured.or_else(|| self.hit(at));
         if (matches!(kind, Kind::Move) || kind.is_down()) && self.pointer.window() != target && captured.is_none() {
             if let Some(h) = self.pointer.window() { self.members[h].leave(); }
@@ -319,10 +321,7 @@ impl Desk {
             }
         }
         if kind.is_up() && let Pointer::Pressed(i) = self.pointer { self.pointer = Pointer::Over(i); }
-        if let Some(i) = target {
-            let (ox, oy) = self.origin_pt(i);
-            self.members[i].input(kind, (at.0 - ox, at.1 - oy));
-        }
+        if let Some(i) = target { let (ox, oy) = self.origin_pt(i); self.members[i].input(kind, (at.0 - ox, at.1 - oy)); }
     }
 
     /// A script's file drag goes to the window under it, whether or not that window is key; a
@@ -470,7 +469,8 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let comp = Composite::try_new(&gpu, &backdrop, (wp, hp)).map_err(StartError::Headless)?;
     let mut writer = crate::tooling::record::Writer::new((wp, hp));
     if let Some(path) = &args.video {
-        writer.video(path, args.video_rate(), args.seekable).map_err(StartError::Headless)?;
+        let cfg = crate::tooling::record::VideoConfig::from_args(&args, false, crate::native_surface::ColorInfo::default());
+        writer.video(path, args.video_rate(), &cfg).map_err(StartError::Headless)?;
     }
     let target = Target::new(&gpu.device, wp, hp);
     let mut readback = crate::tooling::record::Readback::with_format(&gpu.device, wp, hp, OFFSCREEN_FORMAT_LINEAR, true, crate::tooling::record::DEPTH);

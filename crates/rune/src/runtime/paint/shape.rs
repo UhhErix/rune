@@ -338,12 +338,71 @@ fn ready_triangles(
     (tris, fills)
 }
 
+const MAX_RETAINED_SOLID_VERTS: usize = 2048;
+
+thread_local! {
+    static SOLID_VERTS_SCRATCH: std::cell::RefCell<Vec<[f32; 2]>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_solid_verts_scratch<R>(f: impl FnOnce(&mut Vec<[f32; 2]>) -> R) -> R {
+    struct ScratchGuard<'a>(std::cell::RefMut<'a, Vec<[f32; 2]>>);
+    impl Drop for ScratchGuard<'_> {
+        fn drop(&mut self) {
+            self.0.clear();
+            if self.0.capacity() > MAX_RETAINED_SOLID_VERTS {
+                *self.0 = Vec::new();
+            }
+        }
+    }
+    SOLID_VERTS_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(guard) => {
+            let mut scoped = ScratchGuard(guard);
+            f(&mut scoped.0)
+        }
+        Err(_) => f(&mut Vec::new()),
+    })
+}
+
 /// Signed orientation matching the shader's canonicalized `owns` edge test.
 #[inline]
 fn owns_side(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
     let swap = a[0] > b[0] || (a[0] == b[0] && a[1] > b[1]);
     let (lo, hi) = if swap { (b, a) } else { (a, b) };
     (hi[0] - lo[0]) * (c[1] - lo[1]) - (hi[1] - lo[1]) * (c[0] - lo[0])
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn emit_solid_tri(
+    out: &mut Vec<Instance>,
+    a: [f32; 2],
+    b: [f32; 2],
+    c: [f32; 2],
+    mask: u32,
+    ti: usize,
+    fill: &impl Fn(usize) -> [f32; 4],
+    clip: [f32; 4],
+    packed_fade: [u32; 4],
+) {
+    let nz = |s: f32| s.is_finite() && s != 0.0;
+    // In `owns`, `side == 0.0` takes the `v < 0.0` branch, so a collinear triangle whose
+    // edges are all hard (`mask == 0`) would fill the half-plane inside its 1 px padded quad.
+    if mask == 0 && !(nz(owns_side(a, b, c)) && nz(owns_side(b, c, a)) && nz(owns_side(c, a, b))) {
+        return;
+    }
+    let (x0, y0) = (a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]));
+    let (x1, y1) = (a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]));
+    out.push(Instance {
+        rect: [x0, y0, x1 - x0, y1 - y0],
+        radii: [a[0], a[1], b[0], b[1]],
+        fill: fill(ti),
+        border: [0.0; 4],
+        params: [mask as f32, KIND_TRIANGLE, 0.0, 1.0],
+        uv: [c[0], c[1], 0.0, 0.0],
+        clip,
+        fade: packed_fade,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -357,27 +416,36 @@ fn push_triangles(
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    let nz = |s: f32| s.is_finite() && s != 0.0;
-    for (ti, &([ia, ib, ic], aa)) in tris.iter().enumerate() {
-        let (a, b, c) = (at(verts[ia]), at(verts[ib]), at(verts[ic]));
-        let mask = if anti_alias { aa } else { 0 };
-        // In `owns`, `side == 0.0` takes the `v < 0.0` branch, so a collinear triangle whose
-        // edges are all hard (`mask == 0`) would fill the half-plane inside its 1 px padded quad.
-        if mask == 0 && !(nz(owns_side(a, b, c)) && nz(owns_side(b, c, a)) && nz(owns_side(c, a, b))) {
-            continue;
-        }
-        let (x0, y0) = (a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]));
-        let (x1, y1) = (a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]));
-        out.push(Instance {
-            rect: [x0, y0, x1 - x0, y1 - y0],
-            radii: [a[0], a[1], b[0], b[1]],
-            fill: fill(ti),
-            border: [0.0; 4],
-            params: [mask as f32, KIND_TRIANGLE, 0.0, 1.0],
-            uv: [c[0], c[1], 0.0, 0.0],
-            clip,
-            fade: crate::render::pack_fade(fade, clip, clip),
+    if tris.is_empty() {
+        return;
+    }
+    let packed_fade = crate::render::pack_fade(fade, clip, clip);
+    let aa_mask = if anti_alias { u32::MAX } else { 0 };
+    // Pre-transform shared vertices once when reuse beats scratch setup (`3 * tris > verts + 4`);
+    // single ears, small quads, and non-shared `Op::Tris` stay direct.
+    if tris.len().saturating_mul(3) > verts.len().saturating_add(4) {
+        with_solid_verts_scratch(|pts| {
+            pts.clear();
+            pts.reserve(verts.len());
+            pts.extend(verts.iter().map(|&p| at(p)));
+            for (ti, &([ia, ib, ic], aa)) in tris.iter().enumerate() {
+                emit_solid_tri(out, pts[ia], pts[ib], pts[ic], aa & aa_mask, ti, &fill, clip, packed_fade);
+            }
         });
+    } else {
+        for (ti, &([ia, ib, ic], aa)) in tris.iter().enumerate() {
+            emit_solid_tri(
+                out,
+                at(verts[ia]),
+                at(verts[ib]),
+                at(verts[ic]),
+                aa & aa_mask,
+                ti,
+                &fill,
+                clip,
+                packed_fade,
+            );
+        }
     }
 }
 
@@ -536,16 +604,20 @@ fn push_stroke_segments(
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    if !hw.is_finite() || hw <= 0.0 {
+    if !hw.is_finite() || hw <= 0.0 || points.is_empty() {
+        return;
+    }
+    let n = points.len();
+    let count = if closed { n } else { n - 1 };
+    if count == 0 {
         return;
     }
     let raw_pad = hw.max(0.5) + 1.0;
     let pad = if quantize && raw_pad < 131_072.0 { (raw_pad * 64.0).ceil() / 64.0 } else { raw_pad };
-    let n = points.len();
-    let count = if closed { n } else { n - 1 };
     let cap_flag = if round { 1.0 } else { 0.0 };
-    for i in 0..count {
-        let (a, b) = (at(points[i]), at(points[(i + 1) % n]));
+    let packed_fade = crate::render::pack_fade(fade, clip, clip);
+    out.reserve(count);
+    let mut push = |a: [f32; 2], b: [f32; 2]| {
         let (x0, y0) = (a[0].min(b[0]) - pad, a[1].min(b[1]) - pad);
         out.push(Instance {
             rect: [x0, y0, a[0].max(b[0]) + pad - x0, a[1].max(b[1]) + pad - y0],
@@ -555,8 +627,18 @@ fn push_stroke_segments(
             params: [hw, KIND_SEGMENT, cap_flag, 1.0],
             uv: [0.0; 4],
             clip,
-            fade: crate::render::pack_fade(fade, clip, clip),
+            fade: packed_fade,
         });
+    };
+    let first = at(points[0]);
+    let mut prev = first;
+    for &point in &points[1..] {
+        let next = at(point);
+        push(prev, next);
+        prev = next;
+    }
+    if closed {
+        push(prev, first);
     }
 }
 
@@ -633,6 +715,12 @@ mod rev_tests;
 #[path = "shape_live_tests.rs"]
 mod live_tests;
 #[cfg(test)]
+#[path = "shape_active_splice_tests.rs"]
+mod active_splice_tests;
+#[cfg(test)]
+#[path = "shape_active_splice_isolation_tests.rs"]
+mod active_splice_isolation_tests;
+#[cfg(test)]
 #[path = "shape/diagram_tests.rs"]
 mod diagram_tests;
 #[cfg(test)]
@@ -641,3 +729,6 @@ mod rotate_box_tests;
 #[cfg(test)]
 #[path = "shape/stroke_tests.rs"]
 mod stroke_tests;
+#[cfg(test)]
+#[path = "shape/fill_parity_tests.rs"]
+mod fill_parity_tests;

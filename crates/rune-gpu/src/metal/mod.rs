@@ -147,7 +147,7 @@ pub fn raw_device(device: &wgpu::Device) -> Option<&ProtocolObject<dyn MTLDevice
 /// Stable per-device identity for this backend's `MetalDevice` (address of its shared state
 /// `Arc<Shared>`), distinct per live device even when two devices wrap the same system `MTLDevice`.
 pub fn device_identity(device: &wgpu::Device) -> Option<usize> {
-    device.as_custom::<MetalDevice>().map(|d| std::sync::Arc::as_ptr(&d.shared) as usize)
+    device.as_custom::<MetalDevice>().map(|d| std::sync::Arc::as_ptr(&d.shared).addr())
 }
 
 /// Before the passes `encoder` records next, the GPU waits until `event` reaches `value`
@@ -293,6 +293,47 @@ pub fn edr_metadata_available() -> bool {
 /// fails [`EdrMetadata::validate`], or `CAEDRMetadata` is unavailable on the host OS/device.
 pub fn set_edr_metadata(surface: &wgpu::Surface<'_>, metadata: Option<EdrMetadata>) -> bool {
     surface::set_edr_metadata(surface, metadata.as_ref())
+}
+
+pub use crate::MetalTimeoutReason;
+
+/// Registers or clears a wake callback invoked off the main thread once a contended in-flight
+/// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+pub fn set_frame_slot_wake(
+    surface: &wgpu::Surface<'_>,
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> bool {
+    let Some(metal) = surface.as_custom::<surface::MetalSurface>() else {
+        return false;
+    };
+    metal.set_pace_wake(wake.map(submit::PaceWake::new));
+    true
+}
+
+/// Registers a ticketed wake callback whose active ticket is captured from `ticket` at arm time
+/// (`get_current_texture` backpressure) and passed directly to `wake` when the waiter fires.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+pub fn set_frame_slot_wake_ticketed(
+    surface: &wgpu::Surface<'_>,
+    ticket: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    wake: std::sync::Arc<dyn Fn(u64) + Send + Sync>,
+) -> bool {
+    let Some(metal) = surface.as_custom::<surface::MetalSurface>() else {
+        return false;
+    };
+    metal.set_pace_wake(Some(submit::PaceWake::ticketed(ticket, wake)));
+    true
+}
+
+/// Takes and clears the reason behind the most recent `Timeout` returned by `surface`'s
+/// `get_current_texture()`, returning `None` for non-native surfaces or non-timeout calls.
+pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {
+    surface
+        .as_custom::<surface::MetalSurface>()
+        .and_then(surface::MetalSurface::take_last_timeout_reason)
 }
 
 /// The CAMetalLayer a surface of this backend presents into.

@@ -202,7 +202,7 @@ impl RuntimeCore {
     /// Node `i` takes part in the text selection: `allowed`, or only behind an open menu (as
     /// `selection_live`), so a selection across a group's texts is drawn, read and copied whole.
     pub(crate) fn selection_allowed(&self, i: usize) -> bool {
-        self.allowed(i) || (!self.tree.nodes[i].inert && self.blocked_only_by_menu_modal(i))
+        self.allowed(i) || (self.tree.nodes.get(i).is_some_and(|n| !n.inert) && self.blocked_only_by_menu_modal(i))
     }
 
     pub(crate) fn virtual_list_allowed(&self, list_path: &str) -> bool {
@@ -524,6 +524,7 @@ impl RuntimeCore {
                 }
             }
         }
+        self.sync_frozen_selection();
         self.remember_pick();
     }
 
@@ -721,7 +722,7 @@ impl RuntimeCore {
     /// changed what it selected, or whose texts between its ends changed.
     pub(crate) fn prune_text_selection(&mut self) {
         if self.is_host_selection() { self.prune_host_selection(); return; }
-        if self.edit.selectable.phase.selection().is_none() { return; }
+        if self.edit.selectable.phase.selection().is_none() { self.sync_frozen_selection(); return; }
         let mut rebind = false;
         if self.selection_holder_end().is_none()
             && let Some(sel) = self.edit.selectable.phase.selection().filter(|s| s.anchor_end.is_none())
@@ -772,6 +773,7 @@ impl RuntimeCore {
             }
         }
         self.sync_selection_pins();
+        self.sync_frozen_selection();
     }
 
     /// Selects from the start of `first` to the end of `last` (mounted or offscreen).

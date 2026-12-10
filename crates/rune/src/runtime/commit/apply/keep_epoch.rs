@@ -20,6 +20,15 @@ fn opt_rc_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
 }
 
 #[inline]
+fn opt_rc_addr_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => std::ptr::addr_eq(Rc::as_ptr(x), Rc::as_ptr(y)),
+        _ => false,
+    }
+}
+
+#[inline]
 fn opt_box_eq<T: PartialEq>(a: &Option<Box<T>>, b: &Option<Box<T>>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -300,7 +309,7 @@ fn same_gestures(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, buttons } = &**y;
+            let crate::input::canvas_input::CanvasInput { wheel, magnify, rotate, smart_magnify, button, touch, gesture_arena, buttons } = &**y;
             x.buttons == *buttons
                 && x.wheel.is_some() == wheel.is_some()
                 && x.magnify.is_some() == magnify.is_some()
@@ -308,6 +317,7 @@ fn same_gestures(
                 && x.smart_magnify.is_some() == smart_magnify.is_some()
                 && x.button.is_some() == button.is_some()
                 && x.touch.is_some() == touch.is_some()
+                && x.gesture_arena.is_some() == gesture_arena.is_some()
         }
         _ => false,
     }
@@ -385,7 +395,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
         edge_drags, long_press, keymap, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
-        on_growth_settled, on_far_from_bottom, on_visible_rows, on_layout, on_screen_layout,
+        on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_layout, on_screen_layout,
         on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, reveal_caret, on_scroll_offset, selection_copy,
         selection_copy_html, virtual_document_copy, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
         #[cfg(debug_assertions)]
@@ -460,6 +470,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_at_bottom.is_some() == on_at_bottom.is_some()
         && a.on_scroll_snap.is_some() == on_scroll_snap.is_some()
         && a.on_growth_settled.is_some() == on_growth_settled.is_some()
+        && a.on_anim_complete.is_some() == on_anim_complete.is_some()
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,
             (Some((da, ba, _)), Some((db, bb, _))) => da.to_bits() == db.to_bits() && ba == bb,
@@ -513,7 +524,7 @@ fn same_node_rare(
         matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
         scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
-        help_cut_rest, help_delay, help_anchor, data, retained_layer,
+        help_cut_rest, help_delay, help_anchor, data, retained_layer, scroll_chrome,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -569,6 +580,7 @@ fn same_node_rare(
             (None, None) => true,
             _ => false,
         }
+        && opt_rc_addr_eq(&a.scroll_chrome, scroll_chrome)
 }
 
 fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCold>) -> bool {
@@ -607,7 +619,7 @@ fn same_node(
     let Node {
         id, path: _, key, text_node,
         handlers, cold, vis, hover_within, target: _, local, inset, motion,
-        taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags, inert, selection_off, flow,
+        taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags, hidden, inert, selection_off, flow,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
@@ -620,6 +632,7 @@ fn same_node(
         || old.role_tag != *role_tag
         || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
+        || old.hidden != *hidden
         || old.inert != *inert
         || old.selection_off != *selection_off
         || old.flow != *flow

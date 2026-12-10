@@ -128,7 +128,7 @@ fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect
         vis: old.vis.clone(), hover_within: None,
         target, local, inset: old.inset, motion: Spring::NONE, taffy: old.taffy, epoch: old.epoch,
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
-        vis_flags: old.vis_flags, inert: true, selection_off: true,
+        vis_flags: old.vis_flags, hidden: old.hidden, inert: true, selection_off: true,
         flow: old.flow,
     }
 }
@@ -235,10 +235,10 @@ impl RuntimeCore {
         let (empty_index, empty_committed, empty_lists) = (NodeIndex::default(), HashMap::default(), HashMap::default());
         let mut memo_ctx = memo_reuse::MemoFlattenCtx {
             old_nodes: &mut [], old_present_len: 0, old_node_index: &empty_index, old_cursor: 0,
-            committing: false, committed: &empty_committed, committed_lists: &empty_lists,
+            committing: false, committed: &empty_committed, committed_lists: &empty_lists, committed_siblings: None, retained: None,
             pending: Vec::new(), reused: Vec::new(),
             path_ids: &mut path_ids, next_id: &mut next_id,
-            foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false,
+            foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false, frozen_texts: None, frozen_applied: 0,
         };
         let (root_id, _) = flatten::flatten_with_buf(
             el,
@@ -538,7 +538,7 @@ impl RuntimeCore {
                     || (paint_own > 0.001 && paint_own < 1.0
                         && (next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i))
                             || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
-                            || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
+                            || (n.vis.layer_opacity < 1.0 && own_paints(n) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id)) >= 2))));
             let (mut clip, mut fade, mut fade_origin, mut rounded) =
                 (pinh.paint_clip, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);
 
@@ -558,12 +558,7 @@ impl RuntimeCore {
             let (anchor, anchor_to) = if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
             let blur = pcold.blur + p.blur * sc;
             let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
-            let shadow_margin = n.vis.shadows.iter().enumerate().fold(0.0f32, |acc, (k, sh)| {
-                if sh.inset { acc } else {
-                    let at = self.shadow_at(n.id, k, sh);
-                    acc.max((at.x.abs() + at.y.abs() + at.spread.max(0.0) + at.blur * 1.5) * sc * s)
-                }
-            });
+            let shadow_margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, sc * s);
             let filter_margin = blur * s * 3.0 + shadow_margin + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
 
             let mut raw_edges = p.rect.edges();
@@ -622,7 +617,7 @@ impl RuntimeCore {
 
             let layers::LayerScope {
                 o, skip_paint, in_cache, blur_hole, effect_emitted, glyphs_clear, hit_clip,
-                mut hit_fade, mut hit_origin, primitive_start, surface_start, ..
+                mut hit_fade, mut hit_origin, primitive_start, surface_start, layer_round, ..
             } = self.open_node_layers(layers::NodeLayers {
                 i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
@@ -638,13 +633,13 @@ impl RuntimeCore {
             let (faded_slot, text_start) = if painted {
                 self.paint_node_box(primitives::NodePaint {
                     i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact, raw_edges,
-                    shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc,
+                    shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
                     o: o * hairline_alpha, base_own: 1.0, hairline_alpha, effective_opacity, base_opacity: effective_opacity,
                     draw: p.draw, m, clip, hit_clip, fade, fade_origin, vp, pressed: 0.0, press_to: None,
                     loop_value: None, blur_hole, effect_emitted, cover: None,
                     scale_motion: ScaleMotion::Still, scale_lands_at_one: false, snap_rest: None, next, default_ring: None,
-                    primitive_start, mark: 0, isolate, in_cache, skip_paint, loop_vis: false,
-                    gliding: false, pos_gliding: false, unscaled, un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2],
+                    primitive_start, mark: 0, isolate, in_cache, skip_paint, in_open_layer: true, loop_vis: false,
+                    gliding: false, pos_gliding: false, unscaled, un_snapped_offset: self.tree.nodes[i].vis.offset != [0.0; 2] && !(unscaled && self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.no_offset_snap)),
                     turn_index, direct_shape_turn: None, caret: None, video_clock,
                     sel_ranges: &[], mark_ranges: &[],
                     video_signature: &mut video_signature, glyph_count: &mut glyph_count,
@@ -656,14 +651,15 @@ impl RuntimeCore {
                 instance.fade = if instance.clip == clip { packed_fade } else { crate::render::pack_fade(fade, fade_origin, instance.clip) };
             }
             self.clip_text_instances(i, text_start, (r, r_exact), sc, clip, fade, fade_origin);
-            if let Some((_, radii)) = rounded {
-                for (idx, instance) in self.instances[primitive_start..].iter_mut().enumerate() {
-                    if glyphs_clear && text_start.is_some_and(|ts| primitive_start + idx >= ts) && instance.clip != clip { continue; }
-                    instance.round_clip_corners(radii);
-                }
-                let packed = crate::render::pack_clip_radii(clip, radii);
-                for surface in &mut self.surfaces[surface_start..] { surface.fade[3] = packed; }
-            }
+            paint_content::clip::apply_node_rounded_clip(
+                &mut self.instances[primitive_start..],
+                &mut self.surfaces[surface_start..],
+                clip,
+                rounded,
+                layer_round,
+                glyphs_clear,
+                text_start.and_then(|ts| ts.checked_sub(primitive_start)),
+            );
             if let Some(at) = faded_slot {
                 for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; }
             }

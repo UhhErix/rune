@@ -14,6 +14,17 @@ impl AnimationStore {
         !self.active.is_empty()
     }
 
+    /// Shrinks overshot transient per-frame buffers without moving live track or lane indices.
+    /// Safe to call while tracks are actively animating (for example during a continuous loop).
+    pub(crate) fn shrink_transient(&mut self) {
+        shrink_vec(&mut self.touched, 64);
+        shrink_vec(&mut self.set_touched, 64);
+        shrink_vec(&mut self.starts, 64);
+        shrink_vec(&mut self.ticked_starts, 64);
+        self.events.shrink();
+        shrink_vec(&mut self.clock_free, 16);
+    }
+
     /// Compacts live tracks and lanes when idle (no active tracks) and capacity has grown far
     /// beyond live count. Returns `Some(remap)` mapping old track indices to new ones whenever
     /// any live track moved so `Scene` can rewrite its track handles.
@@ -119,13 +130,14 @@ impl AnimationStore {
             let old_l0 = self.t_lane0[old_t] as usize;
             let n = self.t_n[old_t] as usize;
             let new_l0 = l_target.len() as u32;
-            for l in old_l0..old_l0 + n {
-                l_target.push(self.l_target[l]);
-                l_origin.push(self.l_origin[l]);
-                l_value.push(self.l_value[l]);
-                l_vel.push(self.l_vel[l]);
-                l_layer.push(self.l_layer[l]);
-                l_curve.push(self.l_curve[l]);
+            let old_lanes = old_l0..old_l0 + n;
+            l_target.extend_from_slice(&self.l_target[old_lanes.clone()]);
+            l_origin.extend_from_slice(&self.l_origin[old_lanes.clone()]);
+            l_value.extend_from_slice(&self.l_value[old_lanes.clone()]);
+            l_vel.extend_from_slice(&self.l_vel[old_lanes.clone()]);
+            l_layer.extend_from_slice(&self.l_layer[old_lanes.clone()]);
+            l_curve.extend_from_slice(&self.l_curve[old_lanes.clone()]);
+            for l in old_lanes {
                 let mut m_head = NONE;
                 let mut m_tail = NONE;
                 let mut cur = self.l_more[l];

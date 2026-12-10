@@ -318,7 +318,7 @@ pub(crate) fn metal_drawable_outcome(presented_at: Option<Instant>) -> crate::Pr
 
 /// Converts a raw Metal `MTLDrawable.presentedTime` directly into [`crate::PresentedOutcome`]:
 /// positive timestamps become `Presented(Some(at))`, whereas `0.0` (skipped) becomes `Discarded`.
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn metal_presented_outcome(
     now: Instant,
     media_now: f64,
@@ -367,11 +367,13 @@ pub(crate) mod metal_log {
         /// True while completions should be buffered into `callback_presented` (either
         /// permanently for `App::on_frame_presented`, or temporarily for `Tx::after_presented`).
         callbacks: AtomicBool,
-        /// The newest drawable that reached the screen (`presentedTime > 0.0`).
+        /// The newest drawable that reached the screen with a positive `presentedTime`.
         on_screen: AtomicU64,
+        /// The newest drawable whose Metal presented handler ran (including `presentedTime == 0.0`).
+        landed: AtomicU64,
         /// The newest drawable Metal reported skipped (`presentedTime == 0.0`).
         skipped: AtomicU64,
-        /// Wake the main run loop when a drawable reaches the screen (`Shadow`).
+        /// Wake the main run loop when a drawable's presented handler runs (`Shadow`).
         watch: AtomicBool,
         /// Wake the main run loop when a drawable is reported skipped during launch
         /// (`LaunchDisplay`).
@@ -388,7 +390,7 @@ pub(crate) mod metal_log {
         /// A log recording for `--trace` (`traced`), `App::on_frame_presented` (`callbacks`),
         /// `Tx::after_presented` (toggled via [`set_after_presented_active`]), launch display
         /// tracking (`on_screen` / `skipped` / `frame.first.on_display`), and/or transparent
-        /// shadow resampling (`on_screen` / `watch`).
+        /// shadow resampling (`landed` / `watch`).
         pub(crate) fn new(traced: bool, callbacks: bool) -> Self {
             Log {
                 next: AtomicU64::new(0),
@@ -399,6 +401,7 @@ pub(crate) mod metal_log {
                 callbacks_permanent: callbacks,
                 callbacks: AtomicBool::new(callbacks),
                 on_screen: AtomicU64::new(0),
+                landed: AtomicU64::new(0),
                 skipped: AtomicU64::new(0),
                 watch: AtomicBool::new(false),
                 watch_skip: AtomicBool::new(false),
@@ -437,13 +440,14 @@ pub(crate) mod metal_log {
                 buf.entries.push_back((seq, at));
                 wake |= buf.watch;
             }
+            self.landed.fetch_max(seq, Ordering::AcqRel);
+            wake |= self.watch.load(Ordering::Acquire);
             if at.is_finite() && at > 0.0 {
                 crate::marks::on_display(|| {
                     let (now, media_now) = clock();
                     instant_at(now, media_now, at)
                 });
                 self.on_screen.fetch_max(seq, Ordering::AcqRel);
-                wake |= self.watch.load(Ordering::Acquire);
             } else {
                 self.skipped.fetch_max(seq, Ordering::AcqRel);
                 wake |= self.watch_skip.load(Ordering::Acquire);
@@ -540,14 +544,17 @@ pub(crate) mod metal_log {
         #[cfg(target_os = "macos")]
         pub(crate) fn last_acquired(&self) -> u64 { self.next.load(Ordering::Acquire) }
 
-        /// The newest drawable Metal reported on screen (0 before the first).
+        /// The newest drawable Metal reported on screen with a positive `presentedTime` (0 before the first).
         pub(crate) fn on_screen(&self) -> u64 { self.on_screen.load(Ordering::Acquire) }
+
+        /// The newest drawable whose Metal presented handler ran, including `presentedTime == 0.0`
+        /// (0 before the first).
+        pub(crate) fn landed(&self) -> u64 { self.landed.load(Ordering::Acquire) }
 
         /// The newest drawable Metal reported skipped (`presentedTime == 0.0`, 0 before the first).
         pub(crate) fn skipped(&self) -> u64 { self.skipped.load(Ordering::Acquire) }
 
-        /// While on, each drawable that reaches the screen wakes the main run loop (`Shadow`).
-        #[cfg(target_os = "macos")]
+        /// While on, each drawable whose presented handler runs wakes the main run loop (`Shadow`).
         pub(crate) fn watch(&self, on: bool) { self.watch.store(on, Ordering::Release); }
 
         /// While on, a skipped drawable (`presentedTime == 0.0`) wakes the main run loop so
@@ -573,6 +580,7 @@ pub(crate) mod metal {
     //! (`frame.first.on_display` and launch recovery), and it gets its class back when the hook
     //! drops.
 
+    #[cfg(test)]
     pub(crate) use super::instant_at;
     pub(crate) use super::metal_log::Log;
     use super::{Presented, Source};

@@ -250,9 +250,9 @@ impl El {
     /// (viewport rows only); otherwise `edge` is clamped to `0.0..=(overscan - 0.05).min(overscan * 0.95).max(0.0)`
     /// so consecutive frames never oscillate. Non-finite inputs (`NaN`, `±∞`) are ignored.
     ///
-    /// Setting `virtual_overscan` also disables the default 32-row minimum mounted floor when the
-    /// list is pinned to its end inside a `stick_bottom` viewport, so small viewports mount only
-    /// what the viewport and `overscan` ask for.
+    /// Setting `virtual_overscan` also disables the default pixel-capped 32-row minimum mounted
+    /// floor when the list is pinned to its end inside a `stick_bottom` viewport, so small
+    /// viewports mount only what the viewport and `overscan` ask for.
     ///
     /// ```
     /// # use rune::{GrowthSpec, ScrollSpec, col, text};
@@ -766,13 +766,7 @@ mod append_tests;
 #[path = "virtual_rows_heights_tests.rs"]
 mod heights_tests;
 
-#[cfg(test)]
-#[path = "virtual_rows_overscan_tests.rs"]
-mod overscan_tests;
 
-#[cfg(test)]
-#[path = "virtual_rows_reveal_tests.rs"]
-mod reveal_tests;
 
 #[cfg(test)]
 #[path = "erased_virtual_tests.rs"]

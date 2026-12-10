@@ -9,6 +9,7 @@
 //!   lists, and the event and touched buffers keep their capacity.
 //! - **Ids, not references.** `NodeId` + `Prop<T>` or a generational `TrackId`.
 
+use core::num::NonZeroU32;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -31,10 +32,24 @@ use self::tracks::Mode;
 const NONE: u32 = u32::MAX;
 
 /// A generational handle to one track.
+///
+/// `generation` starts at `1` and wraps `u32::MAX -> 1` via [`NonZeroU32`] so `Option<TrackId>`
+/// niche-packs into 8 bytes (cutting `[Option<TrackId>; 12]` on every scene node from 144 B to 96 B).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TrackId {
     index: u32,
-    generation: u32,
+    generation: NonZeroU32,
+}
+
+const _: () = assert!(core::mem::size_of::<TrackId>() == 8);
+const _: () = assert!(core::mem::size_of::<Option<TrackId>>() == 8);
+
+#[inline]
+const fn next_generation(generation: NonZeroU32) -> NonZeroU32 {
+    match NonZeroU32::new(generation.get().wrapping_add(1)) {
+        Some(next) => next,
+        None => NonZeroU32::MIN,
+    }
 }
 
 impl TrackId {
@@ -44,6 +59,11 @@ impl TrackId {
 
     pub(crate) fn set_index(&mut self, index: u32) {
         self.index = index;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn generation_raw(self) -> u32 {
+        self.generation.get()
     }
 }
 
@@ -94,7 +114,7 @@ struct Meta {
     node: NodeId,
     prop: PropId,
     class: PropClass,
-    generation: u32,
+    generation: NonZeroU32,
     alive: bool,
     epoch: u32,
     token: u64,
@@ -410,6 +430,12 @@ impl AnimationStore {
         self.events.as_slice()
     }
 
+    /// Marks every event pushed so far (including post-tick removals in `Scene::frame`) as
+    /// reported for this frame so the next `tick` drains them without duplicating delivery.
+    pub(crate) fn seal_events(&mut self) {
+        self.events.end();
+    }
+
     /// The values presented at the last tick for a track, as raw lanes.
     pub fn values_of(&self, id: TrackId) -> Option<&[f32]> {
         self.contains(id).then(|| self.lane_values(id.index as usize))
@@ -476,36 +502,36 @@ impl AnimationStore {
         }
         let n = init.len();
         assert!(n > 0 && n <= MAX_LANES);
-        let l0 = self.lane_free[n].pop().unwrap_or_else(|| {
+        let l0 = if let Some(l0) = self.lane_free[n].pop() {
+            let range = l0 as usize..l0 as usize + n;
+            self.l_target[range.clone()].copy_from_slice(init);
+            self.l_origin[range.clone()].copy_from_slice(init);
+            self.l_value[range.clone()].copy_from_slice(init);
+            self.l_vel[range.clone()].fill(0.0);
+            self.l_layer[range.clone()].fill(Layer::REST);
+            self.l_more[range.clone()].fill(NONE);
+            self.l_pending[range.clone()].fill(NONE);
+            self.l_curve[range].fill(Curve::Instant);
+            l0
+        } else {
             let l0 = self.l_target.len();
             let end = l0 + n;
-            self.l_target.resize(end, 0.0);
-            self.l_origin.resize(end, 0.0);
-            self.l_value.resize(end, 0.0);
+            self.l_target.extend_from_slice(init);
+            self.l_origin.extend_from_slice(init);
+            self.l_value.extend_from_slice(init);
             self.l_vel.resize(end, 0.0);
             self.l_layer.resize(end, Layer::REST);
             self.l_more.resize(end, NONE);
             self.l_pending.resize(end, NONE);
             self.l_curve.resize(end, Curve::Instant);
             l0 as u32
-        });
-        for (i, &x) in init.iter().enumerate() {
-            let l = l0 as usize + i;
-            self.l_target[l] = x;
-            self.l_origin[l] = x;
-            self.l_value[l] = x;
-            self.l_vel[l] = 0.0;
-            self.l_layer[l] = Layer::REST;
-            self.l_more[l] = NONE;
-            self.l_pending[l] = NONE;
-            self.l_curve[l] = Curve::Instant;
-        }
+        };
         let head = self.node_head.get(&node.0).copied().unwrap_or(NONE);
         let clock = if self.node_clock.is_empty() { 0 } else { self.node_clock.get(&node.0).copied().unwrap_or(0) };
         let t = match self.track_free.pop() {
             Some(t) => {
                 let t = t as usize;
-                let generation = self.t_meta[t].generation.wrapping_add(1);
+                let generation = next_generation(self.t_meta[t].generation);
                 self.t_meta[t] = Meta::new(node, prop, class, generation, head);
                 self.t_lane0[t] = l0;
                 self.t_n[t] = n as u8;
@@ -517,7 +543,7 @@ impl AnimationStore {
                 t as u32
             }
             None => {
-                self.t_meta.push(Meta::new(node, prop, class, 0, head));
+                self.t_meta.push(Meta::new(node, prop, class, NonZeroU32::MIN, head));
                 self.t_lane0.push(l0);
                 self.t_n.push(n as u8);
                 self.t_settle_at.push(f64::NEG_INFINITY);
@@ -558,17 +584,17 @@ impl AnimationStore {
     pub(crate) fn set_raw(&mut self, t: u32, values: &[f32]) {
         let t = t as usize;
         let l0 = self.t_lane0[t] as usize;
-        for (i, &x) in values.iter().enumerate() {
-            let l = l0 + i;
+        let range = l0..l0 + values.len();
+        for l in range.clone() {
             self.cancel_pending(l);
             self.free_extra(l);
-            self.l_layer[l] = Layer::REST;
-            self.l_target[l] = x;
-            self.l_origin[l] = x;
-            self.l_value[l] = x;
-            self.l_vel[l] = 0.0;
-            self.l_curve[l] = Curve::Instant;
         }
+        self.l_layer[range.clone()].fill(Layer::REST);
+        self.l_target[range.clone()].copy_from_slice(values);
+        self.l_origin[range.clone()].copy_from_slice(values);
+        self.l_value[range.clone()].copy_from_slice(values);
+        self.l_vel[range.clone()].fill(0.0);
+        self.l_curve[range].fill(Curve::Instant);
         self.t_next_due[t] = f64::INFINITY;
         self.t_settle_at[t] = f64::NEG_INFINITY;
         self.take_token(t, false);
@@ -698,10 +724,63 @@ impl AnimationStore {
         let token = if anims[1].token != 0 { anims[1].token } else { anims[0].token };
         self.commit_scheduled(t, end, token);
     }
+
+    /// Estimates heap bytes retained by this animation store's lane, track, pool, and map tables.
+    pub fn estimated_bytes(&self) -> usize {
+        let lane_free_inner = self
+            .lane_free
+            .iter()
+            .fold(0usize, |acc, v| acc.saturating_add(v.capacity().saturating_mul(size_of::<u32>())));
+        [
+            self.l_target.capacity().saturating_mul(size_of::<f32>()),
+            self.l_origin.capacity().saturating_mul(size_of::<f32>()),
+            self.l_value.capacity().saturating_mul(size_of::<f32>()),
+            self.l_vel.capacity().saturating_mul(size_of::<f32>()),
+            self.l_layer.capacity().saturating_mul(size_of::<Layer>()),
+            self.l_more.capacity().saturating_mul(size_of::<u32>()),
+            self.l_pending.capacity().saturating_mul(size_of::<u32>()),
+            self.l_curve.capacity().saturating_mul(size_of::<Curve>()),
+            self.lane_free.capacity().saturating_mul(size_of::<Vec<u32>>()),
+            lane_free_inner,
+            self.t_lane0.capacity().saturating_mul(size_of::<u32>()),
+            self.t_n.capacity().saturating_mul(size_of::<u8>()),
+            self.t_settle_at.capacity().saturating_mul(size_of::<f64>()),
+            self.t_next_due.capacity().saturating_mul(size_of::<f64>()),
+            self.t_slot.capacity().saturating_mul(size_of::<u32>()),
+            self.t_meta.capacity().saturating_mul(size_of::<Meta>()),
+            self.t_clock.capacity().saturating_mul(size_of::<u32>()),
+            self.t_held.capacity().saturating_mul(size_of::<bool>()),
+            self.track_free.capacity().saturating_mul(size_of::<u32>()),
+            self.clocks.capacity().saturating_mul(size_of::<SubClock>()),
+            self.clock_free.capacity().saturating_mul(size_of::<u32>()),
+            self.node_clock.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.active.capacity().saturating_mul(size_of::<u32>()),
+            self.touched.capacity().saturating_mul(size_of::<TrackId>()),
+            self.set_touched.capacity().saturating_mul(size_of::<TrackId>()),
+            self.starts.capacity().saturating_mul(size_of::<TrackId>()),
+            self.ticked_starts.capacity().saturating_mul(size_of::<TrackId>()),
+            self.extra.capacity().saturating_mul(size_of::<Extra>()),
+            self.pending.capacity().saturating_mul(size_of::<Pending>()),
+            self.index.capacity().saturating_mul(size_of::<((u64, u16), u32)>() + 1),
+            self.node_head.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.events.capacity().saturating_mul(size_of::<MotionEvent>()),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
+    }
 }
 
 impl Meta {
-    fn new(node: NodeId, prop: PropId, class: PropClass, generation: u32, node_next: u32) -> Meta {
+    fn new(node: NodeId, prop: PropId, class: PropClass, generation: NonZeroU32, node_next: u32) -> Meta {
         Meta { node, prop, class, generation, alive: true, epoch: 0, token: 0, logical_at: f64::NEG_INFINITY, node_next }
+    }
+}
+
+#[cfg(test)]
+impl AnimationStore {
+    pub(crate) fn set_track_generation_for_test(&mut self, id: TrackId, generation: NonZeroU32) {
+        if let Some(meta) = self.t_meta.get_mut(id.index as usize) {
+            meta.generation = generation;
+        }
     }
 }

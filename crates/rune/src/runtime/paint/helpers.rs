@@ -22,6 +22,14 @@ pub(in crate::runtime) struct TextPaint<'a> {
     pub(in crate::runtime) fade: [f32; 4],
 }
 
+/// Formats a `u32` (with optional trailing `'.'`) into a stack buffer with zero heap allocation.
+fn fmt_u32_label(buf: &mut [u8; 12], mut n: u32, dot: bool) -> &str {
+    let mut i = buf.len();
+    if dot { i -= 1; buf[i] = b'.'; }
+    loop { i -= 1; buf[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { break; } }
+    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
 /// Paragraph block backgrounds, quote bars and list markers under a rich text's glyphs.
 pub(in crate::runtime) fn emit_block_decorations(
     instances: &mut Vec<Instance>,
@@ -234,8 +242,9 @@ pub(in crate::runtime) fn emit_block_decorations(
                 if baseline_y + glide[1] + cull_pad < clip[1] || baseline_y + glide[1] - cull_pad > clip[3] {
                     continue;
                 }
-                let label = num.to_string();
-                let nl = text_sys.layout_rich(&label, &[], num_style, s, None);
+                let mut label_buf = [0u8; 12];
+                let label = fmt_u32_label(&mut label_buf, num, false);
+                let nl = text_sys.layout_rich(label, &[], num_style, s, None);
                 let nw = nl.full_width();
                 let n_base = nl.lines().next().map_or(spec.style.size * 0.8 * s, |l| l.metrics().baseline);
                 let nx = origin[0] + (geom.number_right_x - nw) * tk;
@@ -280,8 +289,9 @@ pub(in crate::runtime) fn emit_block_decorations(
                     instances.push(rect_inst([cx + glide[0], cy + glide[1], d, d], c, radius, clip, fade));
                 }
                 Block::Numbered(_) => {
-                    let label = format!("{num}.");
-                    let ml = text_sys.layout_rich(&label, &[], spec.style, s, None);
+                    let mut label_buf = [0u8; 12];
+                    let label = fmt_u32_label(&mut label_buf, num, true);
+                    let ml = text_sys.layout_rich(label, &[], spec.style, s, None);
                     let mw = ml.full_width();
                     let m_base = ml.lines().next().map_or(spec.style.size * 0.8 * s, |l| l.metrics().baseline);
                     let mx = origin[0] + (indent_px - (5.0 * s).round() - mw) * tk;
@@ -571,7 +581,7 @@ pub(in crate::runtime) fn can_direct_rotate_leaf(
         && v.grid.is_none() && v.effect.is_none() && v.backdrop_blur == 0.0
         && v.clip.is_none() && v.clip_radius.is_none() && v.cutouts.is_empty()
         && v.cold.get().is_none_or(|c| {
-            c.web_image.is_none() && c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none() && c.clip_corners.is_none() && c.growth_card.is_none()
+            c.dot_cycle.is_none() && c.web_image.is_none() && c.shader.is_none() && c.mask.is_none() && c.motion_blur.is_none() && c.clip_corners.is_none() && c.growth_card.is_none()
         })
         && n.text().is_none() && n.input.is_none() && n.material.is_none() && n.native_view.is_none() && n.sticky.is_none()
         && n.focus.get().is_none_or(|f| {
@@ -626,7 +636,7 @@ pub(in crate::runtime) fn own_paints(n: &Node) -> usize {
         v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some() || v.group_border.is_some_and(|c| c.a > 0.0) || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0)),
         v.gradient.is_some() || v.radial.is_some() || v.surface.is_some(),
         v.has_shape(),
-        v.grid.is_some(),
+        v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some()),
         v.pixels.is_some(),
         !v.shadows.is_empty(),
         n.text().is_some(),

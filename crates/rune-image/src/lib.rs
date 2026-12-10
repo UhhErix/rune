@@ -29,6 +29,7 @@ mod icc_tests;
 mod image;
 mod jxl;
 mod limits;
+mod lottie;
 #[cfg(test)]
 mod mip_tests;
 mod mips;
@@ -63,6 +64,7 @@ pub use freedesktop::themed_icon_rgba;
 pub use from_url::font_file;
 pub use image::Image;
 pub use limits::ImageLimits;
+pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
 #[doc(hidden)]
 pub use mips::downsample_rgba_to as downsample_rgba;
 #[doc(hidden)]
@@ -141,8 +143,11 @@ impl std::error::Error for ImageError {}
 pub(crate) struct Mip {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: Box<[u8]>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Mip>() == 24);
 pub(crate) struct Decoded {
     /// The image, or an animation's first frame.
     pub mips: Vec<Mip>,
@@ -176,4 +181,28 @@ struct State {
     id: ImageId,
     pixels: Pixels,
     decoded: OnceLock<Result<Arc<Decoded>, DecodeFailure>>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(crate) fetch_cancel: std::sync::atomic::AtomicU32,
+}
+
+impl State {
+    pub(crate) fn new(id: ImageId, pixels: Pixels) -> Self {
+        Self {
+            id,
+            pixels,
+            decoded: OnceLock::new(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            fetch_cancel: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl Drop for State {
+    fn drop(&mut self) {
+        let cancel_id = self.fetch_cancel.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if cancel_id != 0 {
+            from_url::cancel_fetch(cancel_id);
+        }
+    }
 }

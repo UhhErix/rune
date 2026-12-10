@@ -42,6 +42,20 @@ pub(crate) fn should_parallel_launch(is_bundled: bool, plain_env: bool, parallel
     !plain_env && parallel_env && is_bundled
 }
 
+/// Like [`should_parallel_launch`], additionally requiring `warm_launch` (a regular,
+/// non-windowless app opening a window at startup) so windowless or accessory launches never
+/// spawn the SF Symbols / CoreText / CoreGraphics warm-up threads even when
+/// `RUNE_LAUNCH_PARALLEL` is set.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn should_parallel_launch_for(
+    is_bundled: bool,
+    plain_env: bool,
+    parallel_env: bool,
+    warm_launch: bool,
+) -> bool {
+    warm_launch && should_parallel_launch(is_bundled, plain_env, parallel_env)
+}
+
 /// Whether the macOS event loop should dispatch `NewEvents(Init)` and `Resumed` inside
 /// `applicationWillFinishLaunching:` instead of `applicationDidFinishLaunching:`.
 ///
@@ -76,6 +90,9 @@ pub(crate) struct LaunchActivation {
     /// `RunOptions { accessory: true }`; `App::open_inactive()` and `RUNE_OPEN_INACTIVE`
     /// preserve the regular Dock icon and default menu bar.
     pub(crate) accessory_policy: bool,
+    /// Whether to configure `ActivationPolicy::Prohibited` (`--inspect-background`) so neither
+    /// launch nor in-app window focus calls can activate the app or steal foreground focus.
+    pub(crate) prohibited_policy: bool,
 }
 
 impl LaunchActivation {
@@ -89,6 +106,21 @@ impl LaunchActivation {
         Self {
             inactive: accessory || open_inactive || open_inactive_env,
             accessory_policy: accessory,
+            prohibited_policy: false,
+        }
+    }
+
+    /// Applies opt-in `--inspect-background` activation lock (`ActivationPolicy::Prohibited`).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) const fn with_inspect_background(self, background: bool) -> Self {
+        if background {
+            Self {
+                inactive: true,
+                accessory_policy: false,
+                prohibited_policy: true,
+            }
+        } else {
+            self
         }
     }
 

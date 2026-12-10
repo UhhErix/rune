@@ -59,6 +59,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
             jni_method(c"nativeSystemAppearance", c"(ZIZIZZ)V", native_system_appearance as *const () as *mut c_void),
+            jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
             jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
@@ -243,15 +244,18 @@ unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
         };
         crate::open_url::incoming::prepare();
         HOST.with(|slot| {
-            if let Some(mut old) = slot.borrow_mut().take() { old.shutdown(env); }
+            let old = slot.borrow_mut().take();
+            if let Some(mut old) = old { old.shutdown(env); }
             let mut host = Host::new(bridge);
             PENDING_SPECS.with(|pending| {
-                if let Some(specs) = pending.borrow_mut().take() {
+                let specs = pending.borrow_mut().take();
+                if let Some(specs) = specs {
                     host.stack.set_initial(specs);
                     host.has_initial = true;
                 }
             });
-            *slot.borrow_mut() = Some(host);
+            let prev = slot.borrow_mut().replace(host);
+            drop(prev);
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
         let (pending_translucent, should_settle) = HOST.with(|slot| {
@@ -402,6 +406,12 @@ unsafe extern "system" fn native_system_appearance(
         let effective_reduced = crate::platform::preferences::reduced_transparency();
         let _ = dispatch(env, this, Event::AccentChanged(accent), ptr::null_mut());
         let _ = dispatch(env, this, Event::ReducedTransparencyChanged(effective_reduced), ptr::null_mut());
+    })
+}
+
+unsafe extern "system" fn native_text_scale(env: *mut JNIEnv, this: jobject, font_scale: jfloat) {
+    jni_guard((), || {
+        dispatch(env, this, Event::TextScaleChanged(font_scale), ptr::null_mut());
     })
 }
 

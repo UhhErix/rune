@@ -107,6 +107,17 @@ pub fn linear_bt2020_to_srgb([r, g, b]: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// ITU-R BT.709 / extended-range linear sRGB to linear Rec. 2020 (D65 white point), the
+/// inverse of [`linear_bt2020_to_srgb`].
+#[inline]
+pub fn linear_srgb_to_bt2020([r, g, b]: [f32; 3]) -> [f32; 3] {
+    [
+        0.627_403_9 * r + 0.329_283_03 * g + 0.043_313_067 * b,
+        0.069_097_29 * r + 0.919_540_4 * g + 0.011_362_315 * b,
+        0.016_391_44 * r + 0.088_013_31 * g + 0.895_595_25 * b,
+    ]
+}
+
 /// CSS Color 4 extended-range linear sRGB to linear Display P3 (D65 white point; shared blue
 /// primary), the inverse of [`linear_p3_to_srgb`].
 #[inline]
@@ -459,8 +470,21 @@ impl Color {
 
     /// `#rrggbbaa` in sRGB, for trees and traces.
     pub fn hex(self) -> String {
+        const HEX: [u8; 16] = *b"0123456789abcdef";
         let enc = |c: f32| (srgb_encode(c) * 255.0).round() as u8;
-        format!("#{:02x}{:02x}{:02x}{:02x}", enc(self.r), enc(self.g), enc(self.b), (self.a * 255.0).round() as u8)
+        let bytes = [
+            enc(self.r),
+            enc(self.g),
+            enc(self.b),
+            (self.a * 255.0).round() as u8,
+        ];
+        let mut out = String::with_capacity(9);
+        out.push('#');
+        for b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
     }
 }
 

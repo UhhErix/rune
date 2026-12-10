@@ -176,10 +176,11 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected inline input");
     };
     match req.method {
-        Method::Input { window, events, await_frame, timeout } => {
+        Method::Input { window, events, await_frame, paced, timeout } => {
             assert_eq!(window.as_deref(), Some("auth"));
             assert_eq!(events.len(), 3, "tap expands to move + down + up");
             assert!(await_frame);
+            assert!(!paced);
             assert_eq!(timeout, Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S));
         }
         other => panic!("unexpected {other:?}"),
@@ -192,10 +193,11 @@ fn parse_input_inline_event_batch_and_bounds() {
         panic!("expected wrapped input");
     };
     match req.method {
-        Method::Input { window, events, await_frame, timeout } => {
+        Method::Input { window, events, await_frame, paced, timeout } => {
             assert_eq!(window, None);
             assert_eq!(events.len(), 2);
             assert!(!await_frame);
+            assert!(!paced);
             assert_eq!(timeout, Duration::from_secs_f64(2.5));
         }
         other => panic!("unexpected {other:?}"),
@@ -723,6 +725,104 @@ fn inspect_input_resolves_popup_menu_and_native_menu_events() {
         assert!(err.contains("menu:"), "unexpected err: {err}");
     }
 }
+
+#[test]
+fn inspect_window_batch_supports_pointer_leave_and_cross_window_app_drag_and_drag_out() {
+    use crate::app_drag::{DragPayload, PayloadDragOutcome, reset_global_for_test};
+    use crate::drag_out::{DragItem, DragOutcome};
+    use crate::tooling::{
+        InspectWindowSet, SyntheticDragOut, dispatch_inspect_one_event, dispatch_inspect_window_batch,
+    };
+
+    reset_global_for_test();
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) { reset_global_for_test(); }
+    }
+    let _guard = ResetGuard;
+
+    #[derive(Clone, Copy)]
+    struct Card(u32);
+
+    #[derive(Default)]
+    struct State {
+        hovered: bool,
+        app_drops: Vec<u32>,
+        app_ends: Vec<PayloadDragOutcome>,
+        text_drops: Vec<String>,
+        drag_out_ends: Vec<DragOutcome>,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        crate::col().size(240.0, 160.0).children([
+            crate::el().key("src").size(100.0, 40.0)
+                .on_hover_change(|s: &mut State, over, _| s.hovered = over)
+                .on_drag_payload(|_: &State| Some(DragPayload::new(Card(7))))
+                .on_payload_drag_end(|s: &mut State, o, _| s.app_ends.push(o)),
+            crate::el().key("tab").size(100.0, 40.0)
+                .drag_out(|_: &State| Some(DragItem::new().text("tab-1")))
+                .on_drag_end(|s: &mut State, o, _| s.drag_out_ends.push(o)),
+            crate::el().key("dst").size(160.0, 60.0)
+                .accepts_payload(|_: &State, p| p.is::<Card>())
+                .on_payload_drop(|s: &mut State, p, _, _| {
+                    if let Some(c) = p.downcast_ref::<Card>() { s.app_drops.push(c.0); }
+                })
+                .on_drop_text(|s: &mut State, t, _| s.text_drops.push(t.to_owned())),
+        ])
+    }
+
+    struct Pair {
+        wins: [(&'static str, Runtime<State>, (f32, f32), Option<(f32, f32)>); 2],
+    }
+    impl InspectWindowSet for Pair {
+        fn find_window(&self, key: &str) -> Option<usize> {
+            self.wins.iter().position(|(k, ..)| *k == key)
+        }
+        fn window_key(&self, idx: usize) -> &str { self.wins[idx].0 }
+        fn available_keys(&self) -> Vec<String> { self.wins.iter().map(|(k, ..)| (*k).to_owned()).collect() }
+        fn with_window_rt<R>(&mut self, idx: usize, f: impl FnOnce(&mut crate::runtime::RuntimeCore) -> R) -> R {
+            f(self.wins[idx].1.core_mut())
+        }
+        fn dispatch_one(&mut self, idx: usize, event_idx: usize, ev: &crate::tooling::Ev, active_drag_out: &mut Option<SyntheticDragOut>) -> Result<(), String> {
+            let (key, rt, last_down, drag_target) = &mut self.wins[idx];
+            let (core, mut app) = rt.split_mut();
+            dispatch_inspect_one_event(core, &mut app, event_idx, ev, key, last_down, drag_target, active_drag_out, |_| Err(crate::MenuError::NotRunning), |_| {})
+        }
+    }
+
+    let env = Env { scale: 1.0, system_dark: false };
+    let mut a = Runtime::new(State::default(), view, (240.0, 160.0), env);
+    let mut b = Runtime::new(State::default(), view, (240.0, 160.0), env);
+    a.frame(0.0);
+    b.frame(0.0);
+    let mut pair = Pair { wins: [("a", a, (0.0, 0.0), None), ("b", b, (0.0, 0.0), None)] };
+
+    // 1. Move + pointer-leave clears hover on window "a".
+    let leave_evs = parse_input_events(r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"events":[{"type":"move","key":"src"},{"type":"pointer-leave"}]}}"#);
+    assert_eq!(dispatch_inspect_window_batch(&mut pair, 0, &leave_evs).unwrap().dispatched, 2);
+    pair.wins[0].1.frame(1.0 / 60.0);
+    assert!(!pair.wins[0].1.state.hovered && pair.wins[0].1.pointer().is_none());
+
+    // 2. Cross-window AppDrag from "a" to "b" in one input batch.
+    let app_drag_evs = parse_input_events(r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"events":[{"type":"down","key":"src"},{"type":"move","x":85,"y":20},{"window":"b","type":"move","key":"dst"},{"type":"up"}]}}"#);
+    let out = dispatch_inspect_window_batch(&mut pair, 0, &app_drag_evs).unwrap();
+    assert_eq!(out.final_key, "b");
+    assert_eq!(out.touched, vec![0, 1]);
+    pair.wins[1].1.frame(1.0 / 60.0);
+    pair.wins[0].1.frame(1.0 / 60.0);
+    assert_eq!(pair.wins[1].1.state.app_drops, vec![7]);
+    assert_eq!(pair.wins[0].1.state.app_ends, vec![PayloadDragOutcome::Dropped]);
+
+    // 3. Cross-window drag_out from "a" to "b" in one input batch.
+    let drag_out_evs = parse_input_events(r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"events":[{"type":"down","key":"tab"},{"type":"move","x":85,"y":60},{"window":"b","type":"move","key":"dst"},{"type":"up"}]}}"#);
+    let out = dispatch_inspect_window_batch(&mut pair, 0, &drag_out_evs).unwrap();
+    assert_eq!(out.final_key, "b");
+    pair.wins[1].1.frame(1.0 / 60.0);
+    pair.wins[0].1.frame(1.0 / 60.0);
+    assert_eq!(pair.wins[1].1.state.text_drops, vec!["tab-1".to_owned()]);
+    assert_eq!(pair.wins[0].1.state.drag_out_ends, vec![DragOutcome::Copied]);
+}
+
 #[cfg(unix)]
 mod unix_roundtrip {
     use std::io::{BufRead, BufReader, Write};
@@ -737,8 +837,7 @@ mod unix_roundtrip {
 
     use super::super::MAX_REQUEST_BYTES;
     use super::super::protocol::{ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, Method};
-    use super::super::transport::{InspectServer, SnapWriteJob};
-    use crate::frame::capture::FramePixels;
+    use super::super::transport::InspectServer;
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -858,38 +957,5 @@ mod unix_roundtrip {
             .expect("should replace stale socket");
         drop(server);
         assert!(!stale.exists());
-    }
-
-    #[test]
-    fn snap_writer_encodes_png_off_ui_thread() {
-        let path = temp_sock_path("snap");
-        let png_path = PathBuf::from(format!("/tmp/rune-insp-shot-{}.png", std::process::id()));
-        let _clean_sock = CleanPath(path.clone());
-        let _clean_png = CleanPath(png_path.clone());
-
-        let server = InspectServer::bind(&path, true, Arc::new(|| {})).unwrap();
-        let writer = server.snap_writer().expect("snap writer active");
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let reply = super::super::transport::ReplyHandle::new(Some(json!(5)), tx);
-        let pixels = FramePixels {
-            width: 2,
-            height: 2,
-            scale: 2.0,
-            rgba: Arc::from([255u8; 16]),
-        };
-        writer.submit(SnapWriteJob {
-            window: "main".into(),
-            frame: 11,
-            path: png_path.clone(),
-            pixels,
-            reply,
-        });
-        let resp = rx.recv_timeout(Duration::from_secs(3)).expect("snap reply");
-        assert_eq!(resp["id"], 5);
-        assert_eq!(resp["result"]["frame"], 11);
-        assert_eq!(resp["result"]["width"], 2);
-        assert_eq!(resp["result"]["height"], 2);
-        let bytes = std::fs::read(&png_path).expect("png written");
-        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     }
 }

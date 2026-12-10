@@ -14,6 +14,7 @@ use super::HeadlessWake;
 use super::app::{HeadlessApp, HeadlessRenderArgs};
 use super::windows::{HostedWindow, OpenedGuard, WindowChanges};
 
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 struct OverlayHeadlessApp {
     overlay: HeadlessOverlay,
 }
@@ -71,6 +72,7 @@ impl HostedWindow {
     /// (`--window <overlay>`), the overlay starts shown unless its handle queued a hide, and
     /// `--size` sets the virtual display against which its placement resolves.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
     pub(crate) fn from_overlay(
         host: OverlayHost,
         args: &Args,
@@ -120,7 +122,7 @@ impl HostedWindow {
         }
         shared_core.set_visible(drawing);
         let typed: Box<dyn HeadlessApp> = Box::new(OverlayHeadlessApp { overlay });
-        let observability = crate::frame::stage::HostObservability::new(Default::default(), Some(&key));
+        let observability = crate::frame::stage::new_host_observability(Default::default(), Some(&key));
         Ok(HostedWindow {
             key,
             app: typed,
@@ -217,6 +219,7 @@ impl HostedWindow {
 
 /// Standalone headless entrypoint for a single selected overlay (used for `--list-scenes`,
 /// `--list-stories`, or single-overlay direct invocation).
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 pub(crate) fn headless_overlay_standalone(
     host: OverlayHost,
     args: Args,

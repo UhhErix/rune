@@ -91,13 +91,13 @@ impl Scene {
             let travel = self.nodes[i].tracks[prop::TRAVEL.id.0 as usize];
             let arrived = travel.is_none_or(|t| !self.store.is_active(t));
             if arrived && !self.ancestor_moving(i) {
-                let end_local = self.nodes[i].path.map(|p| p.end_local).unwrap_or(self.nodes[i].frame);
+                let end_local = self.node_path(i).map(|p| p.end_local).unwrap_or(self.nodes[i].frame);
                 self.end_path(i);
                 self.track_set(i, prop::FRAME, end_local);
                 continue;
             }
             let po = self.parent_target_origin(i);
-            if let Some(path) = &mut self.nodes[i].path {
+            if let Some(path) = self.node_path_mut(i) {
                 path.origin = po;
             }
             k += 1;
@@ -121,6 +121,7 @@ impl Scene {
         }
         self.to_remove.clear();
         self.exited.end();
+        self.store.seal_events();
         // A node still travelling waits on an active track of its own or an ancestor's, so this
         // covers it, and a frozen one doesn't keep the frames coming.
         let animating = self.store.running();
@@ -213,6 +214,7 @@ impl Scene {
             });
             self.dirty_slots.sort_unstable_by_key(|&s| self.order_pos[s as usize]);
             self.dirty_slots.dedup();
+            self.out.reserve(self.dirty_slots.len());
             for k in 0..self.dirty_slots.len() {
                 let i = self.dirty_slots[k] as usize;
                 let n = &mut self.nodes[i];
@@ -303,70 +305,76 @@ impl Scene {
 
     /// Where `compute` would put node `i` with every track at its target. It repeats the same
     /// arithmetic so that, at rest, the two rects are bit-identical.
-    fn rest_of(&self, i: usize, reduced: bool) -> (Rect, f64) {
+    fn rest_of(&self, i: usize, reduced: bool) -> (Rect, f64, f64) {
         let n = &self.nodes[i];
         let parent = n.parent;
         let own = self.targets::<2>(i, prop::OFFSET.id).map_or(Vec2::ZERO, |v| Vec2::read_lanes(&v));
-        let (world, world_y64) = match n.path {
+        let node_path = self.node_path(i);
+        let (world, world_x64, world_y64) = match node_path {
             Some(path) => {
                 let p = self.targets::<2>(i, prop::TRAVEL.id).unwrap_or([1.0, 1.0]);
                 let s = path.start.edges();
                 let e = path.end_local.translated(self.parent_target_origin(i)).translated(own).edges();
                 let ed: [f32; 4] = core::array::from_fn(|k| s[k] + (e[k] - s[k]) * p[k % 2]);
                 let r = Rect::from_edges(ed[0], ed[1], ed[2], ed[3]);
-                (r, f64::from(r.y))
+                (r, f64::from(r.x), f64::from(r.y))
             }
             None => {
-                let (origin, origin_y64) = if parent == NONE {
-                    (Vec2::ZERO, 0.0)
+                let (origin_x64, origin_y64) = if parent == NONE {
+                    (0.0, 0.0)
                 } else {
                     let pr = &self.rests[parent as usize];
-                    (pr.origin, pr.rest_y)
+                    (pr.rest_x, pr.rest_y)
                 };
                 let local = self.targets::<4>(i, prop::FRAME.id).map_or(n.frame, |v| Rect::read_lanes(&v));
-                (
-                    local.translated(origin).translated(own),
-                    origin_y64 + f64::from(local.y) + f64::from(own.y),
-                )
+                let wx64 = origin_x64 + f64::from(local.x);
+                let wy64 = origin_y64 + f64::from(local.y);
+                (Rect::new(wx64 as f32, wy64 as f32, local.w, local.h), wx64, wy64)
             }
         };
         let p = self.targets::<1>(i, prop::PRESENCE.id).map_or(1.0, |v| v[0]);
         let (at0, at1) = n.presence.pair();
         let s = sample_fx_split(at0, at1, p, p, reduced);
-        let fx_y = s[3] + s[5] * world.h;
-        (world.translated(Vec2::new(s[2] + s[4] * world.w, fx_y)), world_y64 + f64::from(fx_y))
+        let applied_own = if node_path.is_some() { Vec2::ZERO } else { own };
+        let rest_x64 = world_x64 + f64::from(applied_own.x) + f64::from(s[2] + s[4] * world.w);
+        let rest_y64 = world_y64 + f64::from(applied_own.y) + f64::from(s[3] + s[5] * world.h);
+        (Rect::new(rest_x64 as f32, rest_y64 as f32, world.w, world.h), rest_x64, rest_y64)
     }
 
     fn compute(&mut self, i: usize, scale: f32, reduced: bool, own_dirty: bool, parent_dirty: bool) -> Presented {
         let parent = self.nodes[i].parent;
-        let parent_origin = if parent == NONE { Vec2::ZERO } else { self.nodes[parent as usize].origin };
-        let parent_origin_y64 = if parent == NONE { 0.0 } else { self.rests[parent as usize].origin_y };
+        let (parent_origin_x64, parent_origin_y64) = if parent == NONE {
+            (0.0, 0.0)
+        } else {
+            let pr = &self.rests[parent as usize];
+            (pr.origin_x, pr.origin_y)
+        };
         let n = &self.nodes[i];
+        let node_path = self.node_path(i);
         let own_offset = self.values(i, prop::OFFSET.id).map_or(Vec2::ZERO, Vec2::read_lanes);
-        let (world, world_y64) = match n.path {
+        let (world, world_x64, world_y64) = match node_path {
             Some(path) => {
                 let p = self.values(i, prop::TRAVEL.id).map_or([1.0, 1.0], |v| [v[0], v[1]]);
                 let s = path.start.edges();
                 let e = path.end_local.translated(self.parent_target_origin(i)).translated(own_offset).edges();
                 let ed: [f32; 4] = core::array::from_fn(|k| s[k] + (e[k] - s[k]) * p[k % 2]);
                 let r = Rect::from_edges(ed[0], ed[1], ed[2], ed[3]);
-                (r, f64::from(r.y))
+                (r, f64::from(r.x), f64::from(r.y))
             }
             None => {
                 let local = self.values(i, prop::FRAME.id).map_or(n.frame, Rect::read_lanes);
-                let mut world = local.translated(parent_origin);
+                let mut wx64 = parent_origin_x64 + f64::from(local.x);
                 let mut wy64 = parent_origin_y64 + f64::from(local.y);
                 if n.ride_trailing && parent != NONE {
                     let p = &self.nodes[parent as usize];
-                    world.x += p.world.w - p.frame.w;
+                    wx64 += f64::from(p.world.w) - f64::from(p.frame.w);
                 }
                 if n.ride_vertical != 0.0 && parent != NONE {
                     let p = &self.nodes[parent as usize];
                     let rv = f64::from(n.ride_vertical);
-                    world.y = local.y + ((parent_origin.y + p.world.h * n.ride_vertical) - p.frame.h * n.ride_vertical);
                     wy64 = f64::from(local.y) + ((parent_origin_y64 + f64::from(p.world.h) * rv) - f64::from(p.frame.h) * rv);
                 }
-                (world, wy64)
+                (Rect::new(wx64 as f32, wy64 as f32, local.w, local.h), wx64, wy64)
             }
         };
         let p = self.values(i, prop::PRESENCE.id).map_or(1.0, |v| v[0]);
@@ -376,7 +384,7 @@ impl Scene {
         let own_opacity = self.values(i, prop::OPACITY.id).map_or(n.opacity, |v| v[0]);
         let own_scale = self.values(i, prop::SCALE.id).map_or(1.0, |v| v[0]);
         let own_rotation = self.values(i, prop::ROTATION.id).map_or(0.0, |v| v[0]);
-        let rotation = match n.path {
+        let rotation = match node_path {
             Some(Path { start_rotation: Some(sr), .. }) => {
                 let p = self.values(i, prop::TRAVEL.id).map_or([1.0, 1.0], |v| [v[0], v[1]]);
                 travel::blend_rotation(sr, own_rotation, 0.5 * (p[0] + p[1]))
@@ -388,13 +396,10 @@ impl Scene {
         let fill = self.values(i, prop::FILL.id).map_or(n.fill, Color::read_lanes);
         let own_mask = self.values(i, prop::MASK.id).map_or(Sides::ZERO, Sides::read_lanes);
 
-        let applied_own = if n.path.is_some() { Vec2::ZERO } else { own_offset };
-        let offset = Vec2::new(
-            applied_own.x + s[2] + s[4] * world.w,
-            applied_own.y + s[3] + s[5] * world.h,
-        );
-        let shown = world.translated(offset);
-        let shown_y64 = world_y64 + f64::from(offset.y);
+        let applied_own = if node_path.is_some() { Vec2::ZERO } else { own_offset };
+        let shown_x64 = world_x64 + f64::from(applied_own.x) + f64::from(s[2] + s[4] * world.w);
+        let shown_y64 = world_y64 + f64::from(applied_own.y) + f64::from(s[3] + s[5] * world.h);
+        let shown = Rect::new(shown_x64 as f32, shown_y64 as f32, world.w, world.h);
         let sc = (own_scale * s[1]).max(0.0);
         let mut blur = (own_blur + s[6]).max(0.0);
         if blur < 1.0 / 64.0 {
@@ -428,7 +433,7 @@ impl Scene {
         if self.presence_opacity_track(i).is_some_and(|t| self.store.is_active(t)) {
             own_bits |= Intent::for_prop(prop::PRESENCE_OPACITY.id);
         }
-        if n.path.is_some() {
+        if node_path.is_some() {
             own_bits |= Intent::POSITION | Intent::SIZE;
         }
         if own_bits != 0 || (own_dirty && !parent_dirty) {
@@ -446,7 +451,7 @@ impl Scene {
         if blur > 0.0 {
             fl |= flags::FILTERED;
         }
-        let in_flow = !n.presence.exiting() || !n.transition.pop_layout;
+        let in_flow = !n.presence.exiting() || !self.node_transition(i).pop_layout;
         let out = Presented {
             node: n.id,
             parent: (parent != NONE).then(|| self.nodes[parent as usize].id),
@@ -468,21 +473,23 @@ impl Scene {
         let still = !self.nodes[i].ride_trailing
             && self.nodes[i].ride_vertical == 0.0
             && (parent == NONE
-                || (self.rests[parent as usize].origin == self.nodes[parent as usize].origin
+                || (self.rests[parent as usize].rest_x.to_bits() == self.rests[parent as usize].origin_x.to_bits()
                     && self.rests[parent as usize].rest_y.to_bits() == self.rests[parent as usize].origin_y.to_bits()))
             && [prop::TRAVEL.id, prop::FRAME.id, prop::PRESENCE.id, prop::OFFSET.id]
                 .iter()
                 .all(|p| self.nodes[i].tracks[p.0 as usize].is_none_or(|t| self.store.is_settled(t)));
-        let (rest, rest_y64) = if still { (shown, shown_y64) } else { self.rest_of(i, reduced) };
+        let (rest, rest_x64, rest_y64) = if still { (shown, shown_x64, shown_y64) } else { self.rest_of(i, reduced) };
         let n = &mut self.nodes[i];
         // `(n.origin, n.world.w, n.world.h)` equals unquantized `shown` and backs `Scene::exact_rect`.
         n.world = world;
         n.origin = Vec2::new(shown.x, shown.y);
         self.rests[i] = Rest {
-            rect: rest,
-            origin: Vec2::new(rest.x, rest.y),
+            origin_x: shown_x64,
             origin_y: shown_y64,
+            rest_x: rest_x64,
             rest_y: rest_y64,
+            w: rest.w,
+            h: rest.h,
             moving: rest != shown,
         };
         out
@@ -529,10 +536,13 @@ fn same_paint_pose(
     rect_bits_eq(prev.rect, cur.rect)
         && rect_bits_eq(pw, cw)
         && vec2_bits_eq(po, co)
+        && pr.origin_x.to_bits() == cr.origin_x.to_bits()
         && pr.origin_y.to_bits() == cr.origin_y.to_bits()
         && pr.moving == cr.moving
         && (!cr.moving
-            || (rect_bits_eq(pr.rect, cr.rect)
+            || (pr.w.to_bits() == cr.w.to_bits()
+                && pr.h.to_bits() == cr.h.to_bits()
+                && pr.rest_x.to_bits() == cr.rest_x.to_bits()
                 && pr.rest_y.to_bits() == cr.rest_y.to_bits()
                 && (prev.flags & ANIM_MASK != 0) == (cur.flags & ANIM_MASK != 0)))
         && prev.opacity.to_bits() == cur.opacity.to_bits()

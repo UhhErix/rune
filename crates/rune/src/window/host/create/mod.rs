@@ -455,6 +455,17 @@ impl Host {
             nv
         };
         #[cfg(target_os = "macos")]
+        let dot_cycles = crate::platform::macos::dot_cycle::DotCycleLayers::new(materials.present_flag());
+        #[cfg(target_os = "macos")]
+        let slot_wake = {
+            let handle = self.native_handle.clone();
+            let mut wake = crate::window::surface::MetalSlotWake::new(Arc::new(move |ticket| {
+                handle.send(move |slot| WakeEvent::FrameSlot(slot, ticket));
+            }));
+            wake.attach_surface(&surface);
+            wake
+        };
+        #[cfg(target_os = "macos")]
         let native = Native {
             // A window whose first frame is drawn here, at once (`prime`), gets its display link
             // after that frame. `RUNE_PACING_BEFORE_FRAME` keeps the old order.
@@ -466,6 +477,7 @@ impl Host {
             panel,
             materials,
             native_views,
+            dot_cycles,
             help: Default::default(),
             cursor_sync: Default::default(),
             full_screen,
@@ -477,6 +489,7 @@ impl Host {
             launch_drawables,
             hidden_drawable: crate::window::HiddenDrawable::Full,
             copy_src: crate::window::MetalCopySrc::FramebufferOnly,
+            slot_wake,
             mode: crate::window::macos::SurfaceMode::Gpu,
             _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
             _drop: drop_target,
@@ -539,6 +552,7 @@ impl Host {
             surface: Some(surface),
             config,
             surface_ok: true,
+            swap_generation: crate::window::surface::configure::next_generation(),
             surface_retries: SurfaceRetries::for_mode(initial_mode),
             window,
             backoff: Backoff::default(),

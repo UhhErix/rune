@@ -21,12 +21,25 @@ use super::MAX_SIDE;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use super::{ImageLimits, animated, header};
 
+/// Default browser fetch timeout for URL image loads (milliseconds).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+const FETCH_TIMEOUT_MS: u32 = 30_000;
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/src/from_url.js")]
 extern "C" {
-    /// Resolves to `[isSvg, mimeType, Uint8Array]`, the raw bytes fetched from `url`.
+    /// Resolves to `[isSvg, mimeType, Uint8Array]`, the raw bytes fetched from `url`, rejecting
+    /// responses larger than `max_bytes`, aborting after `timeout_ms` ms, and registering an
+    /// `AbortController` under `cancel_id` so dropping the image aborts the in-flight request.
     #[wasm_bindgen(js_name = fetchBytes)]
-    fn fetch_bytes(url: &str) -> js_sys::Promise;
+    fn fetch_bytes(url: &str, max_bytes: f64, timeout_ms: u32, cancel_id: u32) -> js_sys::Promise;
+    /// Like `fetchBytes`, refusing HTTP redirects so validated Lottie URLs cannot redirect to
+    /// unvalidated origins or private hosts.
+    #[wasm_bindgen(js_name = fetchBytesStrict)]
+    fn fetch_bytes_strict(url: &str, max_bytes: f64, timeout_ms: u32, cancel_id: u32) -> js_sys::Promise;
+    /// Aborts an in-flight `fetchBytes` request registered under `cancel_id`, if still active.
+    #[wasm_bindgen(js_name = cancelFetch)]
+    pub(crate) fn cancel_fetch(cancel_id: u32);
     /// Resolves to `[width, height, Uint8Array]`, straight sRGB RGBA the browser decoded from
     /// encoded image bytes (PNG, JPEG, GIF's first frame, WebP, BMP, ICO, AVIF, JPEG XL).
     #[wasm_bindgen(js_name = decodeImage)]
@@ -93,7 +106,15 @@ impl ImageCache {
         let Some(&(url, width)) = sorted.iter().find(|s| s.1 as f32 >= need).or(sorted.last()) else {
             return self.url("", size_pt, scale);
         };
-        let srcset: String = sorted.iter().map(|(u, w)| format!("{u} {w}w")).collect::<Vec<_>>().join(", ");
+        let mut srcset = String::with_capacity(
+            sorted.iter().map(|(u, _)| u.len() + 10).sum(),
+        );
+        for (i, (u, w)) in sorted.iter().enumerate() {
+            if i > 0 {
+                srcset.push_str(", ");
+            }
+            std::fmt::Write::write_fmt(&mut srcset, format_args!("{u} {w}w")).ok();
+        }
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-url-set\0");
         hash.update(url.as_bytes());
@@ -212,6 +233,30 @@ pub(super) async fn mip_chain_in_slices(
     Some(Ok(steps.finish()))
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn next_fetch_id() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_FETCH_ID: AtomicU32 = AtomicU32::new(1);
+    loop {
+        let id = NEXT_FETCH_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+struct FetchCancelGuard(u32);
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl Drop for FetchCancelGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            cancel_fetch(self.0);
+        }
+    }
+}
+
 /// Fetches `url` and decodes it in the browser, checking declared dimensions before decoding,
 /// animating GIF, WebP and APNG via WebCodecs `ImageDecoder` when available, and building mips
 /// in main-thread slices. Returns `None` if `keep_going` turns false mid-decode.
@@ -219,9 +264,10 @@ pub(super) async fn mip_chain_in_slices(
 pub(super) async fn fetch_and_land_in_slices(
     url: &str,
     px: u32,
+    state: &std::sync::Weak<crate::State>,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
-    fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, keep_going).await
+    fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, state, keep_going).await
 }
 
 /// Fetches `url` and decodes it scaled to `max_px` under `limits` (`ImageCache::file_scaled` /
@@ -231,10 +277,11 @@ pub(super) async fn fetch_and_land_scaled_in_slices(
     url: &str,
     max_px: u32,
     limits: ImageLimits,
+    state: &std::sync::Weak<crate::State>,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     let allow_anim = animated::web::allow_browser_animation(Some(max_px), limits);
-    fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, keep_going).await
+    fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, state, keep_going).await
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -244,16 +291,36 @@ async fn fetch_and_land_in_slices_with_limits(
     max_raster_px: Option<u32>,
     limits: ImageLimits,
     allow_animation: bool,
+    state: &std::sync::Weak<crate::State>,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
+    use std::sync::atomic::Ordering;
     use wasm_bindgen::JsCast;
-    let reply: js_sys::Array = match js_await(url, fetch_bytes(url)).await {
-        Ok(v) => v.unchecked_into(),
-        Err(e) => return Some(Err(e)),
+    let max_bytes = if max_raster_px.is_some() {
+        limits.max_source_alloc()
+    } else {
+        limits.max_alloc()
     };
+    let Some(live_state) = state.upgrade() else {
+        return None;
+    };
+    let cancel_id = next_fetch_id();
+    let promise = fetch_bytes(url, max_bytes as f64, FETCH_TIMEOUT_MS, cancel_id);
+    live_state.fetch_cancel.store(cancel_id, Ordering::Release);
+    drop(live_state);
+    let mut guard = FetchCancelGuard(cancel_id);
+    let reply = js_await(url, promise).await;
+    guard.0 = 0;
+    if let Some(live_state) = state.upgrade() {
+        live_state.fetch_cancel.store(0, Ordering::Release);
+    }
     if !keep_going() {
         return None;
     }
+    let reply: js_sys::Array = match reply {
+        Ok(v) => v.unchecked_into(),
+        Err(e) => return Some(Err(e)),
+    };
     let is_svg = reply.get(0).as_bool().unwrap_or(false);
     let mime = reply.get(1).as_string().unwrap_or_default();
     let bytes = reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec();
@@ -482,26 +549,101 @@ async fn browser_reply(url: &str, promise: js_sys::Promise) -> Result<Fetched, I
     Ok(Fetched::Rgba(side(0), side(1), bytes))
 }
 
+/// Fetches raw bytes from `url` in the browser under `max_bytes` and `FETCH_TIMEOUT_MS`,
+/// invoking `on_start` with the cancellation id before awaiting and `on_finish` after.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) async fn fetch_raw_bytes(
+    url: &str,
+    max_bytes: u64,
+    on_start: impl FnOnce(u32),
+    on_finish: impl FnOnce(),
+) -> Result<Vec<u8>, ImageError> {
+    use wasm_bindgen::JsCast;
+    let cancel_id = next_fetch_id();
+    let promise = fetch_bytes_strict(url, max_bytes as f64, FETCH_TIMEOUT_MS, cancel_id);
+    on_start(cancel_id);
+    let mut guard = FetchCancelGuard(cancel_id);
+    let reply = js_await(url, promise).await;
+    guard.0 = 0;
+    on_finish();
+    let reply: js_sys::Array = reply?.unchecked_into();
+    Ok(reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec())
+}
+
+/// Returns `true` for Windows UNC network paths (`\\host\share`, `//host/share`, mixed
+/// `/\`, `\/`), Win32/NT device paths (`\\.\...`, `\\?\...`, `\??\...`), or reserved DOS
+/// device segments (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+pub(crate) fn is_unc_or_device_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') {
+        return true;
+    }
+    if b.len() >= 4
+        && matches!(b[0], b'/' | b'\\')
+        && b[1] == b'?'
+        && b[2] == b'?'
+        && matches!(b[3], b'/' | b'\\')
+    {
+        return true;
+    }
+    for seg in path.split(['/', '\\']) {
+        let stem = seg.split('.').next().unwrap_or(seg);
+        if stem.eq_ignore_ascii_case("con")
+            || stem.eq_ignore_ascii_case("prn")
+            || stem.eq_ignore_ascii_case("aux")
+            || stem.eq_ignore_ascii_case("nul")
+            || is_dos_port_device(stem)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_dos_port_device(stem: &str) -> bool {
+    let b = stem.as_bytes();
+    b.len() == 4
+        && matches!(b[3], b'1'..=b'9')
+        && (b[..3].eq_ignore_ascii_case(b"com") || b[..3].eq_ignore_ascii_case(b"lpt"))
+}
+
 /// The file a native `url` names: a path with no scheme, or a `file:` URL.
+///
+/// Rejects Windows UNC network shares and device paths both bare and in `file:` URLs.
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
-pub(super) fn file_path(url: &str) -> Result<std::path::PathBuf, ImageError> {
+pub(crate) fn file_path(url: &str) -> Result<std::path::PathBuf, ImageError> {
     let scheme = url.split_once(':').map(|(s, _)| s)
         // A one-letter "scheme" is a Windows drive.
         .filter(|s| s.len() > 1 && s.starts_with(|c: char| c.is_ascii_alphabetic())
             && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')));
-    let Some(scheme) = scheme else { return Ok(url.into()) };
+    let Some(scheme) = scheme else {
+        if is_unc_or_device_path(url) {
+            return Err(ImageError(format!("{url}: UNC and device paths are disallowed")));
+        }
+        return Ok(url.into());
+    };
     let unsupported = || ImageError(format!("{url}: only web fetches URLs; on native fetch the bytes and call ImageCache::load"));
     if !scheme.eq_ignore_ascii_case("file") { return Err(unsupported()); }
     let rest = &url[scheme.len() + 1..];
     let path = match rest.strip_prefix("//") {
-        Some(rest) => rest.strip_prefix("localhost").unwrap_or(rest),
+        Some(rest) if rest.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("localhost"))
+            && rest.as_bytes().get(9) == Some(&b'/') => &rest[9..],
+        Some(rest) => rest,
         None => rest,
     };
     if !path.starts_with('/') { return Err(unsupported()); }
     let path = percent_decode(path).ok_or_else(|| ImageError(format!("{url}: not a valid file URL")))?;
+    if is_unc_or_device_path(&path) {
+        return Err(ImageError(format!("{url}: UNC and device paths are disallowed")));
+    }
     // `file:///C:/x` names `C:/x` on Windows.
     #[cfg(windows)]
     let path = match path.as_bytes() { [b'/', d, b':', ..] if d.is_ascii_alphabetic() => path[1..].to_owned(), _ => path };
+    #[cfg(windows)]
+    if is_unc_or_device_path(&path) {
+        return Err(ImageError(format!("{url}: UNC and device paths are disallowed")));
+    }
     Ok(path.into())
 }
 

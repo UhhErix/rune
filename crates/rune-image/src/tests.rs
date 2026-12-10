@@ -15,14 +15,14 @@ fn mips_filter_linear_premultiplied_pixels_including_odd_edges() {
     assert_eq!(d.mips[1].pixels[1], 0); // no transparent-green fringe
     assert!((d.mips[1].pixels[0] as i32 - 213).abs() <= 1);
     let gray = mip_chain(2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
-    assert_eq!(gray.mips[1].pixels, [188, 188, 188, 255]);
+    assert_eq!(gray.mips[1].pixels.as_ref(), [188, 188, 188, 255]);
     let tail = mip_chain(3, 1, &[255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-    assert_eq!(tail.mips[1].pixels, [0, 0, 0, 0], "alpha rounded to zero cannot emit light");
+    assert_eq!(tail.mips[1].pixels.as_ref(), [0, 0, 0, 0], "alpha rounded to zero cannot emit light");
 }
 
 #[test]
 fn decoded_pixels_wake_windows_only_once_the_image_reports_ready() {
-    let image = Image::new(Arc::new(State { id: [0; 32], pixels: Pixels::new(), decoded: OnceLock::new() }));
+    let image = Image::new(Arc::new(State::new([0; 32], Pixels::new())));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (probe, record) = (image.clone(), seen.clone());
     let wake = rune_core::live::Wake::new(Arc::new(move || {
@@ -38,7 +38,7 @@ fn decoded_pixels_wake_windows_only_once_the_image_reports_ready() {
 fn image_wait_and_is_ready_see_decoded_pixels_already_stored() {
     // Hold the pixels' frame lock while a worker finishes decoding: `is_ready` must stay false
     // until the mips are stored, so `Image::wait` and `is_ready` never observe empty pixels.
-    let image = Image::new(Arc::new(State { id: [0; 32], pixels: Pixels::new(), decoded: OnceLock::new() }));
+    let image = Image::new(Arc::new(State::new([0; 32], Pixels::new())));
     let decoded = mip_chain(2, 1, &[200, 30, 30, 255, 200, 30, 30, 255]);
     let guard = image.pixels().hold_frame();
     let (started_tx, started_rx) = mpsc::channel();
@@ -93,7 +93,7 @@ fn cache_deduplicates_and_wakes_after_async_completion() {
     assert!(Arc::ptr_eq(first.state(), second.state()));
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(first.size(), Some([65, 64]));
-    assert_eq!(first.decoded().unwrap().unwrap().mips[0].pixels, [20, 40, 60, 255].repeat(65 * 64));
+    assert_eq!(first.decoded().unwrap().unwrap().mips[0].pixels.as_ref(), [20, 40, 60, 255].repeat(65 * 64));
     let invalid = cache.load(vec![0, 1, 2]);
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert!(invalid.error().is_some());
@@ -101,7 +101,7 @@ fn cache_deduplicates_and_wakes_after_async_completion() {
 
 #[test]
 fn a_fetch_is_wanted_while_a_handle_or_its_drawn_pixels_live() {
-    let image = Image::new(Arc::new(State { id: [0; 32], pixels: Pixels::new(), decoded: OnceLock::new() }));
+    let image = Image::new(Arc::new(State::new([0; 32], Pixels::new())));
     let weak = Arc::downgrade(image.state());
     let drawn = image.pixels().clone();
     drop(image);

@@ -9,6 +9,8 @@
 //! All parked tables are flushed immediately on `CommitState::rest()` and
 //! `CommitState::clear_memo()`.
 
+use std::collections::VecDeque;
+
 use crate::el::virtual_list::{VirtualList, VirtualParkEnv};
 use crate::runtime::HashMap;
 
@@ -27,7 +29,7 @@ struct ParkedVirtual {
 /// plus temporary non-committing probe paths rolled back in `CommitState::discard_measured`.
 #[derive(Default)]
 pub(crate) struct RecentVirtuals {
-    entries: Vec<ParkedVirtual>,
+    entries: VecDeque<ParkedVirtual>,
     total_keys: usize,
     probe_paths: Vec<String>,
 }
@@ -51,11 +53,12 @@ impl RecentVirtuals {
             && (self.entries.len() >= RECENT_VIRTUALS_CAP
                 || self.total_keys.saturating_add(keys_len) > RECENT_VIRTUALS_MAX_KEYS)
         {
-            let evicted = self.entries.remove(0);
-            self.total_keys = self.total_keys.saturating_sub(evicted.list.keys.len());
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_keys = self.total_keys.saturating_sub(evicted.list.keys.len());
+            }
         }
         self.total_keys += keys_len;
-        self.entries.push(ParkedVirtual { path, list });
+        self.entries.push_back(ParkedVirtual { path, list });
     }
 
     /// Pops a parked table for `path` and marks it `restored_pending` for the active commit,
@@ -68,7 +71,7 @@ impl RecentVirtuals {
         env: VirtualParkEnv,
     ) -> Option<VirtualList> {
         let idx = self.entries.iter().position(|e| e.path == path)?;
-        let mut entry = self.entries.remove(idx);
+        let mut entry = self.entries.remove(idx)?;
         self.total_keys = self.total_keys.saturating_sub(entry.list.keys.len());
         entry.list.mark_restored(horizontal, env);
         Some(entry.list)
@@ -113,9 +116,23 @@ impl RecentVirtuals {
         self.probe_paths.shrink_to_fit();
     }
 
+    /// Estimates heap bytes retained by parked virtual tables and probe tracking.
+    pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
+        let entries_bytes = self.entries.iter().fold(
+            self.entries.capacity().saturating_mul(size_of::<ParkedVirtual>()),
+            |acc, e| acc.saturating_add(e.path.capacity()).saturating_add(e.list.estimated_bytes()),
+        );
+        let probes_bytes = self.probe_paths.iter().fold(
+            self.probe_paths.capacity().saturating_mul(size_of::<String>()),
+            |acc, p| acc.saturating_add(p.capacity()),
+        );
+        entries_bytes.saturating_add(probes_bytes)
+    }
+
     fn remove_path(&mut self, path: &str) {
-        if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
-            let old = self.entries.remove(idx);
+        if let Some(idx) = self.entries.iter().position(|e| e.path == path)
+            && let Some(old) = self.entries.remove(idx)
+        {
             self.total_keys = self.total_keys.saturating_sub(old.list.keys.len());
         }
     }
@@ -129,6 +146,80 @@ impl RecentVirtuals {
     pub(crate) fn contains_key(&self, path: &str) -> bool {
         self.entries.iter().any(|e| e.path == path)
     }
+}
+
+/// Per-`CommitState` `procwatch::Gauge::heap` leases for layout, virtual lists, and motion scene.
+pub(in crate::runtime) struct CommitGauges {
+    layout: procwatch::Lease,
+    virtuals: procwatch::Lease,
+    scene: procwatch::Lease,
+}
+
+impl CommitGauges {
+    #[inline]
+    pub(in crate::runtime) fn new() -> Self {
+        static LAYOUT_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.layout");
+        static VIRTUALS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.virtuals");
+        static SCENE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.scene");
+        Self {
+            layout: procwatch::Lease::empty(&LAYOUT_GAUGE),
+            virtuals: procwatch::Lease::empty(&VIRTUALS_GAUGE),
+            scene: procwatch::Lease::empty(&SCENE_GAUGE),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_layout(&mut self, bytes: usize) {
+        self.layout.set(bytes);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_virtuals(&mut self, bytes: usize) {
+        self.virtuals.set(bytes);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_scene(&mut self, bytes: usize) {
+        self.scene.set(bytes);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn virtuals_bytes(&self) -> usize {
+        self.virtuals.bytes()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn scene_bytes(&self) -> usize {
+        self.scene.bytes()
+    }
+}
+
+/// Estimates total heap bytes held by `CommitState`'s live and parked virtual-list tables.
+pub(super) fn virtuals_estimated_bytes(
+    virtuals: &HashMap<String, VirtualList>,
+    recent_virtuals: &RecentVirtuals,
+    virtual_culled: &crate::runtime::HashSet<String>,
+    virtual_inputs: &HashMap<String, Box<crate::el::InputSpec>>,
+) -> usize {
+    let live = virtuals.iter().fold(
+        virtuals.capacity().saturating_mul(size_of::<(String, VirtualList)>() + 1),
+        |acc, (k, v)| acc.saturating_add(k.capacity()).saturating_add(v.estimated_bytes()),
+    );
+    let culled = virtual_culled.iter().fold(
+        virtual_culled.capacity().saturating_mul(size_of::<String>() + 1),
+        |acc, k| acc.saturating_add(k.capacity()),
+    );
+    let inputs = virtual_inputs.keys().fold(
+        virtual_inputs
+            .capacity()
+            .saturating_mul(size_of::<(String, Box<crate::el::InputSpec>)>() + 1),
+        |acc, k| acc.saturating_add(k.capacity()).saturating_add(size_of::<crate::el::InputSpec>()),
+    );
+    live.saturating_add(recent_virtuals.estimated_bytes())
+        .saturating_add(culled)
+        .saturating_add(inputs)
 }
 
 #[cfg(test)]

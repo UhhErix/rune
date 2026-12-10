@@ -35,7 +35,7 @@ pub(super) struct OpenTrackLayer {
     pub(super) pinh_paint_opacity: f32,
     pub(super) pinh_opacity: f32,
     pub(super) painted_v: f32,
-    pub(super) counts: [usize; 10],
+    pub(super) counts: [usize; 11],
     pub(super) rect: [f32; 4],
     pub(super) disqualified: bool,
 }
@@ -78,7 +78,7 @@ pub(super) struct OpacityPlan {
 
 #[inline]
 pub(super) fn opacity_slot_source(scene: &rune_motion::Scene, n: &Node) -> Option<OpacitySource> {
-    if n.looping.is_some() { return None; }
+    if n.looping.is_some() || n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) { return None; }
     let store = scene.store();
     let has_active = store.active_len() > 0;
     if !has_active && n.live.is_empty() { return None; }
@@ -251,12 +251,13 @@ impl paint_state::PaintState {
         let c = &self.keep.cycles;
         let now_counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(),
+            c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(),
         ];
         if ot.disqualified || now_counts != ot.counts { return; }
         let mut descendants = Vec::with_capacity(ot.end.saturating_sub(ot.node + 1));
         for (j, m) in nodes.iter().enumerate().take(ot.end).skip(ot.node + 1) {
-            if m.looping.is_some() || m.vis_flags.raise() || m.above.is_some() || m.matched.is_some()
+            if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
+                || m.vis_flags.raise() || m.above.is_some() || m.matched.is_some()
                 || self.is_lifted_anchor(j) || node_blocks_cycle(m)
             {
                 return;
@@ -346,7 +347,7 @@ impl RuntimeCore {
         let c = &self.paint.keep.cycles;
         let counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
-            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(),
+            c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(),
         ];
         self.paint.keep.cycles.open_track = Some(OpenTrackLayer {
             node: info.node, node_id: n.id, end, layer_start: info.layer_start, source,
@@ -373,7 +374,7 @@ impl RuntimeCore {
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
             || self.paint.node_animated_icon || self.paint.keep.cycles.icons.len() != info.icon_start
             || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || presented_rotate_y(&self.scene, n) != 0.0
-            || !n.vis.shadows.is_empty() || n.vis.outline.is_some() || n.vis.has_shape()
+            || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id) || n.vis.outline.is_some() || n.vis.has_shape()
             || n.vis.grid.is_some() || n.input.is_some() || node_blocks_cycle(n)
             || n.text_spec().is_some_and(|t| t.positioned().is_some())
         {
@@ -488,6 +489,7 @@ impl RuntimeCore {
                 let node = &self.tree.nodes[i];
                 if let Some(lt) = node.text().and_then(|t| t.cold.live.as_ref())
                     && lt.is_dirty(node.cold.get().and_then(|c| c.live_text_seen))
+                    && !crate::runtime::selectable::freeze::has_frozen_live_node(&self.edit.selectable.frozen_texts, node)
                 {
                     return Err("a live value");
                 }

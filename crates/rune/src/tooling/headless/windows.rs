@@ -157,7 +157,7 @@ impl HostedWindow {
         );
         let on_ready = app.on_ready.take().filter(|_| args.realtime || args.headless_inspect_socket());
         let on_frame_encoded = app.on_frame_encoded.take();
-        let observability = crate::frame::stage::HostObservability::new(app.observability.take(), Some(&key));
+        let observability = crate::frame::stage::new_host_observability(app.observability.take(), Some(&key));
         let on_services = std::mem::take(&mut app.on_services);
         let settle_ready = app.settle_ready.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
@@ -357,6 +357,8 @@ impl HostedWindow {
         self.menus.drain();
         let _receiving = self.shortcuts.receiving();
         self.app.drain_updates(&mut self.menus);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.app.rt_mut().take_urgent_frame() || requests.woken || requests.urgent { self.inspect.woken = true; }
         if let Some(p) = requests.position {
             self.app.rt_mut().set_window_origin(desktop.to_points(p));
         }

@@ -11,8 +11,8 @@ use taffy::style::{
     AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, BlockContainerStyle,
     BlockItemStyle, BoxGenerationMode, BoxSizing, CompactLength, Contain, CoreStyle, Dimension, Direction, Display,
     FlexDirection, FlexWrap, FlexboxContainerStyle, FlexboxItemStyle, GridAutoFlow, GridContainerStyle, GridItemStyle,
-    GridPlacement, GridTemplateComponent, JustifyContent, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position,
-    RepetitionCount, Style, TextAlign,
+    GridPlacement, GridTemplateComponent, JustifyContent, JustifyItems, JustifySelf, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position,
+    RepetitionCount, Style, TextAlign, TrackSizingFunction,
 };
 use taffy::style_helpers::{TaffyAuto, TaffyZero, fr, length, line, minmax, repeat, span};
 
@@ -129,6 +129,17 @@ fn rect_is_auto_lpa(r: &Rect<LengthPercentageAuto>) -> bool {
 }
 
 #[inline(always)]
+fn has_grid_container_fields(s: &Style) -> bool {
+    !s.grid_template_rows.is_empty()
+        || !s.grid_template_columns.is_empty()
+        || !s.grid_auto_rows.is_empty()
+        || !s.grid_auto_columns.is_empty()
+        || s.grid_template_areas.is_some()
+        || !s.grid_template_column_names.is_empty()
+        || !s.grid_template_row_names.is_empty()
+}
+
+#[inline(always)]
 fn has_cold_fields(s: &Style) -> bool {
     s.display == Display::Grid
         || s.aspect_ratio.is_some()
@@ -148,13 +159,7 @@ fn has_cold_fields(s: &Style) -> bool {
         || s.grid_auto_flow != GridAutoFlow::Row
         || s.grid_row != Line { start: GridPlacement::Auto, end: GridPlacement::Auto }
         || s.grid_column != Line { start: GridPlacement::Auto, end: GridPlacement::Auto }
-        || !s.grid_template_rows.is_empty()
-        || !s.grid_template_columns.is_empty()
-        || !s.grid_auto_rows.is_empty()
-        || !s.grid_auto_columns.is_empty()
-        || s.grid_template_areas.is_some()
-        || !s.grid_template_column_names.is_empty()
-        || !s.grid_template_row_names.is_empty()
+        || has_grid_container_fields(s)
 }
 
 #[inline(always)]
@@ -460,20 +465,28 @@ impl CompactStyle {
     #[inline(never)]
     pub fn modify_cold(&mut self, f: impl FnOnce(&mut Style)) {
         let whole = self.whole_rows();
-        let mut s = match self.extra.take() {
-            Some(b) => *b,
-            None => self.to_style(),
+        let mut next = if let Some(mut b) = self.extra.take() {
+            f(&mut b);
+            Self::from_boxed_style(b)
+        } else {
+            let mut s = self.to_style();
+            f(&mut s);
+            Self::from_style(s)
         };
-        f(&mut s);
-        *self = Self::from_style(s);
         if whole {
-            self.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
+            next.justify_content_u8 |= JUSTIFY_WHOLE_ROWS;
         }
+        *self = next;
     }
 
     #[inline(always)]
     pub fn display(&self) -> Display {
         decode_display(self.mode_flags)
+    }
+
+    #[inline(always)]
+    pub const fn is_hidden(&self) -> bool {
+        (self.mode_flags & MODE_DISPLAY_MASK) == encode_display(Display::None)
     }
 
     #[inline(always)]
@@ -549,6 +562,26 @@ impl CompactStyle {
     #[inline(always)]
     pub fn align_self(&self) -> Option<AlignSelf> {
         unpack_align_self(self.align_self_u8)
+    }
+
+    #[inline(always)]
+    pub fn align_content(&self) -> AlignContent {
+        unpack_align_content(self.align_content_u8)
+    }
+
+    #[inline(always)]
+    pub fn justify_items(&self) -> JustifyItems {
+        GridContainerStyle::justify_items(self)
+    }
+
+    #[inline(always)]
+    pub fn justify_self(&self) -> Option<JustifySelf> {
+        GridItemStyle::justify_self(self)
+    }
+
+    #[inline(always)]
+    pub fn grid_auto_flow(&self) -> GridAutoFlow {
+        GridContainerStyle::grid_auto_flow(self)
     }
 
     #[inline(always)]

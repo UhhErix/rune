@@ -182,7 +182,7 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); w.reset_launch_display(); }
+            { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); }
         }
         self.secure_input.set(false);
         self.idle_inhibit.release();
@@ -227,7 +227,7 @@ impl Host {
         }
         self.app.set_live_visible(false);
         // While the window still shows its last frames.
-        if let Some(trace) = &mut self.trace { trace.settle_presents(crate::frame::present_time::SETTLE); }
+        self.settle_trace_presents();
         if self.keep_running {
             self.drain_frame_presented_with(false);
         } else {
@@ -355,6 +355,7 @@ impl Host {
     pub(in crate::window) fn closes(&self) -> bool { self.life.closes(self.keep_running, self.win.is_some()) }
 
     pub(in crate::window) fn close_hook(&mut self) {
+        self.app.rt_mut().cancel_pending_pastes();
         self.app.run_on_close();
         // Before the window hides or the app exits: a lock or clear must reach the worker.
         self.clipboard.flush_core(self.app.rt_mut());
@@ -461,7 +462,7 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); w.reset_launch_display(); }
+            { w.native.prime.stop(); w.reset_launch_display(); w.native.dot_cycles.clear(); }
         }
         #[cfg(target_os = "windows")]
         self.look_stale();
@@ -552,11 +553,7 @@ impl Host {
                 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
                 if can_park {
                     renderer.clear_for_park();
-                    let rt = self.app.rt();
-                    let snap = renderer.residency_snapshot(rt.residency_window_id(), Some(&rt.text.atlas), Some(&rt.images));
-                    rt.set_gpu_residency(Some(snap));
-                    self.native_handle.set_residency(Some(snap));
-                    crate::render::residency::publish_window_residency(snap);
+                    super::super::gpu_loss::publish_gpu_snapshots(&renderer, self.app.rt(), &self.native_handle);
                     self.retire.retire_now(&gpu, crate::time::now());
                     self.parked_gpu = Some((gpu, renderer));
                 } else {
@@ -600,8 +597,7 @@ impl Host {
             rt.set_wayland_blur_materials(false);
             rt.set_backdrop_opaque_fallback(false);
         }
-        rt.invalidate_text_atlas();
-        rt.drop_images();
+        rt.release_hidden();
     }
 
     /// Drops this host's GPU-owning state (`trace`, `idle_inhibit`, `win`, compositor GPU holds,
@@ -629,7 +625,7 @@ impl Host {
             // Preserve `Host` field drop order (`trace` -> `idle_inhibit` -> `win` -> `gpu`) so
             // tracing and Wayland idle inhibition settle before the surface drops, and surface,
             // compositor holds, and staging readbacks release before `strong_count` or polling.
-            self.trace = None;
+            self.clear_trace();
             self.idle_inhibit.release();
             if self.win.is_some() {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

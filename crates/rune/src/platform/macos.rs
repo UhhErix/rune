@@ -14,6 +14,7 @@ pub(crate) mod aspect_ratio;
 pub(crate) mod cursor;
 pub(crate) mod display_link_recovery;
 pub(crate) mod document;
+pub(crate) mod dot_cycle;
 pub(crate) mod drop;
 pub(crate) mod edr;
 mod geometry;
@@ -22,15 +23,18 @@ mod hold;
 pub(crate) mod help;
 pub(crate) mod launch;
 pub(crate) mod launch_policy;
+pub(crate) mod lookup;
 #[doc(hidden)]
 pub mod panel_bridge;
 mod pointer;
+pub(crate) mod popup;
 pub(crate) mod presence;
 mod presentation;
 pub(crate) mod restorable_state;
 pub(crate) mod services;
 mod surface;
 pub(crate) mod tabbing;
+pub(crate) mod text_scale;
 pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
 
@@ -298,6 +302,8 @@ pub(crate) fn set_exclude_from_capture(window: &winit::window::Window, exclude: 
 
 /// Orders a window front without making it key or activating the app.
 pub(crate) fn show_without_focus(window: &winit::window::Window) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     w.orderFrontRegardless();
 }
@@ -305,6 +311,8 @@ pub(crate) fn show_without_focus(window: &winit::window::Window) {
 /// Orders an initially hidden window front after deferred setup (such as
 /// `MacWindowOptions::restorable_state`), matching winit's `create_window` ordering.
 pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     if focus {
         w.makeKeyAndOrderFront(None);

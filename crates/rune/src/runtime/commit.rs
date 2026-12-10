@@ -65,6 +65,8 @@ pub(crate) mod path;
 pub(in crate::runtime) mod portal;
 pub(super) mod prune;
 #[cfg(test)]
+mod live_unbind_tests;
+#[cfg(test)]
 mod prune_tests;
 pub(super) mod live_size;
 pub(super) mod relayout;
@@ -164,6 +166,8 @@ pub(crate) struct CommitState {
     pub(crate) commits: u64,
     /// Commits whose cause was not purely `CommitWhy::VIRTUAL` (the initial commit counts).
     pub(crate) non_virtual_commits: u64,
+    /// Committing measure passes that ran the app's root `view()`.
+    view_commits: u64,
     commit_gen: u64,
     /// The [`crate::text::TextSystem::text_epoch`] that laid out the committed tree.
     pub(in crate::runtime) text_epoch: u64,
@@ -178,12 +182,12 @@ pub(crate) struct CommitState {
     pub(crate) defaults: cx::ViewDefaults,
     reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
-    layout_gauge: procwatch::Lease,
+    gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
-    /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.
-    key_warnings: Option<Vec<String>>,
+    /// Per-runtime sibling key diagnostics (duplicate keys, opt-in `--tree` warnings, strict mode).
+    pub(in crate::runtime) key_diagnostics: crate::input::key_diagnostics::KeyDiagnostics,
     /// Bounded missing/duplicate/cyclic `OverlayTarget` diagnostics from the last commit.
     portal_warnings: portal::PortalWarnings,
     pub(crate) virtuals: HashMap<String, crate::el::virtual_list::VirtualList>,
@@ -226,15 +230,15 @@ impl CommitState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
-        static LAYOUT_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.layout");
         Self {
             layout: LayoutEngine::new(),
-            layout_gauge: procwatch::Lease::empty(&LAYOUT_GAUGE),
+            gauges: parked_virtuals::CommitGauges::new(),
             memo: Default::default(),
             memo_since: 0,
             apply_scratch: Default::default(),
             commits: 0,
             non_virtual_commits: 0,
+            view_commits: 0,
             commit_gen: 0,
             text_epoch: 0,
             dirty: true,
@@ -246,7 +250,7 @@ impl CommitState {
             commit_why: 0,
             last_commit_kind: None,
             watch: Default::default(),
-            key_warnings: None,
+            key_diagnostics: Default::default(),
             portal_warnings: Default::default(),
             defaults: Default::default(),
             virtuals: HashMap::default(), recent_virtuals: Default::default(),
@@ -370,11 +374,32 @@ impl CommitState {
         self.sync_layout_gauge();
     }
 
-    /// Syncs `rune.runtime.layout` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
+    /// Syncs `rune.runtime.layout` and `rune.runtime.virtuals` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
     #[inline]
     pub(in crate::runtime) fn sync_layout_gauge(&mut self) {
-        if procwatch::gauges_enabled() { self.layout_gauge.set(self.layout.storage_stats().total_retained_bytes + self.apply_scratch.estimated_bytes()); }
+        if procwatch::gauges_enabled() { self.gauges.set_layout(self.layout.storage_stats().total_retained_bytes.saturating_add(self.apply_scratch.estimated_bytes())); }
+        self.sync_virtuals_gauge();
     }
+
+    /// Syncs `rune.runtime.virtuals` across mounted and parked virtual-list tables.
+    #[inline]
+    pub(in crate::runtime) fn sync_virtuals_gauge(&mut self) {
+        if procwatch::gauges_enabled() { self.gauges.set_virtuals(parked_virtuals::virtuals_estimated_bytes(&self.virtuals, &self.recent_virtuals, &self.virtual_culled, &self.virtual_inputs)); }
+    }
+
+    /// Syncs `rune.runtime.scene` from `rune_motion::Scene::estimated_bytes`.
+    #[inline]
+    pub(in crate::runtime) fn sync_scene_gauge(&mut self, scene: &Scene) {
+        if procwatch::gauges_enabled() { self.gauges.set_scene(scene.estimated_bytes()); }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn virtuals_gauge_bytes(&self) -> usize { self.gauges.virtuals_bytes() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn scene_gauge_bytes(&self) -> usize { self.gauges.scene_bytes() }
 
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set};
@@ -396,6 +421,7 @@ impl CommitState {
         self.resize_proportions.rest();
         shrink_set(&mut self.virtual_culled, 16);
         shrink_map(&mut self.virtual_inputs, 16);
+        self.key_diagnostics.rest();
         self.portal_warnings.rest();
         let fit_cap = (self.reuse.above_fit_styles.len().saturating_mul(2)).max(16);
         if self.reuse.above_fit_styles.capacity() > fit_cap {
@@ -430,41 +456,23 @@ impl CommitState {
         self.reuse.scale = scale;
     }
 
-    #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); for v in self.virtuals.values_mut() { v.clear_heights_stamp(); } }
-    #[inline] pub(in crate::runtime) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
+    #[inline] pub(crate) fn clear_memo(&mut self) { self.memo.clear(); self.recent_virtuals.clear(); for v in self.virtuals.values_mut() { v.clear_heights_stamp(); } self.sync_virtuals_gauge(); }
+    #[inline] pub(crate) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
     #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
     #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
     #[cfg(test)] #[inline] pub(in crate::runtime) fn memo_builds(&self) -> usize { self.memo.builds }
     #[cfg(test)] #[inline] pub(crate) fn memo_len(&self) -> usize { self.memo.len() }
     #[cfg(test)] #[inline] pub(crate) fn memo_live_len(&self) -> usize { self.memo.live_len() }
 
-    #[inline]
-    pub(crate) fn enable_key_warnings(&mut self) {
-        self.key_warnings = Some(Vec::new());
-    }
-
-    #[inline]
-    pub(crate) fn key_warnings(&self) -> Option<&[String]> {
-        self.key_warnings.as_deref()
-    }
-
-    #[inline]
-    pub(crate) fn portal_warnings(&self) -> &[String] {
-        self.portal_warnings.warnings()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn portal_relocation_scans(&self) -> u64 {
-        self.portal_warnings.scans()
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn push_key_warning(&mut self, msg: impl FnOnce() -> String) {
-        if let Some(warnings) = self.key_warnings.as_mut() {
-            warnings.push(msg());
-        }
-    }
+    #[inline] pub(crate) fn enable_key_warnings(&mut self) { self.key_diagnostics.enable_warnings(); }
+    #[inline] pub(crate) fn key_warnings(&self) -> Option<&[String]> { self.key_diagnostics.warnings() }
+    #[inline] pub(crate) fn duplicate_keys(&self) -> &[crate::input::key_diagnostics::DuplicateKey] { self.key_diagnostics.duplicate_keys() }
+    #[inline] pub(crate) fn take_duplicate_keys(&mut self) -> Vec<crate::input::key_diagnostics::DuplicateKey> { self.key_diagnostics.take_duplicate_keys() }
+    #[inline] pub(crate) fn set_strict_keys(&mut self, strict: Option<bool>) { self.key_diagnostics.set_strict(strict); }
+    #[inline] pub(crate) fn is_strict_keys(&self) -> bool { self.key_diagnostics.is_strict() }
+    #[inline] pub(crate) fn portal_warnings(&self) -> &[String] { self.portal_warnings.warnings() }
+    #[cfg(test)] #[inline] pub(crate) fn portal_relocation_scans(&self) -> u64 { self.portal_warnings.scans() }
+    #[inline] pub(in crate::runtime) fn push_key_warning(&mut self, msg: impl FnOnce() -> String) { self.key_diagnostics.push_warning(msg); }
 
     #[cfg(test)]
     #[inline]
@@ -678,7 +686,7 @@ pub(super) struct Measurement<'a> {
     pub(super) virtual_culled: &'a mut HashSet<String>,
     pub(super) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
     pub(super) stats: &'a mut FrameStats,
-    pub(super) key_warnings: &'a mut Option<Vec<String>>,
+    pub(super) key_diagnostics: &'a mut crate::input::key_diagnostics::KeyDiagnostics,
     pub(super) portal_warnings: Option<&'a mut portal::PortalWarnings>,
     /// The focused element's path, so an index-built row holding it is still built.
     pub(super) focused: Option<&'a str>,
@@ -707,6 +715,7 @@ pub(super) struct Measurement<'a> {
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
     pub(super) panic: &'a mut panic_recovery::PanicRecovery,
+    pub(super) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(super) keyboard_cues: bool, pub(super) clock: f64, pub(super) live_clock: &'a Arc<()>,
     pub(super) active_drag: Option<crate::dnd::ActiveDrag>,
     pub(super) dnd_preview: Option<El>,
@@ -740,6 +749,7 @@ impl RuntimeCore {
         self.note_drawn_rows();
         self.capture_resize_proportions(tx);
         self.commit.apply_scratch.released_layouts.clear();
+        self.edit.selectable.unfroze_dirty = false;
         self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
@@ -751,7 +761,7 @@ impl RuntimeCore {
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_layout_reads(app, measured, tx);
         for _ in 0..4 {
-            if !self.sync_requested_focus(app, &mut measured.nodes, measured.defaults.no_focus_rescue) { break; }
+            if !self.sync_requested_focus(app, &mut measured.nodes, &measured.memo_reused, measured.defaults.no_focus_rescue) { break; }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
@@ -764,29 +774,36 @@ impl RuntimeCore {
         }
         self.finish_resize_proportions();
         let mut focus_follow_up = self.apply(app, measured, tx) | self.sync_keymap_after_commit();
+        let mut pruned = false;
         for _ in 0..2 {
-            if !focus_follow_up { break; }
+            if !focus_follow_up {
+                self.prune_text_selection();
+                pruned = true;
+                if !self.take_unfroze_dirty() { break; }
+            }
             let follow_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            self.edit.selectable.unfroze_dirty = false;
             self.prepare_keymap_cx();
             let mut next_measured = self.measure_commit(app, &follow_tx);
             next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
             for _ in 0..4 {
-                if !self.sync_requested_focus(app, &mut next_measured.nodes, next_measured.defaults.no_focus_rescue) { break; }
+                if !self.sync_requested_focus(app, &mut next_measured.nodes, &next_measured.memo_reused, next_measured.defaults.no_focus_rescue) { break; }
                 self.discard_measured_for(next_measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
                 next_measured = self.measure(app, &follow_tx);
                 next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
                 if self.kbd.focus_request.is_none() { break; }
             }
             focus_follow_up = self.apply(app, next_measured, &follow_tx) | self.sync_keymap_after_commit();
+            pruned = false;
         }
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
         self.commit.memo.keep_since(self.commit.memo_since);
-        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); }
+        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         self.track_focused_rows();
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
-        self.prune_text_selection();
+        if !pruned { self.prune_text_selection(); }
         self.flush_pending_panic_hook(app);
         budget.end(self.commit.watch.cause);
     }

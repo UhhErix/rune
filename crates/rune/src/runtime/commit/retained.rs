@@ -12,8 +12,10 @@ use super::*;
 
 mod eligibility;
 use eligibility::{
-    arr_close, el_splice_blocker, has_definite_size, move_slice_preserving_inputs,
-    node_subtree_spliceable, path_eq_or_under, rect_close, repair_child_keys,
+    UntouchedScan, arr_close, el_splice_blocker, has_definite_size,
+    is_independent_subtree_container, mark_plans_dirty_to_root, move_slice_preserving_inputs,
+    node_has_external_layout_dep, node_subtree_spliceable, path_eq_or_under, rect_close,
+    repair_child_keys,
 };
 
 /// Maximum direct children of spine ancestors whose rects are checked individually after a splice.
@@ -33,12 +35,14 @@ pub(in crate::runtime) enum SpliceOutcome {
     Fallback,
 }
 
-struct SplicePlan {
+pub(super) struct SplicePlan {
     id: u64,
     path: String,
     old_idx: usize,
     subtree_end: usize,
-    new_idx: usize,
+    pub(super) new_idx: usize,
+    pub(super) new_subtree_end: usize,
+    pub(super) dirty: bool,
     provided: Option<Rc<cx::provided::ScopeNode>>,
     builder: RetainedBuilderFn,
     child: Option<El>,
@@ -53,7 +57,7 @@ impl Measurement<'_> {
         if !crate::memo::take_retained_seen() {
             return;
         }
-        self.expand_retained_node(root, "", 0, cx_out, 0);
+        self.expand_retained_node(root, "", 0, cx_out, 0, true);
         // Any nested `RetainedRegion` constructed during expansion was already expanded
         // recursively above; clear the flag so the post-`window_tree` pass stays an O(1) no-op
         // unless `window_tree` itself built a retained region inside a virtual row.
@@ -79,7 +83,7 @@ impl Measurement<'_> {
         index: usize,
         cx_out: &mut cx::CxCore,
     ) {
-        self.expand_retained_node(el, parent, index, cx_out, 0);
+        self.expand_retained_node(el, parent, index, cx_out, 0, false);
         let _ = crate::memo::take_retained_seen();
     }
 
@@ -90,6 +94,7 @@ impl Measurement<'_> {
         index: usize,
         cx_out: &mut cx::CxCore,
         depth: u8,
+        allow_sibling_reuse: bool,
     ) -> bool {
         if depth >= MAX_NESTED_DEPTH {
             return el.flags.has(ElFlags::HAS_VIRTUAL);
@@ -101,6 +106,7 @@ impl Measurement<'_> {
         {
             return el.flags.has(ElFlags::HAS_VIRTUAL);
         }
+        let retained_plan_built = memo_reuse::take_retained_sibling_candidate(el, allow_sibling_reuse && !own_retained);
         if el.memo.as_ref().is_some_and(|b| b.has_retained) {
             el.expand_memo();
         }
@@ -132,7 +138,7 @@ impl Measurement<'_> {
                 })
             });
             let child_path = node_path(&path, child.key.as_deref(), el.children.len());
-            repair_child_keys(&mut child, &child_path, self.key_warnings);
+            repair_child_keys(&mut child, &child_path, self.key_diagnostics);
             #[cfg(debug_assertions)]
             let snapshot = {
                 let mut out = Vec::new();
@@ -150,7 +156,7 @@ impl Measurement<'_> {
             }
             el.children.push(child);
             if had_static_children {
-                repair_child_keys(el, &path, self.key_warnings);
+                repair_child_keys(el, &path, self.key_diagnostics);
             }
             self.retained.stage(StagedRegion {
                 id: spec.id,
@@ -166,9 +172,13 @@ impl Measurement<'_> {
             });
         }
 
+        let child_allow = allow_sibling_reuse && !own_retained;
         for (i, child) in el.children.iter_mut().enumerate() {
             child_has_virtual |=
-                self.expand_retained_node(child, &path, i, cx_out, depth.saturating_add(1));
+                self.expand_retained_node(child, &path, i, cx_out, depth.saturating_add(1), child_allow);
+        }
+        if let Some(built) = retained_plan_built {
+            memo_reuse::attach_retained_sibling_plan(el, &path, built, self.focused, self.retained);
         }
         if child_has_virtual {
             el.flags.set(ElFlags::HAS_VIRTUAL, true);
@@ -257,6 +267,7 @@ impl Measurement<'_> {
             let direct_in_growth = container.in_row() == RowLayout::Free
                 && container.parent().is_some_and(|p| self.nodes[p].growth.is_some());
             if direct_in_growth
+                || container.hidden
                 || container.scroll.is_some()
                 || container.growth.is_some()
                 || container.virtual_list()
@@ -316,6 +327,8 @@ impl Measurement<'_> {
                 old_idx,
                 subtree_end,
                 new_idx: 0,
+                new_subtree_end: 0,
+                dirty: false,
                 provided: entry.provided.clone(),
                 builder: entry.builder.clone(),
                 child: None,
@@ -358,7 +371,8 @@ impl Measurement<'_> {
         #[cfg(test)]
         let mut built_order = Vec::with_capacity(plans.len());
 
-        let key_warnings = &mut *self.key_warnings;
+        self.key_diagnostics.begin_commit();
+        let key_diagnostics = &mut *self.key_diagnostics;
         let mut run_builders = || {
             crate::text::lend(&mut *text, || {
                 for plan in &mut plans {
@@ -379,7 +393,7 @@ impl Measurement<'_> {
                     });
                     #[cfg(test)]
                     built_order.push(plan.id);
-                    repair_child_keys(&mut child, &plan.path, key_warnings);
+                    repair_child_keys(&mut child, &plan.path, key_diagnostics);
                     if child_cx.zoom.to_bits() != base_zoom.to_bits()
                         || child_cx.reduced_motion != base_reduced_motion
                         || child_cx.time_scale.to_bits() != base_time_scale.to_bits()
@@ -471,7 +485,14 @@ impl Measurement<'_> {
         }
 
         let scale = self.env.scale;
+        let prev_text_epoch = text.text_epoch();
+        text.sync_external_fonts();
+        let text_epoch = text.text_epoch();
         let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
+        let mut can_subtree = taffy.supports_subtree_layout()
+            && !self.content_sizing.fits_any()
+            && text_epoch == prev_text_epoch;
+        let mut scan = UntouchedScan::new(text_epoch, scale.to_bits());
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
@@ -538,6 +559,8 @@ impl Measurement<'_> {
                     committing: self.committing,
                     committed: &empty_committed,
                     committed_lists: &empty_committed,
+                    committed_siblings: None,
+                    retained: None,
                     pending,
                     reused,
                     path_ids: &mut *self.path_ids,
@@ -546,6 +569,8 @@ impl Measurement<'_> {
                     live_clock: Some((self.live_clock, self.clock)),
                     lands: false,
                     missed_virtual_memo: false,
+                    frozen_texts: self.frozen_texts,
+                    frozen_applied: 0,
                 };
                 let (kid_slot, kid_dirty) = if let Some(child_el) = plan.child.take() {
                     flatten::flatten_with_buf(
@@ -583,12 +608,17 @@ impl Measurement<'_> {
                     kid_dirty,
                 );
                 debug_assert_eq!(synced_slot, container_taffy);
-                if dirty {
-                    taffy.mark_dirty_and_ancestors(
-                        container_taffy,
-                        std::iter::successors(nodes[new_container_idx].parent(), |&p| nodes[p].parent())
-                            .map(|p| nodes[p].taffy),
-                    );
+                plan.dirty = dirty;
+                plan.new_subtree_end = nodes.len();
+                if can_subtree {
+                    for n in &nodes[(new_container_idx + 1)..plan.new_subtree_end] {
+                        if node_has_external_layout_dep(n)
+                            || n.text_spec().is_some_and(|t| t.cold.trailing_last_line.is_some())
+                        {
+                            can_subtree = false;
+                            break;
+                        }
+                    }
                 }
                 old_idx = plan.subtree_end;
             } else if on_spine[old_idx] {
@@ -600,6 +630,7 @@ impl Measurement<'_> {
                     &mut old_to_new,
                     &mut taffy,
                     &mut reused,
+                    &mut scan,
                 );
                 old_idx += 1;
             } else {
@@ -623,6 +654,7 @@ impl Measurement<'_> {
                     &mut old_to_new,
                     &mut taffy,
                     &mut reused,
+                    &mut scan,
                 );
                 old_idx = sub_end;
             }
@@ -637,8 +669,36 @@ impl Measurement<'_> {
 
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
-        let (layout, mut nodes, above_fit_styles) =
-            self.solve(text, taffy, root_id, nodes, &reused);
+        let can_subtree = can_subtree
+            && !scan.has_external_dep
+            && plans
+                .iter()
+                .all(|p| is_independent_subtree_container(&taffy, &nodes, p.new_idx));
+        let (layout, mut nodes, above_fit_styles) = if can_subtree
+            && self.try_solve_retained_subtrees(
+                text,
+                &mut taffy,
+                &mut nodes,
+                &plans,
+                &reused,
+                &scan,
+                text_epoch,
+            )
+        {
+            (taffy, nodes, Vec::new())
+        } else {
+            mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, can_subtree);
+            if text.text_epoch() != text_epoch {
+                for n in nodes.iter().filter(|n| n.text().is_some()) {
+                    taffy.mark_dirty_and_ancestors(
+                        n.taffy,
+                        std::iter::successors(n.parent(), |&p| nodes[p].parent())
+                            .map(|p| nodes[p].taffy),
+                    );
+                }
+            }
+            self.solve(text, taffy, root_id, nodes, &reused)
+        };
 
         let mut bounds_ok = !too_many_siblings
             || plans
@@ -665,7 +725,7 @@ impl Measurement<'_> {
         if bounds_ok && (!self.virtuals.is_empty() || !self.virtual_items.is_empty()) {
             let saved_scrolls = self.scrolls.clone();
             let saved_touch = *self.touch_scroll;
-            if self.measure_virtuals(&nodes, false, None) || self.windows_move() {
+            if self.measure_virtuals(&nodes, false, None) || self.windows_move(&nodes) {
                 *self.scrolls = saved_scrolls;
                 *self.touch_scroll = saved_touch;
                 bounds_ok = false;
@@ -673,6 +733,10 @@ impl Measurement<'_> {
         }
 
         if !bounds_ok {
+            let mut layout = layout;
+            if can_subtree {
+                mark_plans_dirty_to_root(&mut layout, &nodes, &plans, true);
+            }
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
@@ -727,3 +791,6 @@ impl Measurement<'_> {
         })
     }
 }
+
+#[cfg(test)]
+mod subtree_layout_tests;

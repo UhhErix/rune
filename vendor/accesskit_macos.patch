@@ -1,7 +1,16 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index c378985..21092a4 100644
+index c378985d4..572358efd 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
+@@ -12,7 +12,7 @@
+ [package]
+ edition = "2024"
+ rust-version = "1.87"
+-name = "accesskit_macos"
++name = "rune-accesskit-macos"
+ version = "0.27.2"
+ authors = ["The AccessKit contributors"]
+ build = false
 @@ -39,11 +39,6 @@ default-target = "x86_64-apple-darwin"
  name = "accesskit_macos"
  path = "src/lib.rs"
@@ -29,19 +38,1177 @@ index c378985..21092a4 100644
 -
 -[dev-dependencies.libtest-mimic]
 -version = "0.8.2"
+diff --git a/src/adapter.rs b/src/adapter.rs
+index 86b4b00..ef4dc8f 100644
+--- a/src/adapter.rs
++++ b/src/adapter.rs
+@@ -75,6 +75,7 @@ impl ActionHandler for PlaceholderActionHandler {
+ #[derive(Debug)]
+ pub struct Adapter {
+     state: State,
++    is_view_focused: bool,
+ }
+ 
+ impl Adapter {
+@@ -100,7 +101,10 @@ impl Adapter {
+             action_handler: Rc::new(ActionHandlerWrapper::new(action_handler)),
+             mtm,
+         };
+-        Self { state }
++        Self {
++            state,
++            is_view_focused,
++        }
+     }
+ 
+     /// If and only if the tree has been initialized, call the provided function
+@@ -149,6 +153,7 @@ impl Adapter {
+     /// If a [`QueuedEvents`] instance is returned, the caller must call
+     /// [`QueuedEvents::raise`] on it.
+     pub fn update_view_focus_state(&mut self, is_focused: bool) -> Option<QueuedEvents> {
++        self.is_view_focused = is_focused;
+         match &mut self.state {
+             State::Inactive {
+                 is_view_focused, ..
+@@ -171,6 +176,92 @@ impl Adapter {
+         }
+     }
+ 
++    fn make_placeholder_context(view: WeakId<NSView>, mtm: MainThreadMarker) -> Rc<Context> {
++        let placeholder_update = TreeUpdate {
++            nodes: vec![(PLACEHOLDER_ROOT_ID, Node::new(Role::Window))],
++            tree: Some(TreeInfo::new(PLACEHOLDER_ROOT_ID)),
++            tree_id: TreeId::ROOT,
++            focus: PLACEHOLDER_ROOT_ID,
++        };
++        let placeholder_tree = Tree::new(placeholder_update, false);
++        Context::new(
++            view,
++            placeholder_tree,
++            Rc::new(ActionHandlerWrapper::new(PlaceholderActionHandler {})),
++            mtm,
++        )
++    }
++
++    // Rune (vendor/accesskit_macos.patch): transition Inactive -> Placeholder on
++    // host-initiated activation (e.g. NSApplication AXManualAccessibility /
++    // AXEnhancedUserInterface) without re-invoking ActivationHandler, so the
++    // very next update_if_active populates the active tree.
++    pub fn activate_placeholder(&mut self) -> bool {
++        let (placeholder_context, is_view_focused, action_handler) = match &self.state {
++            State::Inactive {
++                view,
++                is_view_focused,
++                action_handler,
++                mtm,
++            } => (
++                Self::make_placeholder_context(view.clone(), *mtm),
++                *is_view_focused,
++                Rc::clone(action_handler),
++            ),
++            State::Placeholder { .. } | State::Active(_) => return false,
++        };
++        self.state = State::Placeholder {
++            placeholder_context,
++            is_view_focused,
++            action_handler,
++        };
++        true
++    }
++
++    // Rune (vendor/accesskit_macos.patch): reset Placeholder/Active -> Inactive
++    // and return the old Context so callers holding a RefCell borrow can drop it
++    // after releasing the borrow (Context::drop posts NSAccessibilityUIElementDestroyedNotification).
++    pub(crate) fn take_active_state(&mut self) -> Option<Rc<Context>> {
++        let (view, action_handler, mtm) = match &self.state {
++            State::Inactive { .. } => return None,
++            State::Placeholder {
++                placeholder_context,
++                action_handler,
++                ..
++            } => (
++                placeholder_context.view.clone(),
++                Rc::clone(action_handler),
++                placeholder_context.mtm,
++            ),
++            State::Active(context) => (
++                context.view.clone(),
++                Rc::clone(&context.action_handler),
++                context.mtm,
++            ),
++        };
++        let prev = std::mem::replace(
++            &mut self.state,
++            State::Inactive {
++                view,
++                is_view_focused: self.is_view_focused,
++                action_handler,
++                mtm,
++            },
++        );
++        match prev {
++            State::Active(context) => Some(context),
++            State::Placeholder {
++                placeholder_context,
++                ..
++            } => Some(placeholder_context),
++            State::Inactive { .. } => None,
++        }
++    }
++
++    pub fn deactivate(&mut self) -> bool {
++        self.take_active_state().is_some()
++    }
++
+     fn get_or_init_context<H: ActivationHandler + ?Sized>(
+         &mut self,
+         activation_handler: &mut H,
+@@ -190,19 +281,7 @@ impl Adapter {
+                     result
+                 }
+                 None => {
+-                    let placeholder_update = TreeUpdate {
+-                        nodes: vec![(PLACEHOLDER_ROOT_ID, Node::new(Role::Window))],
+-                        tree: Some(TreeInfo::new(PLACEHOLDER_ROOT_ID)),
+-                        tree_id: TreeId::ROOT,
+-                        focus: PLACEHOLDER_ROOT_ID,
+-                    };
+-                    let placeholder_tree = Tree::new(placeholder_update, false);
+-                    let placeholder_context = Context::new(
+-                        view.clone(),
+-                        placeholder_tree,
+-                        Rc::new(ActionHandlerWrapper::new(PlaceholderActionHandler {})),
+-                        *mtm,
+-                    );
++                    let placeholder_context = Self::make_placeholder_context(view.clone(), *mtm);
+                     let result = Rc::clone(&placeholder_context);
+                     self.state = State::Placeholder {
+                         placeholder_context,
 diff --git a/src/event.rs b/src/event.rs
-index 445419c..51090be 100644
+index 445419c..7dc7416 100644
 --- a/src/event.rs
 +++ b/src/event.rs
-@@ -14,6 +14,7 @@ use std::{collections::VecDeque, rc::Rc};
+@@ -14,8 +14,989 @@ use std::{collections::VecDeque, rc::Rc};
  use crate::{
      context::Context,
      filters::filter,
-+    long_text::long_text,
-     node::{NodeWrapper, Value},
+-    node::{NodeWrapper, Value},
++    long_text::{Text, Unit, drawn_state, long_text},
++    node::{NodeWrapper, PlatformNode, Value},
  };
++use accesskit_consumer::TextPosition;
++use objc2::rc::Id;
++
++// Rune (vendor/accesskit_macos.patch): AppKit/WebKit `AXSelectedTextChanged` userInfo keys and
++// platform enum values consumed by VoiceOver.
++pub(crate) const AX_TEXT_STATE_CHANGE_TYPE_KEY: &str = "AXTextStateChangeType";
++pub(crate) const AX_TEXT_SELECTION_DIRECTION_KEY: &str = "AXTextSelectionDirection";
++pub(crate) const AX_TEXT_SELECTION_GRANULARITY_KEY: &str = "AXTextSelectionGranularity";
++pub(crate) const AX_TEXT_STATE_SYNC_KEY: &str = "AXTextStateSync";
++pub(crate) const AX_TEXT_SELECTION_CHANGED_FOCUS_KEY: &str = "AXTextSelectionChangedFocus";
++pub(crate) const AX_TEXT_CHANGE_ELEMENT_KEY: &str = "AXTextChangeElement";
++pub(crate) const AX_TEXT_EDIT_TYPE_KEY: &str = "AXTextEditType";
++
++#[repr(usize)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[allow(dead_code)]
++pub(crate) enum TextStateChangeType {
++    Unknown = 0,
++    Edit = 1,
++    SelectionMove = 2,
++    SelectionExtend = 3,
++    SelectionBoundary = 4,
++}
++
++#[repr(usize)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[allow(dead_code)]
++pub(crate) enum TextSelectionDirection {
++    Unknown = 0,
++    Beginning = 1,
++    End = 2,
++    Previous = 3,
++    Next = 4,
++    Discontiguous = 5,
++}
++
++#[repr(usize)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[allow(dead_code)]
++pub(crate) enum TextSelectionGranularity {
++    Unknown = 0,
++    Character = 1,
++    Word = 2,
++    Line = 3,
++    Sentence = 4,
++    Paragraph = 5,
++    Page = 6,
++    Document = 7,
++}
++
++#[repr(usize)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[allow(dead_code)]
++pub(crate) enum TextEditType {
++    Unknown = 0,
++    Delete = 1,
++    Insert = 2,
++    Typing = 3,
++    Dictation = 4,
++    Cut = 5,
++    Paste = 6,
++    AttributesChange = 7,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct TextSelectionChange {
++    pub(crate) change_type: TextStateChangeType,
++    pub(crate) direction: TextSelectionDirection,
++    pub(crate) granularity: TextSelectionGranularity,
++    pub(crate) edit_type: Option<TextEditType>,
++    pub(crate) state_sync: bool,
++    pub(crate) changed_focus: bool,
++}
++
++fn set_user_info_object(
++    user_info: &mut NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>,
++    key: &str,
++    value: &AnyObject,
++) {
++    let key = NSString::from_str(key);
++    unsafe {
++        user_info.setObject_forKey(value, ProtocolObject::from_ref(&*key));
++    }
++}
++
++fn build_text_selection_user_info(
++    platform_node: &PlatformNode,
++    change: TextSelectionChange,
++) -> Id<NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>> {
++    let mut user_info =
++        NSMutableDictionary::<NSAccessibilityNotificationUserInfoKey, AnyObject>::new();
++
++    let change_type = NSNumber::new_usize(change.change_type as usize);
++    set_user_info_object(
++        &mut user_info,
++        AX_TEXT_STATE_CHANGE_TYPE_KEY,
++        &*change_type,
++    );
++
++    let direction = NSNumber::new_usize(change.direction as usize);
++    set_user_info_object(
++        &mut user_info,
++        AX_TEXT_SELECTION_DIRECTION_KEY,
++        &*direction,
++    );
++
++    let granularity = NSNumber::new_usize(change.granularity as usize);
++    set_user_info_object(
++        &mut user_info,
++        AX_TEXT_SELECTION_GRANULARITY_KEY,
++        &*granularity,
++    );
++
++    let state_sync = NSNumber::new_bool(change.state_sync);
++    set_user_info_object(&mut user_info, AX_TEXT_STATE_SYNC_KEY, &*state_sync);
++
++    let changed_focus = NSNumber::new_bool(change.changed_focus);
++    set_user_info_object(
++        &mut user_info,
++        AX_TEXT_SELECTION_CHANGED_FOCUS_KEY,
++        &*changed_focus,
++    );
++
++    set_user_info_object(&mut user_info, AX_TEXT_CHANGE_ELEMENT_KEY, platform_node);
++
++    if let Some(edit_type) = change.edit_type {
++        let edit_type = NSNumber::new_usize(edit_type as usize);
++        set_user_info_object(&mut user_info, AX_TEXT_EDIT_TYPE_KEY, &*edit_type);
++    }
++
++    user_info
++}
++
++fn text_run_filter(root_id: FullNodeId, node: &NodeRef) -> FilterResult {
++    if node.id() == root_id || node.role() == Role::TextRun {
++        FilterResult::Include
++    } else {
++        FilterResult::ExcludeNode
++    }
++}
++
++fn has_valid_text_run_selection(node: &NodeRef) -> bool {
++    let Some(sel) = node.raw_text_selection() else {
++        return false;
++    };
++    let root_id = node.id();
++    let mut found_anchor = false;
++    let mut found_focus = false;
++    for run in node.filtered_children(move |n| text_run_filter(root_id, n)) {
++        let (local, _) = run.locate();
++        if local == sel.anchor.node {
++            found_anchor = true;
++        }
++        if local == sel.focus.node {
++            found_focus = true;
++        }
++        if found_anchor && found_focus {
++            return true;
++        }
++    }
++    false
++}
++
++/// Streaming comparison of two `supports_text_ranges()` nodes' raw `TextRun` strings,
++/// returning `(differs, old_usv_len, new_usv_len)` without allocating.
++fn compare_text_runs(old_node: &NodeRef, new_node: &NodeRef) -> (bool, usize, usize) {
++    let old_id = old_node.id();
++    let new_id = new_node.id();
++    let mut old_runs = old_node
++        .filtered_children(move |n| text_run_filter(old_id, n))
++        .map(|n| n.data().value().unwrap_or_default().as_bytes());
++    let mut new_runs = new_node
++        .filtered_children(move |n| text_run_filter(new_id, n))
++        .map(|n| n.data().value().unwrap_or_default().as_bytes());
++
++    let mut old_cur: &[u8] = &[];
++    let mut new_cur: &[u8] = &[];
++    let mut differs = false;
++    loop {
++        while old_cur.is_empty() {
++            match old_runs.next() {
++                Some(slice) => old_cur = slice,
++                None => break,
++            }
++        }
++        while new_cur.is_empty() {
++            match new_runs.next() {
++                Some(slice) => new_cur = slice,
++                None => break,
++            }
++        }
++        if old_cur.is_empty() || new_cur.is_empty() {
++            if !old_cur.is_empty() || !new_cur.is_empty() {
++                differs = true;
++            }
++            break;
++        }
++        let n = old_cur.len().min(new_cur.len());
++        if old_cur[..n] != new_cur[..n] {
++            differs = true;
++            break;
++        }
++        old_cur = &old_cur[n..];
++        new_cur = &new_cur[n..];
++    }
++
++    let old_usv = old_node.document_end().to_global_usv_index();
++    let new_usv = new_node.document_end().to_global_usv_index();
++    (differs || old_usv != new_usv, old_usv, new_usv)
++}
++
++fn classify_edit(
++    old_len: usize,
++    new_len: usize,
++    old_sel: Option<(usize, usize)>,
++    new_sel: Option<(usize, usize)>,
++    state_sync: bool,
++    changed_focus: bool,
++) -> TextSelectionChange {
++    let (old_start, old_focus, old_sel_len) = match old_sel {
++        Some((a, f)) => (a.min(f), f, a.abs_diff(f)),
++        None => (0, 0, 0),
++    };
++    let new_focus = new_sel.map(|(_, f)| f);
++    let remaining_after_sel = old_len.saturating_sub(old_sel_len);
++
++    let (edit_type, direction, granularity) = if old_sel_len == 0 && new_len > old_len {
++        let inserted = new_len - old_len;
++        let edit_type = if inserted == 1 {
++            TextEditType::Typing
++        } else {
++            TextEditType::Insert
++        };
++        let direction = match new_focus {
++            Some(nf) if nf > old_focus => TextSelectionDirection::Next,
++            Some(nf) if nf < old_focus => TextSelectionDirection::Previous,
++            _ => TextSelectionDirection::Next,
++        };
++        let granularity = if inserted == 1 {
++            TextSelectionGranularity::Character
++        } else {
++            TextSelectionGranularity::Unknown
++        };
++        (edit_type, direction, granularity)
++    } else if new_len <= remaining_after_sel && new_len < old_len {
++        let deleted = old_len - new_len;
++        let direction = match new_focus {
++            Some(nf) if nf < old_focus => TextSelectionDirection::Previous,
++            Some(nf) if nf > old_focus => TextSelectionDirection::Next,
++            _ => TextSelectionDirection::Unknown,
++        };
++        let granularity = if old_sel_len == 0 && deleted == 1 {
++            TextSelectionGranularity::Character
++        } else {
++            TextSelectionGranularity::Unknown
++        };
++        (TextEditType::Delete, direction, granularity)
++    } else if old_sel_len > 0 && new_len > remaining_after_sel {
++        let inserted = new_len - remaining_after_sel;
++        let edit_type = if inserted == 1 {
++            TextEditType::Typing
++        } else {
++            TextEditType::Insert
++        };
++        let direction = match new_focus {
++            Some(nf) if nf > old_start => TextSelectionDirection::Next,
++            Some(nf) if nf < old_start => TextSelectionDirection::Previous,
++            _ => TextSelectionDirection::Unknown,
++        };
++        let granularity = if inserted == 1 {
++            TextSelectionGranularity::Character
++        } else {
++            TextSelectionGranularity::Unknown
++        };
++        (edit_type, direction, granularity)
++    } else {
++        let direction = match (old_sel, new_focus) {
++            (Some(_), Some(nf)) if nf > old_focus => TextSelectionDirection::Next,
++            (Some(_), Some(nf)) if nf < old_focus => TextSelectionDirection::Previous,
++            _ => TextSelectionDirection::Unknown,
++        };
++        (
++            TextEditType::Unknown,
++            direction,
++            TextSelectionGranularity::Unknown,
++        )
++    };
++
++    TextSelectionChange {
++        change_type: TextStateChangeType::Edit,
++        direction,
++        granularity,
++        edit_type: Some(edit_type),
++        state_sync,
++        changed_focus,
++    }
++}
++
++fn classify_long_edit(
++    old_text: Text,
++    new_text: Text,
++    old_anchor: usize,
++    old_focus: usize,
++    new_focus: usize,
++    state_sync: bool,
++    changed_focus: bool,
++) -> TextSelectionChange {
++    let old_len = old_text.len();
++    let new_len = new_text.len();
++    let old_start = old_anchor.min(old_focus);
++    let old_sel_bytes = old_anchor.abs_diff(old_focus);
++    let remaining_bytes = old_len.saturating_sub(old_sel_bytes);
++
++    let (edit_type, direction, granularity) = if old_sel_bytes == 0 && new_len > old_len {
++        let delta = new_len - old_len;
++        let single_char = delta <= 4
++            && new_focus >= old_focus
++            && new_focus - old_focus == delta
++            && new_text.slice(old_focus, new_focus).chars().count() == 1;
++        let edit_type = if single_char {
++            TextEditType::Typing
++        } else {
++            TextEditType::Insert
++        };
++        let direction = if new_focus < old_focus {
++            TextSelectionDirection::Previous
++        } else {
++            TextSelectionDirection::Next
++        };
++        let granularity = if single_char {
++            TextSelectionGranularity::Character
++        } else {
++            TextSelectionGranularity::Unknown
++        };
++        (edit_type, direction, granularity)
++    } else if new_len <= remaining_bytes && new_len < old_len {
++        let delta = old_len - new_len;
++        let single_char = old_sel_bytes == 0
++            && delta <= 4
++            && old_focus >= new_focus
++            && old_focus - new_focus == delta
++            && old_text.slice(new_focus, old_focus).chars().count() == 1;
++        let direction = if new_focus < old_focus {
++            TextSelectionDirection::Previous
++        } else if new_focus > old_focus {
++            TextSelectionDirection::Next
++        } else {
++            TextSelectionDirection::Unknown
++        };
++        let granularity = if single_char {
++            TextSelectionGranularity::Character
++        } else {
++            TextSelectionGranularity::Unknown
++        };
++        (TextEditType::Delete, direction, granularity)
++    } else if old_sel_bytes > 0 && new_len > remaining_bytes {
++        let delta = new_len - remaining_bytes;
++        let single_char = delta <= 4
++            && new_focus >= old_start
++            && new_focus - old_start == delta
++            && new_text.slice(old_start, new_focus).chars().count() == 1;
++        let edit_type = if single_char {
++            TextEditType::Typing
++        } else {
++            TextEditType::Insert
++        };
++        let direction = if new_focus > old_start {
++            TextSelectionDirection::Next
++        } else if new_focus < old_start {
++            TextSelectionDirection::Previous
++        } else {
++            TextSelectionDirection::Unknown
++        };
++        let granularity = if single_char {
++            TextSelectionGranularity::Character
++        } else {
++            TextSelectionGranularity::Unknown
++        };
++        (edit_type, direction, granularity)
++    } else {
++        let direction = if new_focus > old_focus {
++            TextSelectionDirection::Next
++        } else if new_focus < old_focus {
++            TextSelectionDirection::Previous
++        } else {
++            TextSelectionDirection::Unknown
++        };
++        (
++            TextEditType::Unknown,
++            direction,
++            TextSelectionGranularity::Unknown,
++        )
++    };
++
++    TextSelectionChange {
++        change_type: TextStateChangeType::Edit,
++        direction,
++        granularity,
++        edit_type: Some(edit_type),
++        state_sync,
++        changed_focus,
++    }
++}
++
++fn selection_direction(
++    old_anchor: usize,
++    old_focus: usize,
++    new_anchor: usize,
++    new_focus: usize,
++    doc_len: usize,
++) -> TextSelectionDirection {
++    let old_is_caret = old_anchor == old_focus;
++    let new_is_caret = new_anchor == new_focus;
++    let old_start = old_anchor.min(old_focus);
++    let old_end = old_anchor.max(old_focus);
++    let new_start = new_anchor.min(new_focus);
++    let new_end = new_anchor.max(new_focus);
++
++    if !old_is_caret && new_is_caret && new_focus == old_start {
++        TextSelectionDirection::Previous
++    } else if !old_is_caret && new_is_caret && new_focus == old_end {
++        TextSelectionDirection::Next
++    } else if !new_is_caret
++        && old_anchor != new_anchor
++        && new_start == 0
++        && new_end == doc_len
++        && doc_len > 0
++    {
++        if new_focus >= new_anchor {
++            TextSelectionDirection::Next
++        } else {
++            TextSelectionDirection::Previous
++        }
++    } else if new_focus > old_focus {
++        TextSelectionDirection::Next
++    } else if new_focus < old_focus {
++        TextSelectionDirection::Previous
++    } else if new_anchor > old_anchor {
++        TextSelectionDirection::Next
++    } else if new_anchor < old_anchor {
++        TextSelectionDirection::Previous
++    } else {
++        TextSelectionDirection::Unknown
++    }
++}
++
++fn range_is_whitespace_only<'a>(start: &TextPosition<'a>, end: &TextPosition<'a>) -> bool {
++    let mut range = start.to_degenerate_range();
++    range.set_end(*end);
++    let text = range.text();
++    !text.is_empty() && text.chars().all(char::is_whitespace)
++}
++
++fn is_character_step_text_runs<'a>(
++    from: &TextPosition<'a>,
++    from_u16: usize,
++    to_u16: usize,
++) -> bool {
++    if from_u16 < to_u16 {
++        !from.is_document_end() && from.forward_to_character_end().to_global_utf16_index() == to_u16
++    } else if to_u16 < from_u16 {
++        !from.is_document_start()
++            && from.backward_to_character_start().to_global_utf16_index() == to_u16
++    } else {
++        false
++    }
++}
++
++fn is_word_step_forward<'a>(
++    from: &TextPosition<'a>,
++    to: &TextPosition<'a>,
++    to_u16: usize,
++) -> bool {
++    let ws1 = from.forward_to_word_start();
++    let ws1_u16 = ws1.to_global_utf16_index();
++    if to_u16 == ws1_u16 {
++        return true;
++    }
++    if to_u16 < ws1_u16 {
++        return range_is_whitespace_only(to, &ws1);
++    }
++    if range_is_whitespace_only(from, &ws1) {
++        let ws2 = ws1.forward_to_word_start();
++        let ws2_u16 = ws2.to_global_utf16_index();
++        if to_u16 == ws2_u16 {
++            return true;
++        }
++        if to_u16 < ws2_u16 {
++            return range_is_whitespace_only(to, &ws2);
++        }
++    }
++    false
++}
++
++fn is_word_step_backward<'a>(from: &TextPosition<'a>, to_u16: usize) -> bool {
++    !from.is_document_start() && from.backward_to_word_start().to_global_utf16_index() == to_u16
++}
++
++fn is_line_end_target<'a>(
++    from: &TextPosition<'a>,
++    to: &TextPosition<'a>,
++    to_u16: usize,
++) -> bool {
++    let line_end = from.forward_to_line_end();
++    let line_end_u16 = line_end.to_global_utf16_index();
++    if to_u16 == line_end_u16 {
++        return true;
++    }
++    to.is_paragraph_separator()
++        && !to.is_document_end()
++        && to.forward_to_character_end().to_global_utf16_index() == line_end_u16
++}
++
++fn is_paragraph_end_target<'a>(
++    from: &TextPosition<'a>,
++    to: &TextPosition<'a>,
++    to_u16: usize,
++) -> bool {
++    let para_end = from.forward_to_paragraph_end();
++    let para_end_u16 = para_end.to_global_utf16_index();
++    if to_u16 == para_end_u16 {
++        return true;
++    }
++    to.is_paragraph_separator()
++        && !to.is_document_end()
++        && to.forward_to_character_end().to_global_utf16_index() == para_end_u16
++}
++
++fn step_granularity_text_runs<'a>(
++    node: &NodeRef<'a>,
++    from: &TextPosition<'a>,
++    from_u16: usize,
++    to: &TextPosition<'a>,
++    to_u16: usize,
++    doc_u16: usize,
++) -> TextSelectionGranularity {
++    if from_u16 == to_u16 {
++        return TextSelectionGranularity::Unknown;
++    }
++    if is_character_step_text_runs(from, from_u16, to_u16) {
++        return TextSelectionGranularity::Character;
++    }
++    let from_line = from.to_line_index();
++    let to_line = to.to_line_index();
++    let forward = to_u16 > from_u16;
++
++    if !node.is_password_input() && from_line == to_line {
++        let word = if forward {
++            is_word_step_forward(from, to, to_u16)
++        } else {
++            is_word_step_backward(from, to_u16)
++        };
++        if word {
++            return TextSelectionGranularity::Word;
++        }
++    }
++
++    if from_line.abs_diff(to_line) == 1 {
++        return TextSelectionGranularity::Line;
++    }
++    if from_line == to_line {
++        let line_edge = if forward {
++            is_line_end_target(from, to, to_u16)
++        } else {
++            to.is_line_start()
++        };
++        if line_edge {
++            return TextSelectionGranularity::Line;
++        }
++    }
++
++    let paragraph = if forward {
++        from.forward_to_paragraph_start().to_global_utf16_index() == to_u16
++            || is_paragraph_end_target(from, to, to_u16)
++    } else {
++        !from.is_document_start()
++            && from.backward_to_paragraph_start().to_global_utf16_index() == to_u16
++    };
++    if paragraph {
++        return TextSelectionGranularity::Paragraph;
++    }
++
++    if to_u16 == 0 || to_u16 == doc_u16 {
++        return TextSelectionGranularity::Document;
++    }
++
++    TextSelectionGranularity::Unknown
++}
++
++fn range_granularity_text_runs<'a>(
++    node: &NodeRef<'a>,
++    anchor: &TextPosition<'a>,
++    focus: &TextPosition<'a>,
++    doc_u16: usize,
++) -> TextSelectionGranularity {
++    let a_u16 = anchor.to_global_utf16_index();
++    let f_u16 = focus.to_global_utf16_index();
++    let (start, end, start_u16, end_u16) = if a_u16 <= f_u16 {
++        (anchor, focus, a_u16, f_u16)
++    } else {
++        (focus, anchor, f_u16, a_u16)
++    };
++    if start_u16 == 0 && end_u16 == doc_u16 && doc_u16 > 0 {
++        return TextSelectionGranularity::Document;
++    }
++    if !node.is_password_input()
++        && start.is_word_start()
++        && start.to_line_index() == end.to_line_index()
++        && is_word_step_forward(start, end, end_u16)
++    {
++        return TextSelectionGranularity::Word;
++    }
++    if start.is_line_start() && is_line_end_target(start, end, end_u16) {
++        return TextSelectionGranularity::Line;
++    }
++    if start.is_paragraph_start() && is_paragraph_end_target(start, end, end_u16) {
++        return TextSelectionGranularity::Paragraph;
++    }
++    TextSelectionGranularity::Unknown
++}
++
++fn is_word_step_forward_long(text: Text, from: usize, to: usize) -> bool {
++    let ws1 = text.next(from, Unit::Word);
++    if to == ws1 {
++        return true;
++    }
++    if to < ws1 {
++        let tail = text.slice(to, ws1);
++        return !tail.is_empty() && tail.chars().all(char::is_whitespace);
++    }
++    let gap = text.slice(from, ws1);
++    if !gap.is_empty() && gap.chars().all(char::is_whitespace) {
++        let ws2 = text.next(ws1, Unit::Word);
++        if to == ws2 {
++            return true;
++        }
++        if to < ws2 {
++            let tail = text.slice(to, ws2);
++            return !tail.is_empty() && tail.chars().all(char::is_whitespace);
++        }
++    }
++    false
++}
++
++fn line_end_matches_long(text: Text, line_end: usize, to: usize) -> bool {
++    if to == line_end {
++        return true;
++    }
++    let trim = if line_end >= 2 && text.0.as_bytes().get(line_end - 2..line_end) == Some(b"\r\n") {
++        2
++    } else if line_end >= 1 && text.0.as_bytes().get(line_end - 1) == Some(&b'\n') {
++        1
++    } else {
++        0
++    };
++    trim > 0 && to == line_end - trim
++}
++
++fn is_character_step_long(text: Text, from: usize, to: usize) -> bool {
++    if from < to {
++        text.next(from, Unit::Character) == to
++    } else if to < from {
++        text.prev(from, Unit::Character) == to
++    } else {
++        false
++    }
++}
++
++fn step_granularity_long_text(
++    node: &NodeRef,
++    text: Text,
++    from: usize,
++    to: usize,
++) -> TextSelectionGranularity {
++    if from == to {
++        return TextSelectionGranularity::Unknown;
++    }
++    if is_character_step_long(text, from, to) {
++        return TextSelectionGranularity::Character;
++    }
++    let drawn = drawn_state(node, text);
++    let from_line = text.line_of_in(from, &drawn);
++    let to_line = text.line_of_in(to, &drawn);
++    let forward = to > from;
++
++    if !node.is_password_input() && from_line == to_line {
++        let word = if forward {
++            is_word_step_forward_long(text, from, to)
++        } else {
++            text.prev(from, Unit::Word) == to
++        };
++        if word {
++            return TextSelectionGranularity::Word;
++        }
++    }
++
++    if from_line.abs_diff(to_line) == 1 {
++        return TextSelectionGranularity::Line;
++    }
++    if from_line == to_line {
++        let line_edge = if forward {
++            line_end_matches_long(text, text.next_in(from, Unit::Line, &drawn.lines), to)
++        } else {
++            to == text.start_of_in(from, Unit::Line, &drawn)
++        };
++        if line_edge {
++            return TextSelectionGranularity::Line;
++        }
++    }
++
++    let paragraph = if forward {
++        line_end_matches_long(text, text.next(from, Unit::Paragraph), to)
++    } else {
++        to == text.prev(from, Unit::Paragraph)
++    };
++    if paragraph {
++        return TextSelectionGranularity::Paragraph;
++    }
++
++    if to == 0 || to == text.len() {
++        return TextSelectionGranularity::Document;
++    }
++
++    TextSelectionGranularity::Unknown
++}
++
++fn range_granularity_long_text(
++    node: &NodeRef,
++    text: Text,
++    anchor: usize,
++    focus: usize,
++) -> TextSelectionGranularity {
++    let (start, end) = (anchor.min(focus), anchor.max(focus));
++    if start == 0 && end == text.len() && !text.0.is_empty() {
++        return TextSelectionGranularity::Document;
++    }
++    let drawn = drawn_state(node, text);
++    if !node.is_password_input()
++        && text.is_start(start, Unit::Word)
++        && text.line_of_in(start, &drawn) == text.line_of_in(end, &drawn)
++        && is_word_step_forward_long(text, start, end)
++    {
++        return TextSelectionGranularity::Word;
++    }
++    if text.is_start_in(start, Unit::Line, &drawn)
++        && line_end_matches_long(text, text.next_in(start, Unit::Line, &drawn.lines), end)
++    {
++        return TextSelectionGranularity::Line;
++    }
++    if text.is_start(start, Unit::Paragraph)
++        && line_end_matches_long(text, text.next(start, Unit::Paragraph), end)
++    {
++        return TextSelectionGranularity::Paragraph;
++    }
++    TextSelectionGranularity::Unknown
++}
++
++fn derive_text_selection_change(
++    old_node: &NodeRef,
++    new_node: &NodeRef,
++    text_changed_hint: bool,
++) -> TextSelectionChange {
++    let changed_focus = !old_node.is_focused() && new_node.is_focused();
++    let is_editable = new_node.is_text_input() && !new_node.is_read_only();
++    let state_sync = changed_focus || !is_editable || !new_node.is_focused();
++
++    if old_node.supports_text_ranges() && new_node.supports_text_ranges() {
++        let (runs_differ, old_usv_len, new_usv_len) = compare_text_runs(old_node, new_node);
++        let text_changed =
++            text_changed_hint || runs_differ || old_node.raw_value() != new_node.raw_value();
++
++        let old_pos = has_valid_text_run_selection(old_node).then(|| {
++            (
++                old_node.text_selection_anchor().unwrap(),
++                old_node.text_selection_focus().unwrap(),
++            )
++        });
++        let new_pos = has_valid_text_run_selection(new_node).then(|| {
++            (
++                new_node.text_selection_anchor().unwrap(),
++                new_node.text_selection_focus().unwrap(),
++            )
++        });
++
++        if text_changed {
++            let old_usv = old_pos
++                .as_ref()
++                .map(|(a, f)| (a.to_global_usv_index(), f.to_global_usv_index()));
++            let new_usv = new_pos
++                .as_ref()
++                .map(|(a, f)| (a.to_global_usv_index(), f.to_global_usv_index()));
++            return classify_edit(
++                old_usv_len,
++                new_usv_len,
++                old_usv,
++                new_usv,
++                state_sync,
++                changed_focus,
++            );
++        }
++
++        let doc_u16 = new_node.document_end().to_global_utf16_index();
++        let Some((new_anchor, new_focus)) = new_pos else {
++            return TextSelectionChange {
++                change_type: TextStateChangeType::SelectionMove,
++                direction: TextSelectionDirection::Unknown,
++                granularity: TextSelectionGranularity::Unknown,
++                edit_type: None,
++                state_sync: true,
++                changed_focus,
++            };
++        };
++        let na_u16 = new_anchor.to_global_utf16_index();
++        let nf_u16 = new_focus.to_global_utf16_index();
++        let new_is_caret = na_u16 == nf_u16;
++
++        let Some((old_anchor, old_focus)) = old_pos else {
++            let (change_type, direction, granularity) = if new_is_caret {
++                (
++                    TextStateChangeType::SelectionMove,
++                    TextSelectionDirection::Unknown,
++                    TextSelectionGranularity::Unknown,
++                )
++            } else {
++                let direction = if nf_u16 > na_u16 {
++                    TextSelectionDirection::Next
++                } else {
++                    TextSelectionDirection::Previous
++                };
++                let granularity =
++                    range_granularity_text_runs(new_node, &new_anchor, &new_focus, doc_u16);
++                (TextStateChangeType::SelectionExtend, direction, granularity)
++            };
++            return TextSelectionChange {
++                change_type,
++                direction,
++                granularity,
++                edit_type: None,
++                state_sync,
++                changed_focus,
++            };
++        };
++
++        let oa_u16 = old_anchor.to_global_utf16_index();
++        let of_u16 = old_focus.to_global_utf16_index();
++        let old_is_caret = oa_u16 == of_u16;
++        let old_start = oa_u16.min(of_u16);
++        let old_end = oa_u16.max(of_u16);
++
++        let change_type = if new_is_caret {
++            TextStateChangeType::SelectionMove
++        } else {
++            TextStateChangeType::SelectionExtend
++        };
++        let direction = selection_direction(oa_u16, of_u16, na_u16, nf_u16, doc_u16);
++
++        let granularity = if !new_is_caret && oa_u16 != na_u16 {
++            range_granularity_text_runs(new_node, &new_anchor, &new_focus, doc_u16)
++        } else if !old_is_caret && new_is_caret && (nf_u16 == old_start || nf_u16 == old_end) {
++            if oa_u16 == na_u16
++                && of_u16 != nf_u16
++                && new_node
++                    .text_position_from_global_utf16_index(of_u16)
++                    .is_some_and(|from| is_character_step_text_runs(&from, of_u16, nf_u16))
++            {
++                TextSelectionGranularity::Character
++            } else {
++                TextSelectionGranularity::Unknown
++            }
++        } else if of_u16 != nf_u16 {
++            if let Some(from) = new_node.text_position_from_global_utf16_index(of_u16) {
++                step_granularity_text_runs(new_node, &from, of_u16, &new_focus, nf_u16, doc_u16)
++            } else {
++                TextSelectionGranularity::Unknown
++            }
++        } else {
++            TextSelectionGranularity::Unknown
++        };
++
++        return TextSelectionChange {
++            change_type,
++            direction,
++            granularity,
++            edit_type: None,
++            state_sync,
++            changed_focus,
++        };
++    }
++
++    if let (Some((old_text, old_sel)), Some((new_text, new_sel))) =
++        (long_text(old_node), long_text(new_node))
++    {
++        let oa = old_text.clamp(old_sel.anchor.character_index);
++        let of = old_text.clamp(old_sel.focus.character_index);
++        let na = new_text.clamp(new_sel.anchor.character_index);
++        let nf = new_text.clamp(new_sel.focus.character_index);
++
++        if text_changed_hint || old_text.0 != new_text.0 {
++            return classify_long_edit(old_text, new_text, oa, of, nf, state_sync, changed_focus);
++        }
++
++        let old_is_caret = oa == of;
++        let new_is_caret = na == nf;
++        let old_start = oa.min(of);
++        let old_end = oa.max(of);
++
++        let change_type = if new_is_caret {
++            TextStateChangeType::SelectionMove
++        } else {
++            TextStateChangeType::SelectionExtend
++        };
++        let direction = selection_direction(oa, of, na, nf, new_text.len());
++
++        let granularity = if !new_is_caret && oa != na {
++            range_granularity_long_text(new_node, new_text, na, nf)
++        } else if !old_is_caret && new_is_caret && (nf == old_start || nf == old_end) {
++            if oa == na && of != nf && is_character_step_long(new_text, of, nf) {
++                TextSelectionGranularity::Character
++            } else {
++                TextSelectionGranularity::Unknown
++            }
++        } else if of != nf {
++            step_granularity_long_text(new_node, new_text, of, nf)
++        } else {
++            TextSelectionGranularity::Unknown
++        };
++
++        return TextSelectionChange {
++            change_type,
++            direction,
++            granularity,
++            edit_type: None,
++            state_sync,
++            changed_focus,
++        };
++    }
++
++    // Representation switched between `supports_text_ranges()` and `long_text` (e.g. crossing
++    // the long-field byte threshold during a large paste or deletion).
++    let (old_len, old_sel) = if let Some((t, s)) = long_text(old_node) {
++        (
++            t.len(),
++            Some((
++                t.clamp(s.anchor.character_index),
++                t.clamp(s.focus.character_index),
++            )),
++        )
++    } else if old_node.supports_text_ranges() {
++        let sel = has_valid_text_run_selection(old_node).then(|| {
++            (
++                old_node.text_selection_anchor().unwrap().to_global_usv_index(),
++                old_node.text_selection_focus().unwrap().to_global_usv_index(),
++            )
++        });
++        (old_node.document_end().to_global_usv_index(), sel)
++    } else {
++        (0, None)
++    };
++    let (new_len, new_sel) = if let Some((t, s)) = long_text(new_node) {
++        (
++            t.len(),
++            Some((
++                t.clamp(s.anchor.character_index),
++                t.clamp(s.focus.character_index),
++            )),
++        )
++    } else if new_node.supports_text_ranges() {
++        let sel = has_valid_text_run_selection(new_node).then(|| {
++            (
++                new_node.text_selection_anchor().unwrap().to_global_usv_index(),
++                new_node.text_selection_focus().unwrap().to_global_usv_index(),
++            )
++        });
++        (new_node.document_end().to_global_usv_index(), sel)
++    } else {
++        (0, None)
++    };
++
++    classify_edit(old_len, new_len, old_sel, new_sel, state_sync, changed_focus)
++}
  
-@@ -288,8 +289,8 @@ impl TreeChangeHandler for EventGenerator {
+ // This type is designed to be safe to create on a non-main thread
+ // and send to the main thread. This ability isn't yet used though.
+@@ -24,6 +1005,10 @@ pub(crate) enum QueuedEvent {
+         node_id: FullNodeId,
+         notification: &'static NSAccessibilityNotificationName,
+     },
++    TextSelectionChanged {
++        node_id: FullNodeId,
++        change: TextSelectionChange,
++    },
+     NodeDestroyed(FullNodeId),
+     Announcement {
+         text: String,
+@@ -52,6 +1037,17 @@ impl QueuedEvent {
+                 let platform_node = context.get_or_create_platform_node(node_id);
+                 unsafe { NSAccessibilityPostNotification(&platform_node, notification) };
+             }
++            Self::TextSelectionChanged { node_id, change } => {
++                let platform_node = context.get_or_create_platform_node(node_id);
++                let user_info = build_text_selection_user_info(&platform_node, change);
++                unsafe {
++                    NSAccessibilityPostNotificationWithUserInfo(
++                        &platform_node,
++                        NSAccessibilitySelectedTextChangedNotification,
++                        Some(&**user_info),
++                    )
++                };
++            }
+             Self::NodeDestroyed(node_id) => {
+                 if let Some(platform_node) = context.remove_platform_node(node_id) {
+                     unsafe {
+@@ -288,14 +1284,17 @@ impl TreeChangeHandler for EventGenerator {
                  });
              }
          }
@@ -51,8 +1218,21 @@ index 445419c..51090be 100644
 +            && (new_wrapper.supports_text_ranges() || long_text(new_node).is_some())
              && old_wrapper.raw_text_selection() != new_wrapper.raw_text_selection()
          {
-             self.events.push(QueuedEvent::Generic {
-@@ -314,6 +315,23 @@ impl TreeChangeHandler for EventGenerator {
+-            self.events.push(QueuedEvent::Generic {
+-                node_id,
+-                notification: unsafe { NSAccessibilitySelectedTextChangedNotification },
+-            });
++            let change = derive_text_selection_change(
++                old_node,
++                new_node,
++                self.text_changed.contains(&node_id),
++            );
++            self.events
++                .push(QueuedEvent::TextSelectionChanged { node_id, change });
+         }
+         if let Some(new_label) = new_wrapper.label() {
+             if new_node.live() != Live::Off
+@@ -314,6 +1313,23 @@ impl TreeChangeHandler for EventGenerator {
          {
              self.enqueue_selected_rows_change_if_needed(new_node);
          }
@@ -76,7 +1256,7 @@ index 445419c..51090be 100644
      }
  
      fn focus_moved(&mut self, _old_node: Option<&NodeRef>, new_node: Option<&NodeRef>) {
-@@ -333,3 +351,111 @@ impl TreeChangeHandler for EventGenerator {
+@@ -333,3 +1349,753 @@ impl TreeChangeHandler for EventGenerator {
          self.events.push(QueuedEvent::NodeDestroyed(node.id()));
      }
  }
@@ -85,9 +1265,12 @@ index 445419c..51090be 100644
 +mod tests {
 +    use super::*;
 +    use crate::context::ActionHandlerWrapper;
-+    use accesskit::{ActionHandler, ActionRequest, Node, NodeId, TreeId, TreeInfo, TreeUpdate};
++    use accesskit::{
++        ActionHandler, ActionRequest, Node, NodeId, TextPosition as AkTextPosition, TextSelection,
++        TreeId, TreeInfo, TreeUpdate,
++    };
 +    use accesskit_consumer::Tree;
-+    use objc2::rc::WeakId;
++    use objc2::{ClassType, msg_send, rc::WeakId, runtime::Bool};
 +    use objc2_foundation::MainThreadMarker;
 +
 +    struct NoopActions;
@@ -105,12 +1288,16 @@ index 445419c..51090be 100644
 +        )
 +    }
 +
-+    fn notifications(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<(NodeId, String)> {
++    fn collect_events(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<QueuedEvent> {
 +        let mut events_gen = EventGenerator::new(Rc::clone(ctx));
 +        ctx.tree
 +            .borrow_mut()
 +            .update_and_process_changes(update, &mut events_gen);
-+        let events = events_gen.into_result().events;
++        events_gen.into_result().events
++    }
++
++    fn notifications(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<(NodeId, String)> {
++        let events = collect_events(ctx, update);
 +        let tree = ctx.tree.borrow();
 +        let state = tree.state();
 +        events
@@ -126,6 +1313,114 @@ index 445419c..51090be 100644
 +                _ => None,
 +            })
 +            .collect()
++    }
++
++    fn text_selection_changes(
++        ctx: &Rc<Context>,
++        update: TreeUpdate,
++    ) -> Vec<(NodeId, TextSelectionChange)> {
++        let events = collect_events(ctx, update);
++        let tree = ctx.tree.borrow();
++        let state = tree.state();
++        events
++            .into_iter()
++            .filter_map(|ev| match ev {
++                QueuedEvent::TextSelectionChanged { node_id, change } => {
++                    let (local, _) = state.locate_node(node_id)?;
++                    Some((local, change))
++                }
++                _ => None,
++            })
++            .collect()
++    }
++
++    fn make_run(text: &str, word_starts: &[u8]) -> Node {
++        let mut run = Node::new(Role::TextRun);
++        run.set_value(text);
++        let lengths: Vec<u8> = text.chars().map(|c| c.len_utf8() as u8).collect();
++        run.set_character_lengths(lengths);
++        if !word_starts.is_empty() {
++            run.set_word_starts(word_starts.to_vec());
++        }
++        run
++    }
++
++    fn make_sel(anchor_node: NodeId, anchor_idx: usize, focus_node: NodeId, focus_idx: usize) -> TextSelection {
++        TextSelection {
++            anchor: AkTextPosition {
++                node: anchor_node,
++                character_index: anchor_idx,
++            },
++            focus: AkTextPosition {
++                node: focus_node,
++                character_index: focus_idx,
++            },
++        }
++    }
++
++    fn make_single_line_input(
++        text: &str,
++        word_starts: &[u8],
++        anchor: usize,
++        focus: usize,
++        focused_node: NodeId,
++    ) -> Rc<Context> {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1)]);
++        let mut input = Node::new(Role::TextInput);
++        input.set_children(vec![NodeId(2)]);
++        input.set_text_selection(make_sel(NodeId(2), anchor, NodeId(2), focus));
++        let run = make_run(text, word_starts);
++        make_context(TreeUpdate {
++            nodes: vec![(NodeId(0), root), (NodeId(1), input), (NodeId(2), run)],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: focused_node,
++        })
++    }
++
++    fn update_single_line_selection(
++        ctx: &Rc<Context>,
++        anchor: usize,
++        focus: usize,
++        focused_node: NodeId,
++    ) -> Vec<(NodeId, TextSelectionChange)> {
++        let mut input = Node::new(Role::TextInput);
++        input.set_children(vec![NodeId(2)]);
++        input.set_text_selection(make_sel(NodeId(2), anchor, NodeId(2), focus));
++        text_selection_changes(
++            ctx,
++            TreeUpdate {
++                nodes: vec![(NodeId(1), input)],
++                tree: None,
++                tree_id: TreeId::ROOT,
++                focus: focused_node,
++            },
++        )
++    }
++
++    fn user_info_usize(
++        dict: &NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>,
++        key: &str,
++    ) -> Option<usize> {
++        let ns_key = NSString::from_str(key);
++        let obj = dict.get(&*ns_key)?;
++        let is_number: Bool = unsafe { msg_send![obj, isKindOfClass: NSNumber::class()] };
++        assert!(is_number.as_bool(), "expected NSNumber for key {key}");
++        let number = unsafe { &*(obj as *const AnyObject).cast::<NSNumber>() };
++        Some(number.as_usize())
++    }
++
++    fn user_info_bool(
++        dict: &NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>,
++        key: &str,
++    ) -> Option<bool> {
++        let ns_key = NSString::from_str(key);
++        let obj = dict.get(&*ns_key)?;
++        let is_number: Bool = unsafe { msg_send![obj, isKindOfClass: NSNumber::class()] };
++        assert!(is_number.as_bool(), "expected NSNumber for key {key}");
++        let number = unsafe { &*(obj as *const AnyObject).cast::<NSNumber>() };
++        Some(number.as_bool())
 +    }
 +
 +    #[test]
@@ -187,7 +1482,535 @@ index 445419c..51090be 100644
 +        );
 +        assert_eq!(notes, vec![(NodeId(2), "AXRowCollapsed".to_string())]);
 +    }
++
++    #[test]
++    fn caret_character_and_word_navigation_metadata() {
++        let ctx = make_single_line_input("hello world foo", &[6, 12], 0, 0, NodeId(1));
++
++        // Right arrow: 1 character forward.
++        let changes = update_single_line_selection(&ctx, 1, 1, NodeId(1));
++        assert_eq!(
++            changes,
++            vec![(
++                NodeId(1),
++                TextSelectionChange {
++                    change_type: TextStateChangeType::SelectionMove,
++                    direction: TextSelectionDirection::Next,
++                    granularity: TextSelectionGranularity::Character,
++                    edit_type: None,
++                    state_sync: false,
++                    changed_focus: false,
++                }
++            )]
++        );
++
++        // Left arrow: 1 character backward.
++        let changes = update_single_line_selection(&ctx, 0, 0, NodeId(1));
++        assert_eq!(
++            changes,
++            vec![(
++                NodeId(1),
++                TextSelectionChange {
++                    change_type: TextStateChangeType::SelectionMove,
++                    direction: TextSelectionDirection::Previous,
++                    granularity: TextSelectionGranularity::Character,
++                    edit_type: None,
++                    state_sync: false,
++                    changed_focus: false,
++                }
++            )]
++        );
++
++        // Option+Right (macOS word-end): 0 -> 5 ("hello| world foo").
++        let changes = update_single_line_selection(&ctx, 5, 5, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
++
++        // Second Option+Right across space: 5 -> 11 ("hello world| foo").
++        let changes = update_single_line_selection(&ctx, 11, 11, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
++
++        // Option+Left backward word jump: 11 -> 6 ("hello |world foo").
++        let changes = update_single_line_selection(&ctx, 6, 6, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
++
++        // Word-start forward jump: 6 -> 12 ("hello world |foo").
++        let changes = update_single_line_selection(&ctx, 12, 12, NodeId(1));
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
++
++        // Cmd+Left to line start: 12 -> 0.
++        let changes = update_single_line_selection(&ctx, 0, 0, NodeId(1));
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
++
++        // Cmd+Right to line end: 0 -> 15.
++        let changes = update_single_line_selection(&ctx, 15, 15, NodeId(1));
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
++    }
++
++    #[test]
++    fn multiline_line_and_document_navigation_metadata() {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1)]);
++        let mut input = Node::new(Role::MultilineTextInput);
++        input.set_children(vec![NodeId(2), NodeId(3), NodeId(4)]);
++        input.set_text_selection(make_sel(NodeId(2), 2, NodeId(2), 2));
++        let run0 = make_run("alpha beta\n", &[6]);
++        let run1 = make_run("gamma delta\n", &[6]);
++        let run2 = make_run("omega", &[]);
++
++        let ctx = make_context(TreeUpdate {
++            nodes: vec![
++                (NodeId(0), root),
++                (NodeId(1), input),
++                (NodeId(2), run0),
++                (NodeId(3), run1),
++                (NodeId(4), run2),
++            ],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(1),
++        });
++
++        let move_to = |node: NodeId, idx: usize| {
++            let mut input = Node::new(Role::MultilineTextInput);
++            input.set_children(vec![NodeId(2), NodeId(3), NodeId(4)]);
++            input.set_text_selection(make_sel(node, idx, node, idx));
++            text_selection_changes(
++                &ctx,
++                TreeUpdate {
++                    nodes: vec![(NodeId(1), input)],
++                    tree: None,
++                    tree_id: TreeId::ROOT,
++                    focus: NodeId(1),
++                },
++            )
++        };
++
++        // Down arrow from line 0 col 2 to line 1 col 2.
++        let changes = move_to(NodeId(3), 2);
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
++
++        // Up arrow from line 1 col 2 back to line 0 col 2.
++        let changes = move_to(NodeId(2), 2);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
++
++        // Cmd+Right on line 0 lands before '\n' (index 10).
++        let changes = move_to(NodeId(2), 10);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
++
++        // Cmd+Down across multiple lines to end of document.
++        let changes = move_to(NodeId(4), 5);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Document);
++
++        // Cmd+Up across multiple lines to start of document.
++        let changes = move_to(NodeId(2), 0);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Document);
++    }
++
++    #[test]
++    fn selection_extension_shrink_and_collapse_metadata() {
++        let ctx = make_single_line_input("hello world", &[6], 0, 0, NodeId(1));
++
++        // Shift+Right: extend forward by 1 character (0..1).
++        let changes = update_single_line_selection(&ctx, 0, 1, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++
++        // Shift+Option+Right: extend forward to end of word (0..5).
++        let changes = update_single_line_selection(&ctx, 0, 5, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
++
++        // Shift+Left: shrink non-empty selection by 1 character (0..4).
++        let changes = update_single_line_selection(&ctx, 0, 4, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++
++        // Right arrow collapses forward selection 0..4 to its right edge 4..4 -> Next.
++        let changes = update_single_line_selection(&ctx, 4, 4, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Unknown);
++
++        // Shift+Left from caret 4..4 -> backward selection 4..3.
++        let changes = update_single_line_selection(&ctx, 4, 3, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++
++        // Shift+Right shrinks 1-char backward selection 4..3 back to caret 4..4 -> Next + Character.
++        let changes = update_single_line_selection(&ctx, 4, 4, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++
++        // Cmd+A: select all (0..11) -> SelectionExtend + Document.
++        let changes = update_single_line_selection(&ctx, 0, 11, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Document);
++
++        // Left arrow collapses 0..11 to left edge 0..0 -> Previous.
++        let changes = update_single_line_selection(&ctx, 0, 0, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Unknown);
++    }
++
++    #[test]
++    fn text_edits_emit_edit_state_change_and_edit_type() {
++        let ctx = make_single_line_input("hell", &[], 4, 4, NodeId(1));
++
++        let update_text = |text: &str, word_starts: &[u8], anchor: usize, focus: usize| {
++            let mut input = Node::new(Role::TextInput);
++            input.set_children(vec![NodeId(2)]);
++            input.set_text_selection(make_sel(NodeId(2), anchor, NodeId(2), focus));
++            let run = make_run(text, word_starts);
++            text_selection_changes(
++                &ctx,
++                TreeUpdate {
++                    nodes: vec![(NodeId(1), input), (NodeId(2), run)],
++                    tree: None,
++                    tree_id: TreeId::ROOT,
++                    focus: NodeId(1),
++                },
++            )
++        };
++
++        // Typing a single character 'o' -> Edit + Typing + Next + Character.
++        let changes = update_text("hello", &[], 5, 5);
++        assert_eq!(
++            changes,
++            vec![(
++                NodeId(1),
++                TextSelectionChange {
++                    change_type: TextStateChangeType::Edit,
++                    direction: TextSelectionDirection::Next,
++                    granularity: TextSelectionGranularity::Character,
++                    edit_type: Some(TextEditType::Typing),
++                    state_sync: false,
++                    changed_focus: false,
++                }
++            )]
++        );
++
++        // Pasting " world" -> Edit + Insert + Next + Unknown.
++        let changes = update_text("hello world", &[6], 11, 11);
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
++        assert_eq!(changes[0].1.edit_type, Some(TextEditType::Insert));
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Unknown);
++
++        // Single-character backspace -> Edit + Delete + Previous + Character.
++        let changes = update_text("hello worl", &[6], 10, 10);
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
++        assert_eq!(changes[0].1.edit_type, Some(TextEditType::Delete));
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++
++        // Select "worl" (6..10), then type '!' -> replaces selection with 1 char -> Edit + Typing.
++        assert_eq!(update_single_line_selection(&ctx, 6, 10, NodeId(1)).len(), 1);
++        let changes = update_text("hello !", &[6], 7, 7);
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
++        assert_eq!(changes[0].1.edit_type, Some(TextEditType::Typing));
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++    }
++
++    #[test]
++    fn multiline_line_deletion_and_emoji_character_steps() {
++        // Removing a TextRun child while moving selection back to line 0 must still classify as Edit.
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1)]);
++        let mut input = Node::new(Role::MultilineTextInput);
++        input.set_children(vec![NodeId(2), NodeId(3)]);
++        input.set_text_selection(make_sel(NodeId(3), 0, NodeId(3), 0));
++        let run0 = make_run("a😀b
++", &[]);
++        let run1 = make_run("tail", &[]);
++        let ctx = make_context(TreeUpdate {
++            nodes: vec![
++                (NodeId(0), root),
++                (NodeId(1), input),
++                (NodeId(2), run0),
++                (NodeId(3), run1),
++            ],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(1),
++        });
++
++        // Delete line 1 (NodeId(3) removed) and move caret to end of line 0.
++        let mut input_after = Node::new(Role::MultilineTextInput);
++        input_after.set_children(vec![NodeId(2)]);
++        input_after.set_text_selection(make_sel(NodeId(2), 3, NodeId(2), 3));
++        let run0_after = make_run("a😀b", &[]);
++        let changes = text_selection_changes(
++            &ctx,
++            TreeUpdate {
++                nodes: vec![(NodeId(1), input_after), (NodeId(2), run0_after)],
++                tree: None,
++                tree_id: TreeId::ROOT,
++                focus: NodeId(1),
++            },
++        );
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
++        assert_eq!(changes[0].1.edit_type, Some(TextEditType::Delete));
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++
++        // Move backward across 'b' (3 -> 2), then across surrogate-pair emoji '😀' (2 -> 1).
++        let mut step1 = Node::new(Role::MultilineTextInput);
++        step1.set_children(vec![NodeId(2)]);
++        step1.set_text_selection(make_sel(NodeId(2), 2, NodeId(2), 2));
++        let changes = text_selection_changes(
++            &ctx,
++            TreeUpdate {
++                nodes: vec![(NodeId(1), step1)],
++                tree: None,
++                tree_id: TreeId::ROOT,
++                focus: NodeId(1),
++            },
++        );
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++
++        let mut step2 = Node::new(Role::MultilineTextInput);
++        step2.set_children(vec![NodeId(2)]);
++        step2.set_text_selection(make_sel(NodeId(2), 1, NodeId(2), 1));
++        let changes = text_selection_changes(
++            &ctx,
++            TreeUpdate {
++                nodes: vec![(NodeId(1), step2)],
++                tree: None,
++                tree_id: TreeId::ROOT,
++                focus: NodeId(1),
++            },
++        );
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++    }
++
++    #[test]
++    fn double_click_word_selection_reports_word_granularity() {
++        let ctx = make_single_line_input("hello world", &[6], 2, 2, NodeId(1));
++        let changes = update_single_line_selection(&ctx, 0, 5, NodeId(1));
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
++    }
++
++    #[test]
++    fn focus_change_and_readonly_set_sync_flags() {
++        // Focus starts on window (NodeId(0)), then moves to input (NodeId(1)) alongside selection.
++        let ctx = make_single_line_input("hello", &[], 0, 0, NodeId(0));
++        let changes = update_single_line_selection(&ctx, 5, 5, NodeId(1));
++        assert!(changes[0].1.changed_focus);
++        assert!(changes[0].1.state_sync);
++
++        // Subsequent move while already focused clears both flags.
++        let changes = update_single_line_selection(&ctx, 4, 4, NodeId(1));
++        assert!(!changes[0].1.changed_focus);
++        assert!(!changes[0].1.state_sync);
++
++        // Read-only text input sets state_sync = true even when focused.
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1)]);
++        let mut ro = Node::new(Role::TextInput);
++        ro.set_read_only();
++        ro.set_children(vec![NodeId(2)]);
++        ro.set_text_selection(make_sel(NodeId(2), 0, NodeId(2), 0));
++        let run = make_run("hello", &[]);
++        let ro_ctx = make_context(TreeUpdate {
++            nodes: vec![(NodeId(0), root), (NodeId(1), ro), (NodeId(2), run)],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(1),
++        });
++        let mut ro_next = Node::new(Role::TextInput);
++        ro_next.set_read_only();
++        ro_next.set_children(vec![NodeId(2)]);
++        ro_next.set_text_selection(make_sel(NodeId(2), 1, NodeId(2), 1));
++        let changes = text_selection_changes(
++            &ro_ctx,
++            TreeUpdate {
++                nodes: vec![(NodeId(1), ro_next)],
++                tree: None,
++                tree_id: TreeId::ROOT,
++                focus: NodeId(1),
++            },
++        );
++        assert!(!changes[0].1.changed_focus);
++        assert!(changes[0].1.state_sync);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++    }
++
++    #[test]
++    fn long_text_selection_and_edit_metadata() {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1)]);
++        let mut field = Node::new(Role::MultilineTextInput);
++        field.set_value("hello world\nsecond line");
++        field.set_text_selection(make_sel(NodeId(1), 0, NodeId(1), 0));
++        let ctx = make_context(TreeUpdate {
++            nodes: vec![(NodeId(0), root), (NodeId(1), field)],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(1),
++        });
++
++        let update_long = |text: &str, anchor: usize, focus: usize| {
++            let mut field = Node::new(Role::MultilineTextInput);
++            field.set_value(text);
++            field.set_text_selection(make_sel(NodeId(1), anchor, NodeId(1), focus));
++            text_selection_changes(
++                &ctx,
++                TreeUpdate {
++                    nodes: vec![(NodeId(1), field)],
++                    tree: None,
++                    tree_id: TreeId::ROOT,
++                    focus: NodeId(1),
++                },
++            )
++        };
++
++        // Character forward.
++        let changes = update_long("hello world\nsecond line", 1, 1);
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionMove);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++
++        // Word forward (1 -> 5, "hello| world").
++        let changes = update_long("hello world\nsecond line", 5, 5);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Word);
++
++        // Line down (line 0 -> line 1).
++        let changes = update_long("hello world\nsecond line", 17, 17);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Line);
++
++        // Extend forward by 1 char.
++        let changes = update_long("hello world\nsecond line", 17, 18);
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::SelectionExtend);
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++
++        // Type '!' at end.
++        assert_eq!(update_long("hello world\nsecond line", 23, 23).len(), 1);
++        let changes = update_long("hello world\nsecond line!", 24, 24);
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
++        assert_eq!(changes[0].1.edit_type, Some(TextEditType::Typing));
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Next);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++
++        // Backspace '!'.
++        let changes = update_long("hello world\nsecond line", 23, 23);
++        assert_eq!(changes[0].1.change_type, TextStateChangeType::Edit);
++        assert_eq!(changes[0].1.edit_type, Some(TextEditType::Delete));
++        assert_eq!(changes[0].1.direction, TextSelectionDirection::Previous);
++        assert_eq!(changes[0].1.granularity, TextSelectionGranularity::Character);
++    }
++
++    #[test]
++    fn user_info_dictionary_populates_expected_ax_keys() {
++        let ctx = make_single_line_input("hello world", &[6], 0, 0, NodeId(1));
++        let full_id = ctx.tree.borrow().state().focus_id().unwrap();
++        let platform_node = ctx.get_or_create_platform_node(full_id);
++
++        // Selection move dictionary: no AXTextEditType key.
++        let move_change = TextSelectionChange {
++            change_type: TextStateChangeType::SelectionMove,
++            direction: TextSelectionDirection::Next,
++            granularity: TextSelectionGranularity::Word,
++            edit_type: None,
++            state_sync: false,
++            changed_focus: false,
++        };
++        let dict = build_text_selection_user_info(&platform_node, move_change);
++        assert_eq!(
++            user_info_usize(&dict, AX_TEXT_STATE_CHANGE_TYPE_KEY),
++            Some(TextStateChangeType::SelectionMove as usize)
++        );
++        assert_eq!(
++            user_info_usize(&dict, AX_TEXT_SELECTION_DIRECTION_KEY),
++            Some(TextSelectionDirection::Next as usize)
++        );
++        assert_eq!(
++            user_info_usize(&dict, AX_TEXT_SELECTION_GRANULARITY_KEY),
++            Some(TextSelectionGranularity::Word as usize)
++        );
++        assert_eq!(user_info_bool(&dict, AX_TEXT_STATE_SYNC_KEY), Some(false));
++        assert_eq!(
++            user_info_bool(&dict, AX_TEXT_SELECTION_CHANGED_FOCUS_KEY),
++            Some(false)
++        );
++        assert_eq!(user_info_usize(&dict, AX_TEXT_EDIT_TYPE_KEY), None);
++        let elem_key = NSString::from_str(AX_TEXT_CHANGE_ELEMENT_KEY);
++        let elem = dict
++            .get(&*elem_key)
++            .expect("AXTextChangeElement must be populated");
++        let platform_obj: &AnyObject = &platform_node;
++        assert!(std::ptr::eq(
++            elem as *const AnyObject,
++            platform_obj as *const AnyObject
++        ));
++
++        // Edit dictionary: includes AXTextEditType and changed focus/sync flags.
++        let edit_change = TextSelectionChange {
++            change_type: TextStateChangeType::Edit,
++            direction: TextSelectionDirection::Previous,
++            granularity: TextSelectionGranularity::Character,
++            edit_type: Some(TextEditType::Delete),
++            state_sync: true,
++            changed_focus: true,
++        };
++        let edit_dict = build_text_selection_user_info(&platform_node, edit_change);
++        assert_eq!(
++            user_info_usize(&edit_dict, AX_TEXT_STATE_CHANGE_TYPE_KEY),
++            Some(TextStateChangeType::Edit as usize)
++        );
++        assert_eq!(
++            user_info_usize(&edit_dict, AX_TEXT_SELECTION_DIRECTION_KEY),
++            Some(TextSelectionDirection::Previous as usize)
++        );
++        assert_eq!(
++            user_info_usize(&edit_dict, AX_TEXT_SELECTION_GRANULARITY_KEY),
++            Some(TextSelectionGranularity::Character as usize)
++        );
++        assert_eq!(
++            user_info_usize(&edit_dict, AX_TEXT_EDIT_TYPE_KEY),
++            Some(TextEditType::Delete as usize)
++        );
++        assert_eq!(
++            user_info_bool(&edit_dict, AX_TEXT_STATE_SYNC_KEY),
++            Some(true)
++        );
++        assert_eq!(
++            user_info_bool(&edit_dict, AX_TEXT_SELECTION_CHANGED_FOCUS_KEY),
++            Some(true)
++        );
++    }
 +}
+\ No newline at end of file
 diff --git a/src/lib.rs b/src/lib.rs
 index 5b79542..fbd7b8b 100644
 --- a/src/lib.rs
@@ -200,7 +2023,7 @@ index 5b79542..fbd7b8b 100644
  mod node;
  mod util;
  
-diff --git b/src/long_text.rs b/src/long_text.rs
+diff --git a/src/long_text.rs b/src/long_text.rs
 new file mode 100644
 index 0000000..ae053e0
 --- /dev/null
@@ -1003,7 +2826,7 @@ index 0000000..ae053e0
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index 7be2e59..a1a5be7 100644
+index 7be2e59..694a6bd 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -11,7 +11,8 @@
@@ -1016,7 +2839,7 @@ index 7be2e59..a1a5be7 100644
  };
  use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree};
  use objc2::{
-@@ -27,12 +28,217 @@ use objc2_foundation::{
+@@ -27,12 +28,397 @@ use objc2_foundation::{
      NSMutableDictionary, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSString,
      NSURL, ns_string,
  };
@@ -1035,8 +2858,15 @@ index 7be2e59..a1a5be7 100644
 +/// NSAccessibilityCell has them (`AXRowIndexRange`, `AXColumnIndexRange`), from ARIA's row and
 +/// column index and span: VoiceOver reads a merged cell's rows and columns. A cell without a row
 +/// index of its own takes its row's, as ARIA's `aria-rowindex` on a row applies to its cells.
++fn is_cell_role(role: Role) -> bool {
++    matches!(
++        role,
++        Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader
++    )
++}
++
 +fn cell_range(node: &NodeRef, row: bool) -> Option<NSRange> {
-+    if !matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) {
++    if !is_cell_role(node.role()) {
 +        return None;
 +    }
 +    let d = node.data();
@@ -1198,6 +3028,179 @@ index 7be2e59..a1a5be7 100644
 +    }
 +}
 +
++/// Rune (vendor/accesskit_macos.patch): table and grid header resolution for AppKit's
++/// `AXColumnHeaderUIElements`, `AXRowHeaderUIElements`, and `AXHeader`.
++fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
++    a.1 > 0
++        && b.1 > 0
++        && a.0 <= b.0.saturating_add(b.1 - 1)
++        && b.0 <= a.0.saturating_add(a.1 - 1)
++}
++
++fn enclosing_table<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
++    let mut cur = node.filtered_parent(&filter);
++    while let Some(parent) = cur {
++        if is_table_role(parent.role()) {
++            return Some(parent);
++        }
++        if parent.role() == Role::Tree {
++            return None;
++        }
++        cur = parent.filtered_parent(&filter);
++    }
++    None
++}
++
++fn collect_row_cells<'a>(node: &NodeRef<'a>, out: &mut Vec<NodeRef<'a>>) {
++    for child in node.filtered_children(&filter) {
++        if is_cell_role(child.role()) {
++            out.push(child);
++        } else if !is_table_role(child.role())
++            && !is_row_role(child.role())
++            && child.role() != Role::Tree
++        {
++            collect_row_cells(&child, out);
++        }
++    }
++}
++
++struct ResolvedTableCell<'a> {
++    node: NodeRef<'a>,
++    row: (usize, usize),
++    col: (usize, usize),
++}
++
++fn resolve_table_cells<'a>(table: &NodeRef<'a>) -> Vec<ResolvedTableCell<'a>> {
++    let mut resolved = Vec::new();
++    let mut occupied: Vec<((usize, usize), (usize, usize))> = Vec::new();
++    for (row_pos, row_node) in container_rows(table).into_iter().enumerate() {
++        let row_base = row_node.data().row_index().unwrap_or(row_pos);
++        let mut row_cells = Vec::new();
++        collect_row_cells(&row_node, &mut row_cells);
++        let mut next_col = 0usize;
++        for cell in row_cells {
++            let r_start = cell.data().row_index().unwrap_or(row_base);
++            let r_span = cell.data().row_span().unwrap_or(1).max(1);
++            let c_span = cell.data().column_span().unwrap_or(1).max(1);
++            let c_start = match cell.data().column_index() {
++                Some(c) => c,
++                None => {
++                    while occupied.iter().any(|&(occ_r, occ_c)| {
++                        ranges_overlap((r_start, r_span), occ_r)
++                            && ranges_overlap((next_col, c_span), occ_c)
++                    }) {
++                        let Some(next) = next_col.checked_add(1) else {
++                            break;
++                        };
++                        next_col = next;
++                    }
++                    next_col
++                }
++            };
++            next_col = c_start.saturating_add(c_span);
++            let row = (r_start, r_span);
++            let col = (c_start, c_span);
++            if r_span > 1 {
++                occupied.push((row, col));
++            }
++            resolved.push(ResolvedTableCell {
++                node: cell,
++                row,
++                col,
++            });
++        }
++    }
++    resolved
++}
++
++fn supports_table_headers(node: &NodeRef) -> bool {
++    is_table_role(node.role()) || (is_cell_role(node.role()) && enclosing_table(node).is_some())
++}
++
++fn table_headers_for_node<'a>(
++    node: &NodeRef<'a>,
++    header_role: Role,
++) -> Option<Vec<NodeRef<'a>>> {
++    if is_table_role(node.role()) {
++        return Some(
++            resolve_table_cells(node)
++                .into_iter()
++                .filter(|c| c.node.role() == header_role)
++                .map(|c| c.node)
++                .collect(),
++        );
++    }
++    if !is_cell_role(node.role()) {
++        return None;
++    }
++    let table = enclosing_table(node)?;
++    let cells = resolve_table_cells(&table);
++    let Some(target) = cells.iter().find(|c| c.node.id() == node.id()) else {
++        return Some(Vec::new());
++    };
++    let target_row = target.row;
++    let target_col = target.col;
++    let target_role = node.role();
++    let target_id = node.id();
++    Some(
++        cells
++            .into_iter()
++            .filter(|c| {
++                if c.node.role() != header_role || c.node.id() == target_id {
++                    return false;
++                }
++                match header_role {
++                    Role::ColumnHeader => {
++                        ranges_overlap(c.col, target_col)
++                            && (target_role != Role::ColumnHeader || c.row.0 < target_row.0)
++                    }
++                    Role::RowHeader => {
++                        ranges_overlap(c.row, target_row)
++                            && (target_role != Role::RowHeader || c.col.0 < target_col.0)
++                    }
++                    _ => false,
++                }
++            })
++            .map(|c| c.node)
++            .collect(),
++    )
++}
++
++fn row_has_column_header(row: &NodeRef<'_>) -> bool {
++    let mut cells = Vec::new();
++    collect_row_cells(row, &mut cells);
++    cells.iter().any(|cell| cell.role() == Role::ColumnHeader)
++}
++
++fn find_header_row_group<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
++    for child in node.filtered_children(&filter) {
++        match child.role() {
++            Role::RowGroup => {
++                let mut rows = Vec::new();
++                collect_table_rows(&child, &mut rows);
++                if !rows.is_empty() && rows.iter().all(row_has_column_header) {
++                    return Some(child);
++                }
++            }
++            Role::Row | Role::Table | Role::Grid | Role::TreeGrid | Role::Tree => {}
++            _ => {
++                if let Some(found) = find_header_row_group(&child) {
++                    return Some(found);
++                }
++            }
++        }
++    }
++    None
++}
++
++fn table_header<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
++    if !is_table_role(node.role()) {
++        return None;
++    }
++    find_header_row_group(node)
++        .or_else(|| container_rows(node).into_iter().find(row_has_column_header))
++}
++
 +/// Rune: bytes `a..b` of a long field's value ([`long_text`]) as AppKit's range.
 +fn long_ns_range(text: Text, a: usize, b: usize, key: u64) -> NSRange {
 +    let (start, len) = text.utf16_span_with(a, b, key);
@@ -1236,7 +3239,7 @@ index 7be2e59..a1a5be7 100644
  fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
      let role = node.role();
      // TODO: Handle special cases.
-@@ -122,7 +328,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -122,7 +508,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Grid => NSAccessibilityTableRole,
              Role::Group => NSAccessibilityGroupRole,
              Role::Header => NSAccessibilityGroupRole,
@@ -1248,7 +3251,7 @@ index 7be2e59..a1a5be7 100644
              Role::Iframe => NSAccessibilityGroupRole,
              Role::IframePresentational => NSAccessibilityGroupRole,
              Role::ImeCandidate => NSAccessibilityUnknownRole,
-@@ -150,7 +359,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -150,7 +539,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Ruby => NSAccessibilityGroupRole,
              Role::RubyAnnotation => NSAccessibilityUnknownRole,
              Role::ScrollBar => NSAccessibilityScrollBarRole,
@@ -1260,7 +3263,7 @@ index 7be2e59..a1a5be7 100644
              Role::Search => NSAccessibilityGroupRole,
              Role::Section => NSAccessibilityGroupRole,
              Role::SectionFooter => NSAccessibilityGroupRole,
-@@ -355,6 +567,12 @@ impl NodeWrapper<'_> {
+@@ -355,6 +747,12 @@ impl NodeWrapper<'_> {
                  return Some(Value::String(label));
              }
          }
@@ -1273,7 +3276,7 @@ index 7be2e59..a1a5be7 100644
          if let Some(value) = self.0.value() {
              return Some(Value::String(value));
          }
-@@ -388,9 +606,75 @@ fn downcast_ref<T: ClassType>(obj: &NSObject) -> Option<&T> {
+@@ -388,9 +786,75 @@ fn downcast_ref<T: ClassType>(obj: &NSObject) -> Option<&T> {
          .then(|| unsafe { &*(obj as *const NSObject).cast::<T>() })
  }
  
@@ -1349,7 +3352,7 @@ index 7be2e59..a1a5be7 100644
  }
  
  declare_class!(
-@@ -755,6 +1039,10 @@ declare_class!(
+@@ -755,6 +1219,10 @@ declare_class!(
          #[method(accessibilityNumberOfCharacters)]
          fn number_of_characters(&self) -> NSInteger {
              self.resolve(|node| {
@@ -1360,7 +3363,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() {
                      node.document_range().end().to_global_utf16_index() as _
                  } else {
-@@ -767,6 +1055,9 @@ declare_class!(
+@@ -767,6 +1235,9 @@ declare_class!(
          #[method_id(accessibilitySelectedText)]
          fn selected_text(&self) -> Option<Id<NSString>> {
              self.resolve(|node| {
@@ -1370,7 +3373,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = node.text_selection() {
                          let text = range.text();
-@@ -781,6 +1072,10 @@ declare_class!(
+@@ -781,6 +1252,10 @@ declare_class!(
          #[method(accessibilitySelectedTextRange)]
          fn selected_text_range(&self) -> NSRange {
              self.resolve(|node| {
@@ -1381,7 +3384,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = node.text_selection() {
                          return to_ns_range(&range);
-@@ -794,6 +1089,10 @@ declare_class!(
+@@ -794,6 +1269,10 @@ declare_class!(
          #[method(accessibilityInsertionPointLineNumber)]
          fn insertion_point_line_number(&self) -> NSInteger {
              self.resolve(|node| {
@@ -1392,7 +3395,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() {
                      if let Some(pos) = node.text_selection_focus() {
                          return pos.to_line_index() as _;
-@@ -807,6 +1106,11 @@ declare_class!(
+@@ -807,6 +1286,11 @@ declare_class!(
          #[method(accessibilityRangeForLine:)]
          fn range_for_line(&self, line_index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -1404,7 +3407,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() && line_index >= 0 {
                      if let Some(range) = node.line_range_from_index(line_index as _) {
                          return to_ns_range(&range);
-@@ -827,6 +1131,12 @@ declare_class!(
+@@ -827,6 +1311,12 @@ declare_class!(
                      }
                  };
  
@@ -1417,7 +3420,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() {
                      let point = from_ns_point(&view, node, point);
                      let pos = node.text_position_at_point(point);
-@@ -840,6 +1150,11 @@ declare_class!(
+@@ -840,6 +1330,11 @@ declare_class!(
          #[method_id(accessibilityStringForRange:)]
          fn string_for_range(&self, range: NSRange) -> Option<Id<NSString>> {
              self.resolve(|node| {
@@ -1429,7 +3432,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let text = range.text();
-@@ -854,6 +1169,12 @@ declare_class!(
+@@ -854,6 +1349,12 @@ declare_class!(
          #[method_id(accessibilityAttributedStringForRange:)]
          fn attributed_string_for_range(&self, range: NSRange) -> Option<Id<NSAttributedString>> {
              self.resolve(|node| {
@@ -1442,7 +3445,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let mut result = NSMutableAttributedString::new();
-@@ -967,6 +1288,15 @@ declare_class!(
+@@ -967,6 +1468,15 @@ declare_class!(
                      }
                  };
  
@@ -1458,7 +3461,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let rects = range.bounding_boxes();
-@@ -985,6 +1315,10 @@ declare_class!(
+@@ -985,6 +1495,10 @@ declare_class!(
          #[method(accessibilityLineForIndex:)]
          fn line_for_index(&self, index: NSInteger) -> NSInteger {
              self.resolve(|node| {
@@ -1469,7 +3472,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return pos.to_line_index() as _;
-@@ -998,6 +1332,10 @@ declare_class!(
+@@ -998,6 +1512,10 @@ declare_class!(
          #[method(accessibilityRangeForIndex:)]
          fn range_for_index(&self, index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -1480,7 +3483,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return to_ns_range_for_character(&pos);
-@@ -1011,6 +1349,11 @@ declare_class!(
+@@ -1011,6 +1529,11 @@ declare_class!(
          #[method(accessibilityStyleRangeForIndex:)]
          fn style_range_for_index(&self, index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -1492,7 +3495,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          let start = if pos.is_format_start() {
-@@ -1031,6 +1374,19 @@ declare_class!(
+@@ -1031,6 +1554,19 @@ declare_class!(
          #[method(setAccessibilitySelectedTextRange:)]
          fn set_selected_text_range(&self, range: NSRange) {
              self.resolve_with_context(|node, tree, context| {
@@ -1512,7 +3515,7 @@ index 7be2e59..a1a5be7 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
-@@ -1096,6 +1452,8 @@ declare_class!(
+@@ -1096,6 +1632,8 @@ declare_class!(
                      return Some(NSString::from_str(node.braille_role_description().unwrap()))
                  } else if attr == ns_string!("AXDOMIdentifier") && node.has_html_id() {
                      return Some(NSString::from_str(node.html_id().unwrap()))
@@ -1521,7 +3524,7 @@ index 7be2e59..a1a5be7 100644
                  }
  
                  None
-@@ -1103,15 +1461,100 @@ declare_class!(
+@@ -1103,15 +1641,136 @@ declare_class!(
              .flatten()
          }
  
@@ -1534,6 +3537,42 @@ index 7be2e59..a1a5be7 100644
 +        #[method(accessibilityColumnIndexRange)]
 +        fn column_index_range(&self) -> NSRange {
 +            self.resolve(|node| cell_range(node, false)).flatten().unwrap_or(NSRange::new(0, 0))
++        }
++
++        // Rune (vendor/accesskit_macos.patch): table and grid cell header relations
++        // (`AXColumnHeaderUIElements`, `AXRowHeaderUIElements`, and table `AXHeader`).
++        #[method_id(accessibilityColumnHeaderUIElements)]
++        fn column_header_ui_elements(&self) -> Option<Id<NSArray<PlatformNode>>> {
++            self.resolve_with_context(|node, _, context| {
++                let headers = table_headers_for_node(node, Role::ColumnHeader)?;
++                let platform_nodes = headers
++                    .into_iter()
++                    .map(|hdr| context.get_or_create_platform_node(hdr.id()))
++                    .collect::<Vec<Id<PlatformNode>>>();
++                Some(NSArray::from_vec(platform_nodes))
++            })
++            .flatten()
++        }
++
++        #[method_id(accessibilityRowHeaderUIElements)]
++        fn row_header_ui_elements(&self) -> Option<Id<NSArray<PlatformNode>>> {
++            self.resolve_with_context(|node, _, context| {
++                let headers = table_headers_for_node(node, Role::RowHeader)?;
++                let platform_nodes = headers
++                    .into_iter()
++                    .map(|hdr| context.get_or_create_platform_node(hdr.id()))
++                    .collect::<Vec<Id<PlatformNode>>>();
++                Some(NSArray::from_vec(platform_nodes))
++            })
++            .flatten()
++        }
++
++        #[method_id(accessibilityHeader)]
++        fn header(&self) -> Option<Id<PlatformNode>> {
++            self.resolve_with_context(|node, _, context| {
++                table_header(node).map(|hdr| context.get_or_create_platform_node(hdr.id()))
++            })
++            .flatten()
 +        }
 +
 +        // Rune (vendor/accesskit_macos.patch): outline and table row attributes (`AXIndex`,
@@ -1626,7 +3665,7 @@ index 7be2e59..a1a5be7 100644
                      .map(|child| context.get_or_create_platform_node(child.id()))
                      .collect::<Vec<Id<PlatformNode>>>();
                  Some(NSArray::from_vec(platform_nodes))
-@@ -1126,8 +1569,8 @@ declare_class!(
+@@ -1126,8 +1785,8 @@ declare_class!(
                  if !wrapper.is_container_with_selectable_children() {
                      return None;
                  }
@@ -1637,7 +3676,7 @@ index 7be2e59..a1a5be7 100644
                      .filter(|item| item.is_selected() == Some(true))
                      .map(|child| context.get_or_create_platform_node(child.id()))
                      .collect::<Vec<Id<PlatformNode>>>();
-@@ -1204,6 +1647,49 @@ declare_class!(
+@@ -1204,6 +1863,49 @@ declare_class!(
          // of the legacy methods below only needs to cover actions not already
          // handled by the newer methods.
  
@@ -1687,7 +3726,7 @@ index 7be2e59..a1a5be7 100644
          #[method_id(accessibilityActionNames)]
          fn action_names(&self) -> Id<NSArray<NSString>> {
              let mut result = vec![];
-@@ -1260,7 +1746,7 @@ declare_class!(
+@@ -1260,7 +1962,7 @@ declare_class!(
                      || selector == sel!(accessibilityStyleRangeForIndex:)
                      || selector == sel!(setAccessibilitySelectedTextRange:)
                  {
@@ -1696,7 +3735,7 @@ index 7be2e59..a1a5be7 100644
                  }
                  if selector == sel!(setAccessibilityValue:) {
                      return (node.supports_text_ranges() && !node.is_read_only()) || node.supports_action(Action::SetValue, &filter);
-@@ -1269,11 +1755,30 @@ declare_class!(
+@@ -1269,11 +1971,30 @@ declare_class!(
                      let wrapper = NodeWrapper(node);
                      return wrapper.is_item_like();
                  }
@@ -1731,7 +3770,7 @@ index 7be2e59..a1a5be7 100644
                  }
                  if selector == sel!(setAccessibilitySelected:)
                      || selector == sel!(accessibilityPerformPick)
-@@ -1293,10 +1798,21 @@ declare_class!(
+@@ -1293,10 +2014,29 @@ declare_class!(
                      return node.has_braille_label()
                          || node.has_braille_role_description()
                          || node.has_html_id()
@@ -1750,10 +3789,18 @@ index 7be2e59..a1a5be7 100644
 +                if selector == sel!(accessibilityColumnIndexRange) {
 +                    return cell_range(node, false).is_some();
 +                }
++                if selector == sel!(accessibilityColumnHeaderUIElements)
++                    || selector == sel!(accessibilityRowHeaderUIElements)
++                {
++                    return supports_table_headers(node);
++                }
++                if selector == sel!(accessibilityHeader) {
++                    return table_header(node).is_some();
++                }
                  selector == sel!(accessibilityParent)
                      || selector == sel!(accessibilityChildren)
                      || selector == sel!(accessibilityChildrenInNavigationOrder)
-@@ -1332,7 +1848,11 @@ declare_class!(
+@@ -1332,7 +2072,11 @@ declare_class!(
  
  impl PlatformNode {
      pub(crate) fn new(context: Weak<Context>, node_id: FullNodeId) -> Id<Self> {
@@ -1766,7 +3813,7 @@ index 7be2e59..a1a5be7 100644
  
          unsafe { msg_send_id![super(this), init] }
      }
-@@ -1341,11 +1861,15 @@ impl PlatformNode {
+@@ -1341,11 +2085,15 @@ impl PlatformNode {
      where
          F: FnOnce(&NodeRef, &Tree, &Rc<Context>) -> T,
      {
@@ -1787,7 +3834,7 @@ index 7be2e59..a1a5be7 100644
      }
  
      fn resolve<F, T>(&self, f: F) -> Option<T>
-@@ -1365,3 +1889,439 @@ impl PlatformNode {
+@@ -1365,3 +2113,821 @@ impl PlatformNode {
          })
      }
  }
@@ -1880,6 +3927,23 @@ index 7be2e59..a1a5be7 100644
 +
 +    fn ax_selected_rows(node: &PlatformNode) -> Option<Id<NSArray<PlatformNode>>> {
 +        unsafe { msg_send_id![node, accessibilitySelectedRows] }
++    }
++
++    fn ax_column_header_ui_elements(node: &PlatformNode) -> Option<Id<NSArray<PlatformNode>>> {
++        unsafe { msg_send_id![node, accessibilityColumnHeaderUIElements] }
++    }
++
++    fn ax_row_header_ui_elements(node: &PlatformNode) -> Option<Id<NSArray<PlatformNode>>> {
++        unsafe { msg_send_id![node, accessibilityRowHeaderUIElements] }
++    }
++
++    fn ax_header(node: &PlatformNode) -> Option<Id<PlatformNode>> {
++        unsafe { msg_send_id![node, accessibilityHeader] }
++    }
++
++    fn node_id_of(node: &PlatformNode, ctx: &Rc<Context>) -> NodeId {
++        let tree = ctx.tree.borrow();
++        tree.state().locate_node(node.ivars().node_id).unwrap().0
 +    }
 +
 +    fn row_ids(rows: &NSArray<PlatformNode>, ctx: &Rc<Context>) -> Vec<NodeId> {
@@ -2226,9 +4290,374 @@ index 7be2e59..a1a5be7 100644
 +            (3, 0)
 +        );
 +    }
++
++    #[test]
++    fn table_cells_expose_column_and_row_headers_and_table_ax_header() {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1), NodeId(20), NodeId(30), NodeId(40), NodeId(41)]);
++
++        let mut table = Node::new(Role::Table);
++        table.set_children(vec![NodeId(2), NodeId(6), NodeId(10)]);
++
++        let mut hdr_row = Node::new(Role::Row);
++        hdr_row.set_children(vec![NodeId(3), NodeId(4), NodeId(5)]);
++        let col_h0 = Node::new(Role::ColumnHeader);
++        let col_h1 = Node::new(Role::ColumnHeader);
++        let col_h2 = Node::new(Role::ColumnHeader);
++
++        let mut row1 = Node::new(Role::Row);
++        row1.set_children(vec![NodeId(7), NodeId(8), NodeId(9)]);
++        let row_h1 = Node::new(Role::RowHeader);
++        let cell_1_1 = Node::new(Role::Cell);
++        let cell_1_2 = Node::new(Role::Cell);
++
++        let mut row2 = Node::new(Role::Row);
++        row2.set_children(vec![NodeId(11), NodeId(12), NodeId(13)]);
++        let row_h2 = Node::new(Role::RowHeader);
++        let cell_2_1 = Node::new(Role::Cell);
++        let cell_2_2 = Node::new(Role::Cell);
++
++        let mut headerless = Node::new(Role::Table);
++        headerless.set_children(vec![NodeId(21)]);
++        let mut hl_row = Node::new(Role::Row);
++        hl_row.set_children(vec![NodeId(22)]);
++        let hl_cell = Node::new(Role::Cell);
++
++        let mut layout_table = Node::new(Role::LayoutTable);
++        layout_table.set_children(vec![NodeId(31)]);
++        let mut lt_row = Node::new(Role::LayoutTableRow);
++        lt_row.set_children(vec![NodeId(32)]);
++        let lt_cell = Node::new(Role::LayoutTableCell);
++
++        let orphan_cell = Node::new(Role::Cell);
++        let plain_btn = Node::new(Role::Button);
++
++        let (ctx, _) = make_context(TreeUpdate {
++            nodes: vec![
++                (NodeId(0), root),
++                (NodeId(1), table),
++                (NodeId(2), hdr_row),
++                (NodeId(3), col_h0),
++                (NodeId(4), col_h1),
++                (NodeId(5), col_h2),
++                (NodeId(6), row1),
++                (NodeId(7), row_h1),
++                (NodeId(8), cell_1_1),
++                (NodeId(9), cell_1_2),
++                (NodeId(10), row2),
++                (NodeId(11), row_h2),
++                (NodeId(12), cell_2_1),
++                (NodeId(13), cell_2_2),
++                (NodeId(20), headerless),
++                (NodeId(21), hl_row),
++                (NodeId(22), hl_cell),
++                (NodeId(30), layout_table),
++                (NodeId(31), lt_row),
++                (NodeId(32), lt_cell),
++                (NodeId(40), orphan_cell),
++                (NodeId(41), plain_btn),
++            ],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(8),
++        });
++
++        let t = platform_node(&ctx, NodeId(1));
++        assert!(allowed(&t, sel!(accessibilityHeader)));
++        assert!(allowed(&t, sel!(accessibilityColumnHeaderUIElements)));
++        assert!(allowed(&t, sel!(accessibilityRowHeaderUIElements)));
++        assert_eq!(node_id_of(&ax_header(&t).expect("AXHeader"), &ctx), NodeId(2));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&t).unwrap(), &ctx),
++            vec![NodeId(3), NodeId(4), NodeId(5)]
++        );
++        assert_eq!(
++            row_ids(&ax_row_header_ui_elements(&t).unwrap(), &ctx),
++            vec![NodeId(7), NodeId(11)]
++        );
++
++        let c11 = platform_node(&ctx, NodeId(8));
++        assert!(allowed(&c11, sel!(accessibilityColumnHeaderUIElements)));
++        assert!(allowed(&c11, sel!(accessibilityRowHeaderUIElements)));
++        assert!(!allowed(&c11, sel!(accessibilityHeader)));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&c11).unwrap(), &ctx),
++            vec![NodeId(4)]
++        );
++        assert_eq!(
++            row_ids(&ax_row_header_ui_elements(&c11).unwrap(), &ctx),
++            vec![NodeId(7)]
++        );
++
++        let c22 = platform_node(&ctx, NodeId(13));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&c22).unwrap(), &ctx),
++            vec![NodeId(5)]
++        );
++        assert_eq!(
++            row_ids(&ax_row_header_ui_elements(&c22).unwrap(), &ctx),
++            vec![NodeId(11)]
++        );
++
++        // Header cells exclude themselves on their own axis while keeping cross-axis headers.
++        let ch1 = platform_node(&ctx, NodeId(4));
++        assert!(allowed(&ch1, sel!(accessibilityColumnHeaderUIElements)));
++        assert!(allowed(&ch1, sel!(accessibilityRowHeaderUIElements)));
++        assert!(!allowed(&ch1, sel!(accessibilityHeader)));
++        assert_eq!(row_ids(&ax_column_header_ui_elements(&ch1).unwrap(), &ctx), vec![]);
++        assert_eq!(row_ids(&ax_row_header_ui_elements(&ch1).unwrap(), &ctx), vec![]);
++
++        let rh1 = platform_node(&ctx, NodeId(7));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&rh1).unwrap(), &ctx),
++            vec![NodeId(3)]
++        );
++        assert_eq!(row_ids(&ax_row_header_ui_elements(&rh1).unwrap(), &ctx), vec![]);
++
++        // Headerless table does not advertise AXHeader.
++        let ht = platform_node(&ctx, NodeId(20));
++        assert!(!allowed(&ht, sel!(accessibilityHeader)));
++        assert!(ax_header(&ht).is_none());
++        assert_eq!(row_ids(&ax_column_header_ui_elements(&ht).unwrap(), &ctx), vec![]);
++        let hlc = platform_node(&ctx, NodeId(22));
++        assert!(allowed(&hlc, sel!(accessibilityColumnHeaderUIElements)));
++        assert_eq!(row_ids(&ax_column_header_ui_elements(&hlc).unwrap(), &ctx), vec![]);
++
++        // Non-table nodes, layout tables, rows, and orphan cells reject all header selectors.
++        for id in [NodeId(2), NodeId(30), NodeId(32), NodeId(40), NodeId(41)] {
++            let n = platform_node(&ctx, id);
++            assert!(!allowed(&n, sel!(accessibilityColumnHeaderUIElements)));
++            assert!(!allowed(&n, sel!(accessibilityRowHeaderUIElements)));
++            assert!(!allowed(&n, sel!(accessibilityHeader)));
++            assert!(ax_column_header_ui_elements(&n).is_none());
++            assert!(ax_row_header_ui_elements(&n).is_none());
++            assert!(ax_header(&n).is_none());
++        }
++    }
++
++    #[test]
++    fn merged_column_and_row_header_spans_resolve_cleanly() {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1)]);
++
++        let mut grid = Node::new(Role::Grid);
++        grid.set_children(vec![NodeId(2), NodeId(10)]);
++
++        let mut thead = Node::new(Role::RowGroup);
++        thead.set_children(vec![NodeId(3), NodeId(7)]);
++
++        let mut hdr0 = Node::new(Role::Row);
++        hdr0.set_children(vec![NodeId(4), NodeId(5), NodeId(6)]);
++        let mut col_region = Node::new(Role::ColumnHeader);
++        col_region.set_row_span(2);
++        let mut col_quarter = Node::new(Role::ColumnHeader);
++        col_quarter.set_column_span(2);
++        let mut col_notes = Node::new(Role::ColumnHeader);
++        col_notes.set_row_span(2);
++
++        let mut hdr1 = Node::new(Role::Row);
++        hdr1.set_children(vec![NodeId(8), NodeId(9)]);
++        let col_rev = Node::new(Role::ColumnHeader);
++        let col_cost = Node::new(Role::ColumnHeader);
++
++        let mut tbody = Node::new(Role::RowGroup);
++        tbody.set_children(vec![NodeId(11), NodeId(16)]);
++
++        let mut body0 = Node::new(Role::Row);
++        body0.set_children(vec![NodeId(12), NodeId(13), NodeId(14), NodeId(15)]);
++        let mut row_emea = Node::new(Role::RowHeader);
++        row_emea.set_row_span(2);
++        let c_2_1 = Node::new(Role::GridCell);
++        let c_2_2 = Node::new(Role::GridCell);
++        let c_2_3 = Node::new(Role::GridCell);
++
++        let mut body1 = Node::new(Role::Row);
++        body1.set_children(vec![NodeId(17), NodeId(18)]);
++        let mut c_3_merged = Node::new(Role::GridCell);
++        c_3_merged.set_column_span(2);
++        let c_3_3 = Node::new(Role::GridCell);
++
++        let (ctx, _) = make_context(TreeUpdate {
++            nodes: vec![
++                (NodeId(0), root),
++                (NodeId(1), grid),
++                (NodeId(2), thead),
++                (NodeId(3), hdr0),
++                (NodeId(4), col_region),
++                (NodeId(5), col_quarter),
++                (NodeId(6), col_notes),
++                (NodeId(7), hdr1),
++                (NodeId(8), col_rev),
++                (NodeId(9), col_cost),
++                (NodeId(10), tbody),
++                (NodeId(11), body0),
++                (NodeId(12), row_emea),
++                (NodeId(13), c_2_1),
++                (NodeId(14), c_2_2),
++                (NodeId(15), c_2_3),
++                (NodeId(16), body1),
++                (NodeId(17), c_3_merged),
++                (NodeId(18), c_3_3),
++            ],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(13),
++        });
++
++        // Dedicated header RowGroup is exposed as AXHeader.
++        let g = platform_node(&ctx, NodeId(1));
++        assert!(allowed(&g, sel!(accessibilityHeader)));
++        assert_eq!(node_id_of(&ax_header(&g).expect("AXHeader"), &ctx), NodeId(2));
++
++        // Data cells under merged column header receive both super-header and sub-header.
++        let n13 = platform_node(&ctx, NodeId(13));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&n13).unwrap(), &ctx),
++            vec![NodeId(5), NodeId(8)]
++        );
++        assert_eq!(
++            row_ids(&ax_row_header_ui_elements(&n13).unwrap(), &ctx),
++            vec![NodeId(12)]
++        );
++
++        let n14 = platform_node(&ctx, NodeId(14));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&n14).unwrap(), &ctx),
++            vec![NodeId(5), NodeId(9)]
++        );
++        assert_eq!(
++            row_ids(&ax_row_header_ui_elements(&n14).unwrap(), &ctx),
++            vec![NodeId(12)]
++        );
++
++        // Merged data cell in row 3 resolves spanned row header and every overlapping column header.
++        let n17 = platform_node(&ctx, NodeId(17));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&n17).unwrap(), &ctx),
++            vec![NodeId(5), NodeId(8), NodeId(9)]
++        );
++        assert_eq!(
++            row_ids(&ax_row_header_ui_elements(&n17).unwrap(), &ctx),
++            vec![NodeId(12)]
++        );
++
++        let n18 = platform_node(&ctx, NodeId(18));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&n18).unwrap(), &ctx),
++            vec![NodeId(6)]
++        );
++        assert_eq!(
++            row_ids(&ax_row_header_ui_elements(&n18).unwrap(), &ctx),
++            vec![NodeId(12)]
++        );
++
++        // Sub-header points up to its ancestor super-header without creating a cycle back down.
++        let rev = platform_node(&ctx, NodeId(8));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&rev).unwrap(), &ctx),
++            vec![NodeId(5)]
++        );
++        let quarter = platform_node(&ctx, NodeId(5));
++        assert_eq!(row_ids(&ax_column_header_ui_elements(&quarter).unwrap(), &ctx), vec![]);
++
++        // Row header resolves its column header and excludes itself from row headers.
++        let emea = platform_node(&ctx, NodeId(12));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&emea).unwrap(), &ctx),
++            vec![NodeId(4)]
++        );
++        assert_eq!(row_ids(&ax_row_header_ui_elements(&emea).unwrap(), &ctx), vec![]);
++    }
++
++    #[test]
++    fn treegrid_virtual_indices_and_nested_table_headers_stay_scoped() {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1)]);
++
++        let mut tg = Node::new(Role::TreeGrid);
++        tg.set_children(vec![NodeId(2)]);
++
++        // Mixed RowGroup containing both header and body rows must fall back to the header Row.
++        let mut all_group = Node::new(Role::RowGroup);
++        all_group.set_children(vec![NodeId(3), NodeId(6)]);
++
++        let mut hdr_row = Node::new(Role::Row);
++        hdr_row.set_row_index(0);
++        hdr_row.set_children(vec![NodeId(4), NodeId(5)]);
++        let mut tg_h0 = Node::new(Role::ColumnHeader);
++        tg_h0.set_column_index(0);
++        let mut tg_h1 = Node::new(Role::ColumnHeader);
++        tg_h1.set_column_index(1);
++
++        let mut body_row = Node::new(Role::Row);
++        body_row.set_row_index(100);
++        body_row.set_children(vec![NodeId(7), NodeId(8)]);
++        let mut tg_rh = Node::new(Role::RowHeader);
++        tg_rh.set_column_index(0);
++        let mut tg_cell = Node::new(Role::GridCell);
++        tg_cell.set_column_index(1);
++        tg_cell.set_children(vec![NodeId(9)]);
++
++        let mut inner_table = Node::new(Role::Table);
++        inner_table.set_children(vec![NodeId(10), NodeId(12)]);
++        let mut inner_hdr_row = Node::new(Role::Row);
++        inner_hdr_row.set_children(vec![NodeId(11)]);
++        let inner_ch = Node::new(Role::ColumnHeader);
++        let mut inner_body_row = Node::new(Role::Row);
++        inner_body_row.set_children(vec![NodeId(13)]);
++        let inner_cell = Node::new(Role::Cell);
++
++        let (ctx, _) = make_context(TreeUpdate {
++            nodes: vec![
++                (NodeId(0), root),
++                (NodeId(1), tg),
++                (NodeId(2), all_group),
++                (NodeId(3), hdr_row),
++                (NodeId(4), tg_h0),
++                (NodeId(5), tg_h1),
++                (NodeId(6), body_row),
++                (NodeId(7), tg_rh),
++                (NodeId(8), tg_cell),
++                (NodeId(9), inner_table),
++                (NodeId(10), inner_hdr_row),
++                (NodeId(11), inner_ch),
++                (NodeId(12), inner_body_row),
++                (NodeId(13), inner_cell),
++            ],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(8),
++        });
++
++        let outer = platform_node(&ctx, NodeId(1));
++        assert_eq!(node_id_of(&ax_header(&outer).expect("AXHeader"), &ctx), NodeId(3));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&outer).unwrap(), &ctx),
++            vec![NodeId(4), NodeId(5)]
++        );
++
++        let outer_cell = platform_node(&ctx, NodeId(8));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&outer_cell).unwrap(), &ctx),
++            vec![NodeId(5)]
++        );
++        assert_eq!(
++            row_ids(&ax_row_header_ui_elements(&outer_cell).unwrap(), &ctx),
++            vec![NodeId(7)]
++        );
++
++        let inner = platform_node(&ctx, NodeId(9));
++        assert_eq!(node_id_of(&ax_header(&inner).expect("inner AXHeader"), &ctx), NodeId(10));
++        let inner_c = platform_node(&ctx, NodeId(13));
++        assert_eq!(
++            row_ids(&ax_column_header_ui_elements(&inner_c).unwrap(), &ctx),
++            vec![NodeId(11)]
++        );
++        assert_eq!(row_ids(&ax_row_header_ui_elements(&inner_c).unwrap(), &ctx), vec![]);
++    }
 +}
 diff --git a/src/subclass.rs b/src/subclass.rs
-index f4ebc19..9f2ffbf 100644
+index f4ebc19..0801336 100644
 --- a/src/subclass.rs
 +++ b/src/subclass.rs
 @@ -15,12 +15,16 @@ use objc2::{
@@ -2419,6 +4848,39 @@ index f4ebc19..9f2ffbf 100644
      let state_mut = &mut *state;
      state_mut
          .adapter
+@@ -314,6 +437,32 @@ impl SubclassingAdapter {
+         let mut state = self.associated.ivars().state.borrow_mut();
+         state.adapter.update_view_focus_state(is_focused)
+     }
++
++    // Rune (vendor/accesskit_macos.patch): transition Inactive -> Placeholder on
++    // host-initiated activation (e.g. NSApplication AXManualAccessibility /
++    // AXEnhancedUserInterface) so the next update_if_active populates the tree
++    // without waiting for an NSView accessibility query.
++    pub fn activate_placeholder(&mut self) -> bool {
++        let Ok(mut state) = self.associated.ivars().state.try_borrow_mut() else {
++            return false;
++        };
++        state.adapter.activate_placeholder()
++    }
++
++    // Rune (vendor/accesskit_macos.patch): reset Placeholder/Active -> Inactive
++    // when all assistive clients deactivate, dropping the old Context outside the
++    // RefCell borrow so synchronous destruction notifications never re-enter it.
++    pub fn deactivate(&mut self) -> bool {
++        let dropped = {
++            let Ok(mut state) = self.associated.ivars().state.try_borrow_mut() else {
++                return false;
++            };
++            state.adapter.take_active_state()
++        };
++        let was_active = dropped.is_some();
++        drop(dropped);
++        was_active
++    }
+ }
+ 
+ impl Drop for SubclassingAdapter {
 diff --git a/src/util.rs b/src/util.rs
 index f5146a7..8197676 100644
 --- a/src/util.rs

@@ -25,6 +25,7 @@ pub(crate) const MAX_TLAS_INSTANCE_COUNT: u32 = 1 << 24;
 pub(crate) const MAX_ACCELERATION_STRUCTURES_PER_SHADER_STAGE: u32 = 29;
 
 /// Combined buffer + acceleration structure slots per shader stage (matching `wgpu-hal` 30.0.1).
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
 pub(crate) const MAX_BUFFERS_AND_ACCELERATION_STRUCTURES_PER_SHADER_STAGE: u32 = 29;
 
 /// Byte size of Metal's `MTLIndirectAccelerationStructureInstanceDescriptor` (48-byte
@@ -49,7 +50,7 @@ pub(crate) const MAX_TLAS_CUSTOM_DATA: u32 = (1 << 24) - 1;
 pub(crate) const SCRATCH_BUFFER_ALIGNMENT: u64 = 256;
 
 /// Primitive count threshold above which Metal requires `MTLAccelerationStructureUsage::ExtendedLimits`.
-#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
 pub(crate) const STANDARD_MAX_PRIMITIVES: u32 = 1 << 24;
 
 /// Active per-device acceleration-structure limits clamped to hardware capabilities.
@@ -584,7 +585,7 @@ pub(crate) fn validate_tlas_instance(
 }
 
 /// Shape of a previously built BLAS, used to decide whether `PreferUpdate` can safely refit.
-#[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend")), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BlasGeometryShape {
     Triangles(Vec<(u32, wgpu::AccelerationStructureGeometryFlags)>),
@@ -653,12 +654,13 @@ pub(crate) fn encode_indirect_instance_descriptor(
 ) -> [u8; INDIRECT_INSTANCE_DESCRIPTOR_BYTES] {
     let mut out = [0u8; INDIRECT_INSTANCE_DESCRIPTOR_BYTES];
     let cols = pack_transform_row_major_to_mtl_columns(transform);
-    let mut offset = 0usize;
-    for col in cols {
-        for v in col {
-            out[offset..offset + 4].copy_from_slice(&v.to_ne_bytes());
-            offset += 4;
-        }
+    for (slot, &v) in out[..48]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(cols.as_flattened())
+    {
+        *slot = v.to_ne_bytes();
     }
     // options = MTLAccelerationStructureInstanceOptions::None (0u32) at offset 48..52.
     out[52..56].copy_from_slice(&u32::from(mask).to_ne_bytes());

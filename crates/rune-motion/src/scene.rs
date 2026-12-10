@@ -13,6 +13,7 @@ use crate::value::{Animatable, Color, Corners, MAX_LANES, Rect, Sides, Transform
 
 mod compact;
 mod frame;
+mod intern;
 mod layout;
 mod phase;
 mod presence;
@@ -20,6 +21,7 @@ mod props;
 mod trailing;
 mod travel;
 
+use intern::{TransitionId, TransitionTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
 
@@ -265,7 +267,7 @@ pub(super) struct Node {
     opacity: f32,
     radius: Corners,
     fill: Color,
-    transition: Transition,
+    transition: TransitionId,
     presence: Presence,
     /// How many exits this node has been through, reported with an exiting phase.
     generation: u32,
@@ -274,7 +276,8 @@ pub(super) struct Node {
     anchor: Vec2,
     /// Soft clip a reveal hides behind, or none. Kept across phases for the same reason.
     reveal: Option<Reveal>,
-    path: Option<Path>,
+    /// Whether `Scene::paths` holds an active screen-space travel `Path` for this slot.
+    has_path: bool,
     /// `set_ride_trailing`: x is kept against the parent's trailing edge while its width moves.
     ride_trailing: bool,
     /// `set_ride_vertical`: y is kept against the parent's anchored vertical edge (`0.0` top,
@@ -296,6 +299,9 @@ pub(super) struct Node {
     origin: Vec2,
     last: Option<Presented>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Node>() <= 488);
 
 /// A change to `p` shows on its node alone: the fill and corner radius a node draws are read
 /// by no descendant. (The renderer clips children to a rounded parent through its own
@@ -326,23 +332,36 @@ impl Node {
 /// renderer reads every frame stay the same size.
 #[derive(Clone, Copy)]
 struct Rest {
-    /// Root-space presented rect with every track at its target, and the origin children rest on.
-    rect: Rect,
-    origin: Vec2,
-    /// Unquantized root-space presented vertical origin accumulated in `f64` across ancestor
-    /// frames so deep/scrolled subtrees avoid `f32` binade rounding on small child insets.
+    /// Unquantized root-space presented origin accumulated in `f64` across ancestor frames so
+    /// counter-sliding offsets and deep/scrolled subtrees avoid `f32` binade rounding.
+    origin_x: f64,
     origin_y: f64,
-    /// Unquantized root-space resting vertical origin matching `rect.y`, accumulated in `f64`.
+    /// Unquantized root-space resting origin matching the target rect, accumulated in `f64`.
+    rest_x: f64,
     rest_y: f64,
-    /// `rect` differs from where the node is this frame.
+    /// Root-space resting width and height (points) with every track at its target.
+    w: f32,
+    h: f32,
+    /// Resting rect differs from where the node is this frame.
     moving: bool,
 }
 
+const _: () = assert!(core::mem::size_of::<Rest>() == 48);
+
+impl Rest {
+    #[inline]
+    fn rect(self) -> Rect {
+        Rect::new(self.rest_x as f32, self.rest_y as f32, self.w, self.h)
+    }
+}
+
 const REST_ZERO: Rest = Rest {
-    rect: Rect::ZERO,
-    origin: Vec2::ZERO,
+    origin_x: 0.0,
     origin_y: 0.0,
+    rest_x: 0.0,
     rest_y: 0.0,
+    w: 0.0,
+    h: 0.0,
     moving: false,
 };
 
@@ -373,8 +392,12 @@ pub struct Scene {
     exited: Carry<NodeId>,
     to_remove: Vec<u32>,
     /// Who is on a screen path, in the order the paths started. It only says who travels and in
-    /// what order; the path itself is the node's.
+    /// what order; the path itself lives in `paths`.
     travelling: Vec<u32>,
+    /// Sparse active screen-space travel paths keyed by scene node slot index.
+    paths: FxMap<u32, Path>,
+    /// Interned transition definitions indexed by `Node::transition`.
+    transitions: TransitionTable,
     trace: Option<MotionTrace>,
     intents: Vec<(NodeId, u32, f32)>,
     /// Matched-geometry handovers completed since the last [`Scene::take_handovers`].
@@ -423,6 +446,8 @@ impl Scene {
             exited: Carry::new(),
             to_remove: Vec::new(),
             travelling: Vec::new(),
+            paths: FxMap::default(),
+            transitions: TransitionTable::new(),
             trace: None,
             intents: Vec::new(),
             handovers: Vec::new(),
@@ -593,7 +618,7 @@ impl Scene {
     /// node whose [`Presented::flags`] has `ANIMATED` or `ANCESTOR_ANIMATED` can be moving.
     pub fn rest(&self, id: NodeId) -> Option<Rect> {
         let r = &self.rests[self.slot(id)?];
-        r.moving.then(|| snap_rect(r.rect, self.store.pixel_scale()))
+        r.moving.then(|| snap_rect(r.rect(), self.store.pixel_scale()))
     }
     /// Unquantized root-space presented vertical origin (points) accumulated in `f64`.
     pub fn exact_y_f64(&self, id: NodeId) -> Option<f64> {
@@ -603,7 +628,7 @@ impl Scene {
     /// Unquantized resting rect matching [`Self::rest`] (before 1/64 device-px snapping).
     pub fn exact_rest(&self, id: NodeId) -> Option<Rect> {
         let r = &self.rests[self.slot(id)?];
-        r.moving.then_some(r.rect)
+        r.moving.then(|| r.rect())
     }
     /// Unquantized root-space resting vertical origin (points) accumulated in `f64`.
     pub fn exact_rest_y_f64(&self, id: NodeId) -> Option<f64> {
@@ -682,9 +707,11 @@ impl Scene {
         {
             self.exiting.swap_remove(k);
         }
-        if self.nodes[i].path.is_some() {
+        if self.nodes[i].has_path {
             self.travelling.retain(|&x| x as usize != i);
+            self.paths.remove(&(i as u32));
         }
+        self.transitions.release(self.nodes[i].transition, id);
         self.store.remove_node(id);
         if !self.transition_motion.is_empty() {
             self.transition_motion.remove(&id.0);
@@ -698,7 +725,7 @@ impl Scene {
         self.index.remove(&id.0);
         let n = &mut self.nodes[i];
         n.presence = Presence::LANDED;
-        n.path = None;
+        n.has_path = false;
         n.alive = false;
         n.dirty = false;
         n.paint_dirty = false;
@@ -716,6 +743,7 @@ impl Scene {
 
     fn rebuild_order(&mut self) {
         self.order.clear();
+        self.order.reserve(self.index.len());
         let mut r = self.root_head;
         while r != NONE {
             self.order.push(r);
@@ -741,5 +769,6 @@ impl Scene {
         }
         self.order_dirty = false;
     }
+
 }
 

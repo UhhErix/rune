@@ -53,7 +53,7 @@ pub(super) fn take_shared_frame_config<S: 'static>(
             hook: Box::new(move |e: crate::FrameObservation<'_>| f(e)),
         }
     });
-    let observability = crate::frame::stage::HostObservability::new(
+    let observability = crate::frame::stage::new_host_observability(
         crate::frame::stage::WindowObservability {
             on_frame_stage,
             on_frame_observation,
@@ -83,6 +83,8 @@ impl Host {
         let defaults = shared_state.defaults();
         let mut empty_overlays = Vec::new();
         let dynamic = cx.dynamic;
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        let inspect_socket = cx.inspect_socket;
         let (prepared, native_handle, slot, gpu_pool, wayland) = HostWaker::prepare(
             &spec.key,
             Some(handle),
@@ -260,6 +262,8 @@ impl Host {
                 args,
                 keep_running,
                 dynamic,
+                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                inspect_socket,
                 release_gpu: false,
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 cpu_first: crate::CpuFirst::Auto,

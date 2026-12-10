@@ -47,6 +47,24 @@ pub(crate) fn select_mip_level(mips: &[Mip], drawn: [f32; 2]) -> Option<usize> {
     Some(level)
 }
 
+/// Exact CPU byte length of an RGBA8 mip chain from `w × h` down to `1 × 1`.
+pub(crate) fn mip_chain_bytes(mut w: u32, mut h: u32) -> usize {
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    loop {
+        let level = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        total = total.saturating_add(level);
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    total
+}
+
 /// Target dimensions fitting `(w, h)` inside `max_px` square while preserving aspect ratio.
 /// Never upscales and never rounds either side below 1.
 pub fn scaled_dimensions(w: u32, h: u32, max_px: u32) -> (u32, u32) {
@@ -319,7 +337,7 @@ impl<'a> MipSteps<'a> {
                 p[c] = srgb.encode_u16(lin, a);
             }
         }
-        Ok(MipSteps { source: bytes, mips: vec![Mip { width, height, pixels: top }], next: Vec::new(), row: 0 })
+        Ok(MipSteps { source: bytes, mips: vec![Mip { width, height, pixels: top.into_boxed_slice() }], next: Vec::new(), row: 0 })
     }
 
     /// Build at most about `budget` more pixels (whole rows, at least one); true once the
@@ -356,7 +374,7 @@ impl<'a> MipSteps<'a> {
             self.row += rows;
             budget = budget.saturating_sub(rows as usize * nw as usize);
             if self.row == nh {
-                self.mips.push(Mip { width: nw, height: nh, pixels: std::mem::take(&mut self.next) });
+                self.mips.push(Mip { width: nw, height: nh, pixels: std::mem::take(&mut self.next).into_boxed_slice() });
                 self.row = 0;
             }
         }

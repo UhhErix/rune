@@ -6,15 +6,22 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use super::query::{
+    AppearancePatch, FindQuery, parse_clock, parse_find, parse_quit, parse_record_start,
+    parse_record_stop, parse_wait, parse_window_appearance, parse_window_foreground,
+    parse_window_resize,
+};
+use super::recording::{RecordConfig, validate_output_path};
 use super::{
-    DEFAULT_WAIT_TIMEOUT_S, MAX_ALLOW_KEYS, MAX_CLOCK_ADVANCE_S, MAX_INPUT_EVENTS,
-    MAX_WAIT_TIMEOUT_S, PROTOCOL_MIN_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, transport_name,
+    DEFAULT_WAIT_TIMEOUT_S, MAX_ALLOW_KEYS, MAX_INPUT_EVENTS, MAX_PACED_INPUT_SPAN_S,
+    MAX_WAIT_TIMEOUT_S, PROTOCOL_MIN_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, RUNE_BUILD_REV,
+    RUNE_PKG_VERSION, transport_name_for,
 };
 use crate::rewind::capture::{
     DEFAULT_CAPTURE_MAX_BYTES, MAX_DECODE_BYTES, MIN_CAPTURE_MAX_BYTES,
 };
 use crate::runtime::RuntimeCore;
-use crate::tooling::{Ev, try_parse_script};
+use crate::tooling::{Ev, try_parse_script_bounded};
 
 // Standard JSON-RPC 2.0 error codes.
 pub(crate) const ERR_PARSE: i64 = -32700;
@@ -41,6 +48,12 @@ pub(crate) const ERR_CLOCK: i64 = -32006;
 pub(crate) const ERR_STALE_REVISION: i64 = -32007;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const ERR_ACTION_REJECTED: i64 = -32008;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_INPUT_DENIED: i64 = -32009;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_GUARD_REQUIRED: i64 = -32010;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const ERR_RECORDING: i64 = -32011;
 
 /// Supported v2 JSON-RPC method names (strict superset of v1), advertised by `hello`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -49,12 +62,19 @@ pub(crate) const SUPPORTED_METHODS: &[&str] = &[
     "windows",
     "tree",
     "tree.diff",
+    "find",
     "action",
     "capture.save",
     "snap",
     "input",
     "wait",
     "clock",
+    "window.resize",
+    "window.appearance",
+    "window.foreground",
+    "record.start",
+    "record.stop",
+    "quit",
 ];
 
 /// Supported revision-fenced semantic actions for the `action` method.
@@ -221,10 +241,15 @@ pub(crate) enum Method {
         path: PathBuf,
         rect: Option<[f32; 4]>,
     },
+    Find {
+        window: Option<String>,
+        query: FindQuery,
+    },
     Input {
         window: Option<String>,
         events: Vec<Ev>,
         await_frame: bool,
+        paced: bool,
         timeout: Duration,
     },
     Wait {
@@ -239,6 +264,42 @@ pub(crate) enum Method {
         await_frame: bool,
         timeout: Duration,
     },
+    WindowResize {
+        window: Option<String>,
+        width: f32,
+        height: f32,
+        await_frame: bool,
+        timeout: Duration,
+    },
+    WindowAppearance {
+        window: Option<String>,
+        patch: AppearancePatch,
+        await_frame: bool,
+        timeout: Duration,
+    },
+    WindowForeground {
+        window: Option<String>,
+        confirm: bool,
+    },
+    RecordStart {
+        window: Option<String>,
+        config: RecordConfig,
+    },
+    RecordStop {
+        window: Option<String>,
+    },
+    Quit {
+        confirm: bool,
+    },
+}
+
+impl Method {
+    /// Whether this method is purely observational with no side effects when called as a
+    /// notification (missing `"id"`), so notification floods can be dropped before waking the UI.
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+    pub(crate) const fn is_wait_only(&self) -> bool {
+        matches!(self, Self::Wait { .. })
+    }
 }
 
 /// Outcome of parsing one request line.
@@ -338,12 +399,19 @@ pub(crate) fn parse_value(raw: Value) -> ParseOutcome {
         "windows" => Ok(Method::Windows),
         "tree" => parse_tree(params),
         "tree.diff" => parse_tree_diff(params),
+        "find" => parse_find(params),
         "action" => parse_action(params),
         "capture.save" => parse_capture_save(params),
         "snap" => parse_snap(params),
         "input" => parse_input(params),
         "wait" => parse_wait(params),
         "clock" => parse_clock(params),
+        "window.resize" => parse_window_resize(params),
+        "window.appearance" => parse_window_appearance(params),
+        "window.foreground" => parse_window_foreground(params),
+        "record.start" => parse_record_start(params),
+        "record.stop" => parse_record_stop(params),
+        "quit" => parse_quit(params),
         other => {
             return err_with_id(
                 ERR_METHOD_NOT_FOUND,
@@ -358,7 +426,7 @@ pub(crate) fn parse_value(raw: Value) -> ParseOutcome {
     }
 }
 
-fn parse_optional_window(params: &mut Map<String, Value>) -> Result<Option<String>, String> {
+pub(super) fn parse_optional_window(params: &mut Map<String, Value>) -> Result<Option<String>, String> {
     match params.remove("window") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if !s.is_empty() => Ok(Some(s)),
@@ -366,7 +434,7 @@ fn parse_optional_window(params: &mut Map<String, Value>) -> Result<Option<Strin
     }
 }
 
-fn parse_optional_timeout(params: &Map<String, Value>) -> Result<Duration, String> {
+pub(super) fn parse_optional_timeout(params: &Map<String, Value>) -> Result<Duration, String> {
     match params.get("timeout") {
         None | Some(Value::Null) => Ok(Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S)),
         Some(v) => {
@@ -382,7 +450,7 @@ fn parse_optional_timeout(params: &Map<String, Value>) -> Result<Duration, Strin
     }
 }
 
-fn parse_optional_bool(params: &Map<String, Value>, field: &str, default: bool) -> Result<bool, String> {
+pub(super) fn parse_optional_bool(params: &Map<String, Value>, field: &str, default: bool) -> Result<bool, String> {
     match params.get(field) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v.as_bool().ok_or_else(|| format!("\"{field}\" must be a boolean")),
@@ -508,30 +576,18 @@ fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> 
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "capture.save requires a non-empty string \"path\"".to_owned())?;
-    if path_str.contains('\0') {
-        return Err("capture.save \"path\" must not contain NUL bytes".into());
-    }
-    let has_runecap_ext = std::path::Path::new(path_str)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|e| e.eq_ignore_ascii_case("runecap"));
-    if !has_runecap_ext {
-        return Err("capture.save \"path\" must end with the .runecap extension".into());
-    }
+    let (path, _) = validate_output_path(path_str, "capture.save", &["runecap"])?;
     let max_bytes = match params.get("maxBytes") {
         None | Some(Value::Null) => DEFAULT_CAPTURE_MAX_BYTES,
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&n| (MIN_CAPTURE_MAX_BYTES..=MAX_DECODE_BYTES).contains(&n))
-                .ok_or_else(|| {
-                    format!(
-                        "capture.save \"maxBytes\" must be an integer in {MIN_CAPTURE_MAX_BYTES}..={MAX_DECODE_BYTES}"
-                    )
-                })?;
-            n
-        }
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| (MIN_CAPTURE_MAX_BYTES..=MAX_DECODE_BYTES).contains(&n))
+            .ok_or_else(|| {
+                format!(
+                    "capture.save \"maxBytes\" must be an integer in {MIN_CAPTURE_MAX_BYTES}..={MAX_DECODE_BYTES}"
+                )
+            })?,
     };
     let allow_keys = parse_optional_allow_keys(&params)?;
     let build_id = match params.get("buildId") {
@@ -541,7 +597,7 @@ fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> 
     };
     Ok(Method::CaptureSave {
         window,
-        path: PathBuf::from(path_str),
+        path,
         max_bytes,
         allow_keys,
         build_id,
@@ -555,9 +611,7 @@ fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "snap requires a non-empty string \"path\"".to_owned())?;
-    if path_str.contains('\0') {
-        return Err("snap \"path\" must not contain NUL bytes".into());
-    }
+    let (path, _) = validate_output_path(path_str, "snap", &["png"])?;
     let rect = match params.get("rect") {
         None | Some(Value::Null) => None,
         Some(Value::Array(arr)) if arr.len() == 4 => {
@@ -580,7 +634,7 @@ fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
     };
     Ok(Method::Snap {
         window,
-        path: PathBuf::from(path_str),
+        path,
         rect,
     })
 }
@@ -588,8 +642,10 @@ fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
 fn parse_input(mut params: Map<String, Value>) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
+    let paced = parse_optional_bool(&params, "paced", false)?;
     let timeout = parse_optional_timeout(&params)?;
     params.remove("awaitFrame");
+    params.remove("paced");
     params.remove("timeout");
 
     let list = if let Some(events_val) = params.remove("events") {
@@ -608,89 +664,25 @@ fn parse_input(mut params: Map<String, Value>) -> Result<Method, String> {
         Value::Array(vec![Value::Object(params)])
     };
 
-    let events = try_parse_script(list)?;
-    if events.len() > MAX_INPUT_EVENTS {
-        return Err(format!(
-            "input expanded to {} events, exceeding the {MAX_INPUT_EVENTS}-event limit",
-            events.len()
-        ));
+    let events = try_parse_script_bounded(list, Some(MAX_INPUT_EVENTS), false)?;
+    if paced && let (Some(first), Some(last)) = (events.first(), events.last()) {
+        let span = (last.t - first.t).max(0.0);
+        if !span.is_finite() || span > MAX_PACED_INPUT_SPAN_S {
+            return Err(format!(
+                "paced input span {span:.3}s exceeds the {MAX_PACED_INPUT_SPAN_S}s limit"
+            ));
+        }
     }
     Ok(Method::Input {
         window,
         events,
         await_frame,
+        paced,
         timeout,
     })
 }
 
-fn parse_wait(mut params: Map<String, Value>) -> Result<Method, String> {
-    let window = parse_optional_window(&mut params)?;
-    let timeout = parse_optional_timeout(&params)?;
-    let key = match params.get("key") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-        Some(_) => return Err("wait \"key\" must be a non-empty string".into()),
-    };
-    let text = match params.get("text") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-        Some(_) => return Err("wait \"text\" must be a non-empty string".into()),
-    };
-    let idle = parse_optional_bool(&params, "idle", false)?;
-    let frame = match params.get("frame") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_u64()
-                .ok_or_else(|| "wait \"frame\" must be a non-negative integer".to_owned())?,
-        ),
-    };
-    let condition = WaitCondition { key, text, idle, frame };
-    if condition.is_empty() {
-        return Err("wait requires at least one condition: \"key\", \"text\", \"idle\": true, or \"frame\"".into());
-    }
-    Ok(Method::Wait {
-        window,
-        condition,
-        timeout,
-    })
-}
 
-fn parse_clock(mut params: Map<String, Value>) -> Result<Method, String> {
-    let window = parse_optional_window(&mut params)?;
-    let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
-    let timeout = parse_optional_timeout(&params)?;
-    let mode = match params.get("mode") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => match s.as_str() {
-            "wall" => Some(ClockMode::Wall),
-            "virtual" => Some(ClockMode::Virtual),
-            other => return Err(format!("clock \"mode\" must be \"wall\" or \"virtual\", got {other:?}")),
-        },
-        Some(_) => return Err("clock \"mode\" must be \"wall\" or \"virtual\"".into()),
-    };
-    let advance = match params.get("advance") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let dt = v
-                .as_f64()
-                .filter(|d| d.is_finite() && (0.0..=MAX_CLOCK_ADVANCE_S).contains(d))
-                .ok_or_else(|| {
-                    format!("clock \"advance\" must be a finite number between 0 and {MAX_CLOCK_ADVANCE_S} seconds")
-                })?;
-            Some(dt)
-        }
-    };
-    if mode == Some(ClockMode::Wall) && advance.is_some() {
-        return Err("clock cannot combine \"mode\": \"wall\" with \"advance\"".into());
-    }
-    Ok(Method::Clock {
-        window,
-        mode,
-        advance,
-        await_frame,
-        timeout,
-    })
-}
 
 /// Builds a JSON-RPC 2.0 success response object.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -724,17 +716,33 @@ pub(crate) fn error_response(
 }
 
 /// Builds the `hello` result payload.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn hello_result(
     default_window: Option<&str>,
     windows: Vec<Value>,
     frame: u64,
 ) -> Value {
+    hello_result_with_meta(default_window, windows, frame, false, false)
+}
+
+/// Builds the `hello` result payload with transport and background-lock metadata.
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+pub(crate) fn hello_result_with_meta(
+    default_window: Option<&str>,
+    windows: Vec<Value>,
+    frame: u64,
+    is_stdin: bool,
+    background_locked: bool,
+) -> Value {
+    let rune_rev = (!RUNE_BUILD_REV.is_empty()).then_some(RUNE_BUILD_REV);
     json!({
         "protocol": PROTOCOL_NAME,
         "version": PROTOCOL_VERSION,
         "minVersion": PROTOCOL_MIN_VERSION,
-        "transport": transport_name(),
+        "runeVersion": RUNE_PKG_VERSION,
+        "runeRev": rune_rev,
+        "transport": transport_name_for(is_stdin),
+        "backgroundLocked": background_locked,
         "methods": SUPPORTED_METHODS,
         "defaultWindow": default_window,
         "windows": windows,

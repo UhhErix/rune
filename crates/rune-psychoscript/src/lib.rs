@@ -91,6 +91,8 @@ pub use bridge::Val;
 #[cfg(feature = "runtime")]
 pub use bridge::ValHandle;
 #[cfg(feature = "runtime")]
+pub use bridge::key_pool_retained_bytes;
+#[cfg(feature = "runtime")]
 pub use data::Data;
 pub use error::ErrorKind;
 #[cfg(feature = "runtime")]
@@ -152,6 +154,8 @@ pub use ui::host::Prop;
 pub use ui::props::prop_names;
 #[cfg(feature = "runtime")]
 pub use vm::Host;
+#[cfg(feature = "runtime")]
+pub use vm::boot_image_retained_bytes;
 #[cfg(feature = "runtime")]
 pub use workers::BudgetExceeded;
 #[cfg(feature = "runtime")]

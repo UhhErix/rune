@@ -542,7 +542,7 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     let commits_before = rt.stats.commits;
     let page0_height = rt.core().images.pages[0].height;
     let memo_before = rt.core().commit.memo_len();
-    assert!(memo_before >= 400, "cold memos stay warm within COLD_GRACE_COMMITS before trim");
+    assert!((200..=256).contains(&memo_before), "cold memos stay warm up to COLD_MAX_ENTRIES within COLD_GRACE_COMMITS before trim: {memo_before}");
     rt.core_mut().images.clear_page_uploads(0);
 
     rt.core_mut().trim_unused();
@@ -553,10 +553,19 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     assert!(rt.core().text.cached_layout_count() <= 4, "stale text layouts dropped: {}", rt.core().text.cached_layout_count());
     assert!(rt.core().tree.path_ids.len() < 32, "exited paths pruned: {}", rt.core().tree.path_ids.len());
     assert_eq!(rt.core().images.pages.len(), 1, "only pinned image's page stays live");
-    assert_eq!(rt.core().images.pages[0].height, page0_height, "active trim skips shrink_to_fit_rows");
+    assert!(page0_height >= crate::pixels::IMAGE_PAGE_START_ROWS * 4);
+    assert_eq!(
+        rt.core().images.pages[0].height,
+        crate::pixels::IMAGE_PAGE_START_ROWS,
+        "active trim shrinks 4x oversized shelf page back to its used row bucket",
+    );
     assert!(rt.core().images.has_slot(&pinned_check, 0), "shown image slot stays pinned");
     assert!(!rt.core().images.has_slot(&stale_check, 0), "unshown image slots evicted");
-    assert_eq!(rt.core().images.pages[0].dirty, None, "active trim triggers no full re-upload");
+    assert_eq!(
+        rt.core().images.pages[0].dirty,
+        Some((0, crate::pixels::IMAGE_PAGE_START_ROWS)),
+        "shrunk shelf page marks compacted rows for re-upload",
+    );
     assert_eq!(rt.core().images.cpu_bytes(), 0, "Backing::Gpu retains zero CPU page bytes");
 
     // Continuous 120 Hz loop animation continues smoothly with no rebuild or stall.
@@ -872,4 +881,70 @@ fn runtime_rest_preserves_visible_glyph_cache_after_paint_keep_and_text_quads_fr
     rt.frame(1.0 / 60.0);
     let after_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
     assert_eq!(after_inst, before_inst, "visible frame renders identically after rest()");
+}
+
+#[test]
+fn release_hidden_frees_atlas_text_layout_and_paint_caches_and_rebuilds_cleanly() {
+    let mut rt = Runtime::new(
+        State { large: false, tick: 1 },
+        view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    #[cfg(debug_assertions)]
+    rt.set_paint_keep_strict(true);
+    rt.host.set_fit_height(true);
+    rt.frame(0.0);
+
+    assert!(!rt.text.atlas.data.is_empty(), "initial frame rasterizes glyph atlas");
+    assert!(rt.text.cached_layout_count() > 0, "initial frame populates text layout cache");
+    assert!(rt.commit.layout.live_count() > 0, "initial frame populates layout store");
+    assert!(!rt.instances.is_empty(), "initial frame emits paint instances");
+    assert!(rt.tree.built);
+    let prev_epoch = rt.text.text_epoch();
+    let prev_node_ids: Vec<_> = rt.tree.nodes.iter().map(|n| n.id).collect();
+
+    rt.core_mut().release_hidden();
+
+    assert_eq!(rt.text.atlas.data.capacity(), 0, "CPU atlas page 0 backing freed");
+    assert_eq!(rt.text.atlas.pages.capacity(), 0, "CPU atlas overflow pages freed");
+    assert_eq!(rt.text.cached_layout_count(), 0, "shaped layouts cleared");
+    assert_eq!(rt.text.cached_elision_count(), 0, "elision cache cleared");
+    assert!(rt.text.glyph_cache.is_empty(), "glyph run cache freed");
+    assert_ne!(rt.text.text_epoch(), prev_epoch, "shaped epoch bumped for clean rebuild");
+    assert!(rt.tree.nodes.iter().all(|n| n.text_layout().is_none()), "node-held Rc<TextLayout> dropped");
+    assert_eq!(rt.tree.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), prev_node_ids, "node IDs preserved");
+    assert_eq!(rt.tree.spare_nodes.capacity(), 0, "spare_nodes freed");
+    assert_eq!(rt.commit.layout.live_count(), 0, "layout store cleared");
+    assert_eq!(rt.commit.layout.storage_stats().slot_capacity, 0, "layout store capacity freed");
+    assert_eq!(rt.instances.capacity(), 0, "instances buffer freed");
+    assert_eq!(rt.marks.capacity(), 0, "marks buffer freed");
+    assert_eq!(rt.paint.inh_scratch.capacity(), 0, "paint inh_scratch freed");
+    assert_eq!(rt.paint.drawn.capacity(), 0, "paint drawn buffer freed");
+    assert_eq!(rt.paint.keep.retained_bytes(), 0, "PaintKeep swap arenas freed");
+    assert!(!rt.tree.built);
+    assert!(rt.commit.dirty, "marked dirty for build_for_show / reopen");
+
+    // Background polling while hidden still runs without rebuilding caches prematurely.
+    rt.poll = Some(|s: &mut State, _, _| {
+        s.tick += 1;
+        true
+    });
+    assert!(rt.poll_hidden());
+    assert_eq!(rt.state.tick, 2);
+    assert_eq!(rt.text.atlas.data.capacity(), 0, "hidden poll keeps CPU atlas released");
+    assert_eq!(rt.commit.layout.live_count(), 0, "hidden poll keeps layout store released");
+    rt.poll = None;
+
+    // Reopening via build_for_show and a subsequent frame recovers cleanly.
+    assert!(rt.build_for_show(), "released hidden window rebuilds on build_for_show");
+    assert!(!rt.instances.is_empty());
+    assert!(rt.commit.layout.live_count() > 0);
+    assert!(rt.text.cached_layout_count() > 0);
+    assert!(!rt.text.atlas.data.is_empty());
+
+    let before_reopen_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(bytemuck::cast_slice::<_, u8>(&rt.instances), before_reopen_inst.as_slice());
+    assert_eq!(rt.paint.keep_check_mismatches(), 0);
 }

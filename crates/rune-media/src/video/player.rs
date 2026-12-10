@@ -540,11 +540,11 @@ impl Player {
     /// - Always `false` on unsupported platforms (Windows, Linux, web without `web-video`), for
     ///   [`Player::audio`], in headless runs, and on failed clips.
     pub fn can_enter_picture_in_picture(&self) -> bool {
-        #[cfg(any(target_os = "macos", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             backend::can_enter_picture_in_picture(&self.shared)
         }
-        #[cfg(not(any(target_os = "macos", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
         {
             false
         }
@@ -566,7 +566,7 @@ impl Player {
     /// Missing APIs, disabled Picture-in-Picture, audio clips, headless runs, failed clips, and
     /// rejected promises are ignored without panicking. No-op on unsupported platforms.
     pub fn request_picture_in_picture(&self) {
-        #[cfg(any(target_os = "macos", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         backend::request_picture_in_picture(&self.shared);
     }
 
@@ -576,7 +576,7 @@ impl Player {
     /// Missing APIs and rejected promises are ignored cleanly. No-op on unsupported platforms or
     /// for [`Player::audio`].
     pub fn exit_picture_in_picture(&self) {
-        #[cfg(any(target_os = "macos", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         backend::exit_picture_in_picture(&self.shared);
     }
 
@@ -588,11 +588,11 @@ impl Player {
     /// waking views when state changes. Always `false` on unsupported platforms, in headless runs,
     /// or for [`Player::audio`].
     pub fn is_picture_in_picture(&self) -> bool {
-        #[cfg(any(target_os = "macos", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        #[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
         {
             backend::is_picture_in_picture(&self.shared)
         }
-        #[cfg(not(any(target_os = "macos", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+        #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
         {
             false
         }

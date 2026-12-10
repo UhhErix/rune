@@ -117,7 +117,7 @@ impl Slack {
             // (`target > h`), which would otherwise grow one and keep `moving()` true after it lands.
             let edge = crate::StreamEdge { mask_max: 0.0, floor: 0.0, ..spec.edge };
             for step in crate::growth::substeps(dt) {
-                self.track.step_by(step, spec.spring, &edge, false);
+                self.track.step_by(step, spec.spring, &edge, false, false);
             }
             self.phase = if self.track.moving() { SlackPhase::Closing } else {
                 self.track = GrowTrack::default();
@@ -311,7 +311,7 @@ impl RuntimeCore {
             .reduce(f64::max)?;
         let short = f64::from(n.target[3]) - content_bottom;
         // Stuck on a shrinking stack's end: the rows' last fraction collapses under it (see `step_scroll`).
-        let end = st.laid().filter(|&end| st.offset <= end + 1e-6).unwrap_or(f64::INFINITY);
+        let end = st.collapse_tail_end(st.laid()).unwrap_or(f64::INFINITY);
         if st.held && (short <= 0.5 || lag - short >= -0.5) {
             Some(self.scroll_overflow(i).min(end) + lag)
         } else if st.max > 0.0 {
@@ -475,7 +475,7 @@ impl RuntimeCore {
         for &i in &lists.at_bottom {
             let n = &self.tree.nodes[i];
             let Some(h) = n.handlers.get().filter(|h| h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some()) else { continue };
-            if self.subtree_exiting(i) { continue; }
+            if n.hidden || self.subtree_exiting(i) { continue; }
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };
             if h.on_at_bottom.is_some() {
                 let at = st.offset >= st.max - AT_BOTTOM;

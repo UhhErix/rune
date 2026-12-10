@@ -25,6 +25,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) materials: crate::system_material::macos::Materials,
     /// Hosted `El::native_view` containers above the Metal layer.
     pub(in crate::window) native_views: crate::native_view::macos::NativeViews,
+    /// Core Animation `El::dot_cycle` layers above the Metal layer and below `native_views`.
+    pub(in crate::window) dot_cycles: crate::platform::macos::dot_cycle::DotCycleLayers,
     pub(in crate::window) help: crate::platform::macos::help::NativeHelp,
     /// Tracks whether a macOS cursor sync was deferred during `-[NSWindow inLiveResize]`.
     pub(in crate::window) cursor_sync: crate::window::chrome::platform_sync::MacosCursorSync,
@@ -46,6 +48,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
     /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.
     pub(in crate::window) copy_src: super::MetalCopySrc,
+    /// Coalesced, generation-scoped completion wake for native Metal GPU-slot backpressure.
+    pub(in crate::window) slot_wake: super::MetalSlotWake,
     /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
     pub(in crate::window) mode: crate::window::macos::SurfaceMode,
     /// Forgets the window's traffic-light spot.

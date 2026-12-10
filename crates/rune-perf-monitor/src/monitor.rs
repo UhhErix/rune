@@ -8,14 +8,13 @@ use rune::{
     FrameCacheCounts, FrameEncoded, FrameGate, FrameObservation, FrameOutcome, FrameStage,
     SurfaceCounts,
 };
-use rune_perf::live::{
-    BinRange, BudgetVerdict, CacheCounts, LatencyHistogram, Quantile,
-};
+use rune_perf::live::{BinRange, BudgetVerdict, CacheCounts, LatencyHistogram, Quantile};
 
 use crate::activity::{Activity, ActivityTracker};
 use crate::config::{ConfigError, MonitorConfig};
 use crate::export::{CaptureExport, ExportMeta, build_export, gauge_breakdown};
 use crate::export_ring::{AttemptRecord, ExportFrame, ExportRing, ExportRingState, RingEvent};
+use crate::fast_paths::{FastPathObserver, FastPathsReport};
 use crate::process::ProcessHistory;
 use crate::spans::{HostAttribution, HostSpanHandle, HostSpanTable};
 use crate::stages::{AttemptReducer, StageTimes};
@@ -83,7 +82,7 @@ enum CaptureState {
     ArmedTrigger,
     Frozen {
         frozen_at: Instant,
-        gauges: Vec<(&'static str, u64)>,
+        gauges: Box<[(&'static str, u64)]>,
     },
 }
 
@@ -113,6 +112,7 @@ pub struct WindowMonitor {
     attempt: AttemptReducer,
     spans: HostSpanHandle,
     last_host_attribution: Option<HostAttribution>,
+    fast_paths: Option<Box<FastPathObserver>>,
     export_ring: ExportRingState,
     epoch: Option<Instant>,
     latency: Box<LatencyHistogram>,
@@ -122,6 +122,7 @@ pub struct WindowMonitor {
     stats_window: StatsWindow,
     app_caches: [CacheCounts; APP_CACHE_SLOTS],
     activity: ActivityTracker,
+    gauge: procwatch::Lease,
 }
 
 impl Drop for WindowMonitor {
@@ -133,10 +134,11 @@ impl Drop for WindowMonitor {
 impl WindowMonitor {
     /// Creates a new monitor starting hidden (gate disabled) in [`Capture::Live`] mode.
     pub fn new(config: MonitorConfig) -> Result<Self, ConfigError> {
+        static MONITOR_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.perf.monitor");
         config.validate()?;
         let gate = FrameGate::new(false);
         let spans = HostSpanHandle::new(gate.clone(), HostSpanTable::empty());
-        Ok(Self {
+        let mut monitor = Self {
             config,
             gate,
             visibility: Visibility::Hidden,
@@ -144,6 +146,7 @@ impl WindowMonitor {
             attempt: AttemptReducer::default(),
             spans,
             last_host_attribution: None,
+            fast_paths: None,
             export_ring: ExportRingState::Inactive,
             epoch: None,
             latency: Box::new(LatencyHistogram::new(config.work_budget)),
@@ -153,7 +156,51 @@ impl WindowMonitor {
             stats_window: StatsWindow::new(),
             app_caches: [CacheCounts::default(); APP_CACHE_SLOTS],
             activity: ActivityTracker::default(),
-        })
+            gauge: procwatch::Lease::empty(&MONITOR_GAUGE),
+        };
+        monitor.sync_gauge();
+        Ok(monitor)
+    }
+
+    /// Approximate Rust-heap bytes currently retained by this monitor (histogram, frame/breach
+    /// rings, rolling stats window, opt-in export ring, and frozen gauge snapshot).
+    pub fn retained_bytes(&self) -> usize {
+        let export_bytes = self.export_ring.readable().map_or(0, |r| {
+            std::mem::size_of::<ExportRing>().saturating_add(
+                r.capacity()
+                    .saturating_mul(std::mem::size_of::<ExportFrame>()),
+            )
+        });
+        let frozen_bytes = match &self.capture {
+            CaptureState::Frozen { gauges, .. } => gauges
+                .len()
+                .saturating_mul(std::mem::size_of::<(&'static str, u64)>()),
+            _ => 0,
+        };
+        let fast_path_bytes = self
+            .fast_paths
+            .as_ref()
+            .map_or(0, |_| std::mem::size_of::<FastPathObserver>());
+        std::mem::size_of::<LatencyHistogram>()
+            .saturating_add(self.frames.retained_bytes())
+            .saturating_add(self.recent_breaches.retained_bytes())
+            .saturating_add(self.stats_window.retained_bytes())
+            .saturating_add(export_bytes)
+            .saturating_add(frozen_bytes)
+            .saturating_add(fast_path_bytes)
+    }
+
+    fn reserve_rings(&mut self) {
+        self.frames.reserve_full();
+        self.recent_breaches.reserve_full();
+        self.stats_window.reserve_full();
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.gauge.set(self.retained_bytes());
+        }
     }
 
     /// Builder attaching an immutable allowlisted [`HostSpanTable`] before recording begins.
@@ -175,42 +222,79 @@ impl WindowMonitor {
     }
 
     /// Returns the active [`HostSpanTable`].
-    pub fn host_span_table(&self) -> HostSpanTable { self.spans.table() }
+    pub fn host_span_table(&self) -> HostSpanTable {
+        self.spans.table()
+    }
     /// Returns a cloneable window-bound [`HostSpanHandle`] for zero-allocation sub-span recording.
-    pub fn host_spans(&self) -> HostSpanHandle { self.spans.clone() }
+    pub fn host_spans(&self) -> HostSpanHandle {
+        self.spans.clone()
+    }
     /// Returns the most recently drained [`HostAttribution`].
-    pub fn last_host_attribution(&self) -> Option<HostAttribution> { self.last_host_attribution }
+    pub fn last_host_attribution(&self) -> Option<HostAttribution> {
+        self.last_host_attribution
+    }
     /// Returns the most recently recorded `Drawn` [`FrameSample`] in the live plot ring in O(1).
-    pub fn latest_frame(&self) -> Option<&FrameSample> { self.frames.last() }
+    pub fn latest_frame(&self) -> Option<&FrameSample> {
+        self.frames.last()
+    }
 
     /// Lazily allocates (`active && export_capacity > 0`) or drops (`!active`) the export ring.
     /// Dropping is deferred while [`Capture::Frozen`] until unfreeze or [`Self::release_export_ring`].
     pub fn set_export_recording(&mut self, active: bool) {
+        if active {
+            self.reserve_rings();
+        }
         let frozen = matches!(self.capture, CaptureState::Frozen { .. });
         let capacity = self.config.export_capacity;
-        self.export_ring.step(RingEvent::SetRecording { active, frozen, capacity });
+        self.export_ring.step(RingEvent::SetRecording {
+            active,
+            frozen,
+            capacity,
+        });
+        self.sync_gauge();
     }
 
     /// Unconditionally drops the rolling export ring (and idle span scratch) to free heap memory.
     pub fn release_export_ring(&mut self) {
         self.export_ring.step(RingEvent::Release);
         self.spans.release_scratch();
+        if self.visibility == Visibility::Hidden
+            && !matches!(self.capture, CaptureState::Frozen { .. })
+        {
+            self.fast_paths = None;
+        }
+        self.sync_gauge();
     }
     /// Number of frame attempts currently retained in the rolling export ring (`0` when inactive).
-    pub fn export_frame_count(&self) -> usize { self.export_ring.len() }
+    pub fn export_frame_count(&self) -> usize {
+        self.export_ring.len()
+    }
     /// Whether the rolling export ring currently holds allocated heap storage.
-    pub fn is_export_ring_allocated(&self) -> bool { self.export_ring.is_allocated() }
+    pub fn is_export_ring_allocated(&self) -> bool {
+        self.export_ring.is_allocated()
+    }
 
     /// Captures an owned, `Send + Sync + 'static` export snapshot at `rune::time::now()` (or the
     /// pinned freeze instant). `process_status` is a trusted caller-supplied static identifier
     /// exported verbatim in capture JSON (never pass leaked runtime strings or user data).
-    pub fn capture_export(&self, meta: ExportMeta, process: Option<&ProcessHistory>, process_status: &'static str) -> CaptureExport {
+    pub fn capture_export(
+        &self,
+        meta: ExportMeta,
+        process: Option<&ProcessHistory>,
+        process_status: &'static str,
+    ) -> CaptureExport {
         self.capture_export_at(rune::time::now(), meta, process, process_status)
     }
 
     /// Deterministic-clock variant of [`Self::capture_export`] evaluated at monotonic instant `at`.
     /// `process_status` must be a trusted compile-time static identifier.
-    pub fn capture_export_at(&self, at: Instant, meta: ExportMeta, process: Option<&ProcessHistory>, process_status: &'static str) -> CaptureExport {
+    pub fn capture_export_at(
+        &self,
+        at: Instant,
+        meta: ExportMeta,
+        process: Option<&ProcessHistory>,
+        process_status: &'static str,
+    ) -> CaptureExport {
         build_export(self, at, meta, process, process_status)
     }
 
@@ -221,15 +305,28 @@ impl WindowMonitor {
 
     /// Updates whether any performance UI is visible for this window.
     pub fn set_visible(&mut self, visible: bool) {
-        let next = if visible { Visibility::Visible } else { Visibility::Hidden };
+        let next = if visible {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
         if self.visibility == next {
             return;
         }
         self.visibility = next;
-        if next == Visibility::Visible && !matches!(self.capture, CaptureState::Frozen { .. }) {
-            self.attempt.reset();
-            self.spans.reset();
-            self.activity.reset();
+        if !matches!(self.capture, CaptureState::Frozen { .. }) {
+            if let Some(obs) = &mut self.fast_paths {
+                obs.reset_live();
+            }
+        }
+        if next == Visibility::Visible {
+            self.reserve_rings();
+            if !matches!(self.capture, CaptureState::Frozen { .. }) {
+                self.attempt.reset();
+                self.spans.reset();
+                self.activity.reset();
+            }
+            self.sync_gauge();
         }
         self.sync_gate();
     }
@@ -247,6 +344,9 @@ impl WindowMonitor {
             FrameObservation::Interrupted => {
                 self.attempt.on_interrupted();
                 self.spans.on_interrupted();
+            }
+            FrameObservation::FastPaths(fp) => {
+                self.observe_fast_paths(fp);
             }
             FrameObservation::Encoded(enc) => {
                 self.observe_encoded(enc);
@@ -267,13 +367,19 @@ impl WindowMonitor {
                     self.activity.reset();
                     self.export_ring.step(RingEvent::Unfreeze);
                 }
+                if let Some(obs) = &mut self.fast_paths {
+                    obs.reset_live();
+                }
                 self.capture = CaptureState::ArmedTrigger;
             }
             Control::Freeze => {
                 if !matches!(self.capture, CaptureState::Frozen { .. }) {
+                    if let Some(obs) = &mut self.fast_paths {
+                        obs.freeze();
+                    }
                     self.capture = CaptureState::Frozen {
                         frozen_at: at,
-                        gauges: gauge_breakdown(),
+                        gauges: gauge_breakdown().into_boxed_slice(),
                     };
                 }
             }
@@ -283,6 +389,9 @@ impl WindowMonitor {
                     self.spans.reset();
                     self.activity.reset();
                     self.export_ring.step(RingEvent::Unfreeze);
+                }
+                if let Some(obs) = &mut self.fast_paths {
+                    obs.reset_live();
                 }
                 self.capture = CaptureState::Live;
             }
@@ -301,11 +410,15 @@ impl WindowMonitor {
                 self.activity.reset();
                 if let CaptureState::Frozen { frozen_at, gauges } = &mut self.capture {
                     *frozen_at = at;
-                    *gauges = gauge_breakdown();
+                    *gauges = gauge_breakdown().into_boxed_slice();
+                    self.fast_paths = None;
+                } else if let Some(obs) = &mut self.fast_paths {
+                    obs.reset_live();
                 }
             }
         }
         self.sync_gate();
+        self.sync_gauge();
     }
 
     /// Records a real lifecycle rest signal (`App::on_rest`). Never requests a frame.
@@ -343,25 +456,72 @@ impl WindowMonitor {
             CaptureState::Frozen { frozen_at, .. } => *frozen_at,
             _ => at,
         };
-        WindowSnapshot { monitor: self, eval_at }
+        WindowSnapshot {
+            monitor: self,
+            eval_at,
+        }
     }
 
-    pub(crate) fn config_ref(&self) -> &MonitorConfig { &self.config }
-    pub(crate) fn epoch(&self) -> Option<Instant> { self.epoch }
+    pub(crate) fn config_ref(&self) -> &MonitorConfig {
+        &self.config
+    }
+    pub(crate) fn epoch(&self) -> Option<Instant> {
+        self.epoch
+    }
     pub(crate) fn frozen_at(&self) -> Option<Instant> {
-        match &self.capture { CaptureState::Frozen { frozen_at, .. } => Some(*frozen_at), _ => None }
+        match &self.capture {
+            CaptureState::Frozen { frozen_at, .. } => Some(*frozen_at),
+            _ => None,
+        }
     }
     pub(crate) fn frozen_gauges(&self) -> Option<&[(&'static str, u64)]> {
-        match &self.capture { CaptureState::Frozen { gauges, .. } => Some(gauges), _ => None }
+        match &self.capture {
+            CaptureState::Frozen { gauges, .. } => Some(gauges),
+            _ => None,
+        }
     }
     pub(crate) fn held_peak_export(&self, eval_at: Instant) -> Option<ExportFrame> {
-        self.held_peak.filter(|p| eval_at < p.expires_at).and_then(|p| p.export_frame)
+        self.held_peak
+            .filter(|p| eval_at < p.expires_at)
+            .and_then(|p| p.export_frame)
     }
-    pub(crate) fn export_ring_ref(&self) -> Option<&ExportRing> { self.export_ring.readable() }
-    pub(crate) fn mean_alloc_bytes(&self) -> Option<f64> { self.stats_window.mean_alloc_bytes() }
-    pub(crate) fn input_to_frame_p95(&self) -> Option<Duration> { self.stats_window.input_to_frame_p95() }
+    pub(crate) fn export_ring_ref(&self) -> Option<&ExportRing> {
+        self.export_ring.readable()
+    }
+    pub(crate) fn mean_alloc_bytes(&self) -> Option<f64> {
+        self.stats_window.mean_alloc_bytes()
+    }
+    pub(crate) fn input_to_frame_p95(&self) -> Option<Duration> {
+        self.stats_window.input_to_frame_p95()
+    }
     pub(crate) fn total_app_cache(&self) -> CacheCounts {
-        self.app_caches.iter().copied().fold(CacheCounts::default(), CacheCounts::saturating_add)
+        self.app_caches
+            .iter()
+            .copied()
+            .fold(CacheCounts::default(), CacheCounts::saturating_add)
+    }
+
+    pub(crate) fn fast_paths_report(&self) -> Option<FastPathsReport> {
+        match &self.capture {
+            CaptureState::Frozen { .. } => self
+                .fast_paths
+                .as_deref()
+                .and_then(FastPathObserver::frozen_report),
+            CaptureState::Live | CaptureState::ArmedTrigger => self
+                .fast_paths
+                .as_deref()
+                .and_then(FastPathObserver::live_report),
+        }
+    }
+
+    pub(crate) fn observe_fast_paths(&mut self, fp: &rune::FrameFastPaths) {
+        if matches!(self.capture, CaptureState::Frozen { .. }) {
+            return;
+        }
+        self.fast_paths
+            .get_or_insert_with(FastPathObserver::boxed)
+            .observe(fp);
+        self.sync_gauge();
     }
 
     fn sync_gate(&self) {
@@ -418,15 +578,29 @@ impl WindowMonitor {
         self.last_host_attribution = Some(host_attr);
 
         let is_drawn = outcome == FrameOutcome::Drawn;
-        let work = if is_drawn { frame_work_parts(update_ms, encode_ms) } else { None };
+        let work = if is_drawn {
+            frame_work_parts(update_ms, encode_ms)
+        } else {
+            None
+        };
         let breached = is_drawn && work.is_some_and(|w| w >= self.config.work_budget);
         let trigger_hit = self.capture == CaptureState::ArmedTrigger && breached;
 
         let recorded_export = if let Some(ring) = self.export_ring.active_mut() {
             let quiet_threshold_us = self.config.quiet_attempt_threshold_us;
             ring.record_attempt(AttemptRecord {
-                seq, epoch, at, outcome, work, stages, host_attr, input_to_frame,
-                ui_alloc, breached, trigger_hit, quiet_threshold_us,
+                seq,
+                epoch,
+                at,
+                outcome,
+                work,
+                stages,
+                host_attr,
+                input_to_frame,
+                ui_alloc,
+                breached,
+                trigger_hit,
+                quiet_threshold_us,
             })
         } else {
             None
@@ -483,12 +657,16 @@ impl WindowMonitor {
         }
 
         if matches!(self.capture, CaptureState::ArmedTrigger) && breached {
+            if let Some(obs) = &mut self.fast_paths {
+                obs.freeze();
+            }
             self.capture = CaptureState::Frozen {
                 frozen_at: at,
-                gauges: gauge_breakdown(),
+                gauges: gauge_breakdown().into_boxed_slice(),
             };
             self.sync_gate();
         }
+        self.sync_gauge();
     }
 }
 
@@ -527,11 +705,15 @@ impl<'a> WindowSnapshot<'a> {
 
     /// Exact P99.5 budget compliance verdict against `MonitorConfig::minimum_samples`.
     pub fn verdict(&self) -> BudgetVerdict {
-        self.monitor.latency.verdict(usize::from(self.monitor.config.minimum_samples))
+        self.monitor
+            .latency
+            .verdict(usize::from(self.monitor.config.minimum_samples))
     }
 
     pub fn activity(&self) -> Activity {
-        self.monitor.activity.classify(self.eval_at, &self.monitor.config)
+        self.monitor
+            .activity
+            .classify(self.eval_at, &self.monitor.config)
     }
 
     pub fn latency(&self) -> &'a LatencyHistogram {
@@ -585,6 +767,16 @@ impl<'a> WindowSnapshot<'a> {
 
     /// Accumulated app-defined cache hit/miss counts for `slot` (`0..APP_CACHE_SLOTS`).
     pub fn app_cache(&self, slot: usize) -> CacheCounts {
-        self.monitor.app_caches.get(slot).copied().unwrap_or_default()
+        self.monitor
+            .app_caches
+            .get(slot)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Observed interval aggregate for cumulative remount and GPU upload fast-path counters,
+    /// pinned strictly to the freeze instant while [`Capture::Frozen`].
+    pub fn fast_paths(&self) -> Option<FastPathsReport> {
+        self.monitor.fast_paths_report()
     }
 }

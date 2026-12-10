@@ -79,7 +79,11 @@ impl TraceOut {
         Self::try_new(sink).unwrap_or_else(|e| die(&e))
     }
 
-    pub(super) fn try_new(mut sink: impl Write + Send + 'static) -> Result<TraceOut, String> {
+    pub(super) fn try_new(sink: impl Write + Send + 'static) -> Result<TraceOut, String> {
+        Self::try_new_boxed(Box::new(sink))
+    }
+
+    fn try_new_boxed(mut sink: Box<dyn Write + Send>) -> Result<TraceOut, String> {
         let (lines, rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("rune-trace".into())
@@ -156,6 +160,7 @@ impl Trace {
         Self::try_open_clock(path, size, fps, scale, "virtual")
     }
 
+    #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
     pub(crate) fn open_clock(path: &PathBuf, size: (f32, f32), fps: f64, scale: f32, clock: &str) -> Trace {
         Self::try_open_clock(path, size, fps, scale, clock).unwrap_or_else(|e| die(&e))
     }
@@ -191,13 +196,14 @@ impl Trace {
 
     /// Holds each frame's line until its present time arrives from `source`, then writes
     /// it with `present_ms` and `present_dt_ms`. `start` is the trace clock's zero.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(any(not(target_os = "macos"), not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
     pub(crate) fn record_presents(&mut self, source: std::sync::Arc<dyn crate::frame::present_time::Source>, start: Instant) {
         self.presents = Some(crate::frame::present_time::Presents::new(source, start));
     }
 
     /// Prints the surface's frame counts, and the app's own, when the trace closes.
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
     pub(crate) fn record_surface(&mut self, stats: std::sync::Arc<std::sync::Mutex<crate::SurfaceStats>>, app: Option<fn() -> String>) {
         self.surface = Some((stats, app));
     }

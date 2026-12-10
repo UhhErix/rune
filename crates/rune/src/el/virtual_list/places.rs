@@ -9,6 +9,10 @@ use crate::runtime::HashMap;
 pub(super) struct Places {
     by_hash: HashMap<u64, usize>,
     collided: HashMap<String, usize>,
+    /// Running sum of `key.len()` across all indexed keys, kept in sync on key changes for O(1) gauges.
+    keys_bytes: usize,
+    /// Running sum of heap bytes in `collided` key strings.
+    collided_bytes: usize,
 }
 
 impl Places {
@@ -16,6 +20,8 @@ impl Places {
         Places {
             by_hash: HashMap::with_capacity_and_hasher(cap, Default::default()),
             collided: HashMap::default(),
+            keys_bytes: 0,
+            collided_bytes: 0,
         }
     }
 
@@ -56,21 +62,32 @@ impl Places {
         dups: &[usize],
         hash_fn: impl Fn(&str) -> u64,
     ) -> Vec<(usize, String)> {
-        let mut next_dup: HashMap<String, usize> = HashMap::default();
+        use std::fmt::Write as _;
+        let mut next_dup: HashMap<String, usize> =
+            HashMap::with_capacity_and_hasher(dups.len(), Default::default());
         let mut renamed = Vec::with_capacity(dups.len());
         for &i in dups {
             let mut n = next_dup.get(&keys[i]).copied().unwrap_or(1);
-            let name = loop {
-                let candidate = format!("{}#dup{n}", keys[i]);
-                if self.get_hashed(keys, &candidate, hash_fn(&candidate)).is_none() {
-                    break candidate;
+            let mut candidate = String::with_capacity(keys[i].len() + 8);
+            candidate.push_str(&keys[i]);
+            candidate.push_str("#dup");
+            let prefix_len = candidate.len();
+            let (name, hash) = loop {
+                candidate.truncate(prefix_len);
+                write!(&mut candidate, "{n}").ok();
+                let hash = hash_fn(&candidate);
+                if self.get_hashed(keys, &candidate, hash).is_none() {
+                    break (candidate, hash);
                 }
                 n += 1;
             };
             let old = std::mem::replace(&mut keys[i], name);
-            let hash = hash_fn(&keys[i]);
             self.insert_hashed(keys, &keys[i], hash, i);
-            next_dup.insert(old.clone(), n + 1);
+            if let Some(slot) = next_dup.get_mut(&old) {
+                *slot = n + 1;
+            } else {
+                next_dup.insert(old.clone(), n + 1);
+            }
             renamed.push((i, old));
         }
         renamed
@@ -86,13 +103,17 @@ impl Places {
         match self.by_hash.entry(hash) {
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(i);
+                self.keys_bytes = self.keys_bytes.saturating_add(key.len());
                 true
             }
             std::collections::hash_map::Entry::Occupied(e) => {
                 if keys[*e.get()] == key || self.collided.contains_key(key) {
                     return false;
                 }
-                self.collided.insert(key.to_owned(), i);
+                let owned = key.to_owned();
+                self.collided_bytes = self.collided_bytes.saturating_add(owned.capacity());
+                self.collided.insert(owned, i);
+                self.keys_bytes = self.keys_bytes.saturating_add(key.len());
                 true
             }
         }
@@ -110,10 +131,29 @@ impl Places {
             }
             std::collections::hash_map::Entry::Occupied(e) => {
                 debug_assert_ne!(keys[*e.get()], key, "virtual row keys must be unique");
-                let prev = self.collided.insert(key.to_owned(), i);
+                let owned = key.to_owned();
+                self.collided_bytes = self.collided_bytes.saturating_add(owned.capacity());
+                let prev = self.collided.insert(owned, i);
                 debug_assert!(prev.is_none(), "virtual row keys must be unique");
             }
         }
+        self.keys_bytes = self.keys_bytes.saturating_add(key.len());
+    }
+
+    /// Cached sum of indexed row-key string bytes (updated only when keys change).
+    #[inline]
+    pub(super) fn keys_bytes(&self) -> usize {
+        self.keys_bytes
+    }
+
+    /// Estimated heap bytes retained by `by_hash` and `collided` lookup tables.
+    #[inline]
+    pub(super) fn estimated_bytes(&self) -> usize {
+        self.by_hash
+            .capacity()
+            .saturating_mul(size_of::<(u64, usize)>() + 1)
+            .saturating_add(self.collided.capacity().saturating_mul(size_of::<(String, usize)>() + 1))
+            .saturating_add(self.collided_bytes)
     }
 
     /// Where `key` is in `keys` (those `self` was made of).

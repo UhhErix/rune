@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use rune_core::live::{Subscription, Wake};
 
@@ -32,17 +32,13 @@ impl WakeProbe {
     }
 
     fn reset(&self) -> usize {
-        drop(self.wake.take_visible());
+        let _ = self.wake.take_visible();
         self.count.swap(0, Ordering::SeqCst)
     }
 }
 
 fn pending_image(seed: u8) -> Image {
-    let state = Arc::new(State {
-        id: [seed; 32],
-        pixels: Pixels::new(),
-        decoded: OnceLock::new(),
-    });
+    let state = Arc::new(State::new([seed; 32], Pixels::new()));
     Image::new(state)
 }
 
@@ -457,7 +453,7 @@ fn pause_resume_and_non_looping_end_yield_zero_idle_wakes() {
     assert_eq!(n_restart, Some(121.0));
 
     // `seek()` from ended pauses at the sought position rather than restarting playback.
-    drop(atlas.place_at(&view, [4.0, 4.0], Some(130.0)).unwrap());
+    let _ = atlas.place_at(&view, [4.0, 4.0], Some(130.0)).unwrap();
     assert!(!ctrl.is_playing());
     ctrl.seek(0.5);
     assert!(!ctrl.is_playing());
@@ -551,7 +547,7 @@ fn seek_seek_frame_and_step_wrapping_clamping_and_extremes() {
     assert_eq!(ctrl.current_frame(), 2);
 
     // Repeated no-op step(0) while paused on a pinned frame does not wake.
-    drop(probe.reset());
+    let _ = probe.reset();
     ctrl.step(0);
     assert_eq!(probe.count(), 0);
 
@@ -593,7 +589,7 @@ fn stream_motion_paused_view_holds_atlas_slot_without_thrashing_stream() {
     };
 
     // Deterministically seed frame 1 (green).
-    let green = Arc::new(mip_chain(w, h, &[0, 255, 0, 255].repeat(n_px)).unwrap().mips);
+    let green = Arc::from(mip_chain(w, h, &[0, 255, 0, 255].repeat(n_px)).unwrap().mips);
     drop(stream.test_step(SlotEvent::Request { target: 1, wake: false }));
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 1 });
     drop(stream.finish(0, FinishOutcome::Frame { index: 1, mips: green, reached_target: true }));
@@ -614,7 +610,7 @@ fn stream_motion_paused_view_holds_atlas_slot_without_thrashing_stream() {
 
     // Seed frame 2 (blue) and advance the uncontrolled view to t = 2.5 (frame 2; next prefetch is
     // frame 0, so zero worker decode is enqueued).
-    let blue = Arc::new(mip_chain(w, h, &[0, 0, 255, 255].repeat(n_px)).unwrap().mips);
+    let blue = Arc::from(mip_chain(w, h, &[0, 0, 255, 255].repeat(n_px)).unwrap().mips);
     drop(stream.test_step(SlotEvent::Request { target: 2, wake: false }));
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 2 });
     drop(stream.finish(0, FinishOutcome::Frame { index: 2, mips: blue, reached_target: true }));
@@ -687,13 +683,13 @@ fn stream_motion_controlled_step_wakes_only_waiting_source_and_gpu_fallback_wake
 
     // Step view_b to uncached frame 2 (currently in-flight): keeps red while upgrading wake=true.
     ctrl_b.seek_frame(2);
-    drop(probe_b.reset());
+    let _ = probe_b.reset();
     let (pb_wait, nb_wait) = atlas.place_at(&view_b, [8.0, 8.0], Some(0.0)).unwrap();
     assert_eq!(pixel_at(&atlas, pb_wait), [255, 0, 0, 255]);
     assert_eq!(nb_wait, None);
 
     // Completing frame 2 wakes ONLY view_b (not base, not paused view_c).
-    let blue = Arc::new(mip_chain(8, 8, &[0, 0, 255, 255].repeat(64)).unwrap().mips);
+    let blue = Arc::from(mip_chain(8, 8, &[0, 0, 255, 255].repeat(64)).unwrap().mips);
     let fx = stream.finish(0, FinishOutcome::Frame { index: 2, mips: blue, reached_target: true });
     assert!(!fx.is_empty());
     stream.notify();
@@ -801,7 +797,7 @@ fn frame_rgba_eager_streamed_native_display_p3_and_unpremultiply() {
     };
 
     // Seed frame 1 in `next` slot; leave frame 2 uncached.
-    let f1_mips = Arc::new(mip_chain(3, 1, &r1.rgba).unwrap().mips);
+    let f1_mips = Arc::from(mip_chain(3, 1, &r1.rgba).unwrap().mips);
     drop(stream.test_step(SlotEvent::Request { target: 1, wake: false }));
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 1 });
     drop(stream.finish(0, FinishOutcome::Frame { index: 1, mips: f1_mips, reached_target: true }));

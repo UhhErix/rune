@@ -30,7 +30,17 @@ thread_local! {
         const { std::mem::ManuallyDrop::new(RefCell::new(Checkers { generation: u64::MAX, list: Vec::new() })) };
 }
 
+#[cfg(test)]
+static FACTORY_INITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn factory_init_count() -> usize {
+    FACTORY_INITS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn factory() -> Option<ISpellCheckerFactory> {
+    #[cfg(test)]
+    FACTORY_INITS.fetch_add(1, std::sync::atomic::Ordering::Release);
     // SAFETY: COM calls on this thread's apartment.
     unsafe {
         // The window's thread already has an apartment; a headless one may not.
@@ -126,10 +136,16 @@ pub(super) fn sort_in<T>(items: &mut [(String, T)], locale: &str) -> bool {
         return false;
     }
     let collator = Collator { at: collator, icu };
+    let mut a_buf = Vec::new();
+    let mut b_buf = Vec::new();
     items.sort_by(|(a, _), (b, _)| {
-        let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
+        a_buf.clear();
+        a_buf.extend(a.encode_utf16());
+        b_buf.clear();
+        b_buf.extend(b.encode_utf16());
         // SAFETY: the collator is live, and the strings outlive the call.
-        unsafe { (icu.collate)(collator.at, a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32) }.cmp(&0)
+        unsafe { (icu.collate)(collator.at, a_buf.as_ptr(), a_buf.len() as i32, b_buf.as_ptr(), b_buf.len() as i32) }
+            .cmp(&0)
     });
     true
 }
@@ -232,6 +248,9 @@ unsafe fn strings(list: &IEnumString) -> Vec<String> {
 }
 
 pub(super) fn misspelled(text: &str) -> Vec<(usize, usize)> {
+    if !super::has_checkable_word(text) {
+        return Vec::new();
+    }
     with_checkers(|checkers| {
         // A word is misspelled when every dictionary says so, as Chromium's multilingual checking.
         let mut lists = checkers.iter().map(|checker| check(checker, text));
@@ -276,6 +295,9 @@ fn check(checker: &ISpellChecker, text: &str) -> Vec<(usize, usize)> {
 }
 
 pub(super) fn suggest(word: &str) -> Vec<String> {
+    if !super::has_checkable_word(word) {
+        return Vec::new();
+    }
     with_checkers(|checkers| {
         let mut found: Vec<String> = Vec::new();
         for checker in checkers {
@@ -292,6 +314,9 @@ pub(super) fn suggest(word: &str) -> Vec<String> {
 }
 
 pub(super) fn learn(word: &str) {
+    if word.trim().is_empty() {
+        return;
+    }
     with_checkers(|checkers| {
         for checker in checkers {
             // SAFETY: the checker is this thread's, and the word outlives the call.

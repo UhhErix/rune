@@ -314,7 +314,7 @@ impl WinFence {
     pub(crate) fn handle(handle: std::os::windows::io::OwnedHandle, value: u64) -> Result<Self, String> {
         use std::os::windows::io::AsRawHandle;
         let raw = handle.as_raw_handle();
-        if raw.is_null() || raw == (-1_isize) as *mut std::ffi::c_void {
+        if raw.is_null() || raw.addr() == (-1_isize) as usize {
             return Err("invalid D3D12 shared fence handle".into());
         }
         Ok(Self::from_arc_handle(Arc::new(handle), value))
@@ -452,7 +452,7 @@ impl ProducerFence {
         value: u64,
     ) -> Result<Self, String> {
         use std::os::windows::io::FromRawHandle;
-        if handle.is_null() || handle == (-1_isize) as *mut std::ffi::c_void {
+        if handle.is_null() || handle.addr() == (-1_isize) as usize {
             return Err("invalid D3D12 shared fence handle".into());
         }
         // SAFETY: caller transfers unique ownership of a valid non-null, non-invalid Win32 handle.
@@ -463,7 +463,7 @@ impl ProducerFence {
     /// Configures whether Rune waits on the GPU ([`FenceWaitMode::GpuOrDefer`], default) or waits
     /// off the UI thread while continuing to draw the previous ready frame
     /// ([`FenceWaitMode::DeferUntilSignaled`]).
-    pub fn with_wait_mode(mut self, mode: FenceWaitMode) -> Self {
+    pub fn with_wait_mode(self, mode: FenceWaitMode) -> Self {
         #[cfg(not(any(
             target_os = "macos",
             target_os = "linux",
@@ -481,7 +481,8 @@ impl ProducerFence {
             target_os = "windows"
         ))]
         {
-            match &mut self.0 {
+            let mut this = self;
+            match &mut this.0 {
                 #[cfg(target_os = "macos")]
                 FenceInner::Metal(m) => m.mode = mode,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -489,7 +490,7 @@ impl ProducerFence {
                 #[cfg(target_os = "windows")]
                 FenceInner::Win(w) => w.mode = mode,
             }
-            self
+            this
         }
     }
 

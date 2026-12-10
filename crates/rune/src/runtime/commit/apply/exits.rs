@@ -1,6 +1,26 @@
 //! Live-binding handoff and retiring/concealing removed nodes during `RuntimeCore::apply`.
 use super::*;
 
+/// Changing transform origin mid-flight invalidates any running offset/scale spring computed
+/// for the previous pivot: land those tracks at their targets before new animations start.
+pub(super) fn cancel_origin_springs(scene: &mut rune_motion::Scene, id: NodeId) {
+    if scene.store().is_animating(id, prop::OFFSET)
+        && let Some(target) = scene.store().target(id, prop::OFFSET)
+    {
+        scene.snap(id, prop::OFFSET, target);
+    }
+    if scene.store().is_animating(id, prop::SCALE)
+        && let Some(target) = scene.store().target(id, prop::SCALE)
+    {
+        scene.snap(id, prop::SCALE, target);
+    }
+    if scene.store().is_animating(id, P_SCALE)
+        && let Some(target) = scene.store().target(id, P_SCALE)
+    {
+        scene.snap(id, P_SCALE, target);
+    }
+}
+
 #[inline]
 pub(super) fn sync_transition_motion(scene: &mut rune_motion::Scene, id: NodeId, node: &Node) {
     match node.transition_motion.as_deref() {
@@ -17,7 +37,7 @@ pub(super) fn sync_transition_motion(scene: &mut rune_motion::Scene, id: NodeId,
 struct FlexCollapse {
     horizontal: bool,
     reverse: bool,
-    virtual_before: f32,
+    virtual_before: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -237,7 +257,9 @@ fn collapse_container(
     let virtual_before = if virtuals.is_empty() {
         0.0
     } else {
-        virtuals.get(parent.path.as_str()).map_or(0.0, crate::el::virtual_list::VirtualList::taffy_before)
+        virtuals.get(parent.path.as_str()).map_or(0.0, |v| {
+            if v.uses_growth_rows() { v.scene_before() } else { f64::from(v.taffy_before()) }
+        })
     };
     Some(FlexCollapse { horizontal, reverse, virtual_before })
 }
@@ -377,7 +399,7 @@ fn plan_hold_layout_collapses(
         };
         let mut scene_rect = local;
         if flex.virtual_before != 0.0 {
-            scene_rect.y -= flex.virtual_before;
+            scene_rect.y = (f64::from(scene_rect.y) - flex.virtual_before) as f32;
         }
         let prev_target = scene.store().target(old.id, prop::FRAME).or_else(|| scene.get(old.id, prop::FRAME));
         let retarget = !is_exiting || prev_target != Some(scene_rect);
@@ -433,54 +455,144 @@ pub(super) fn carry_live_bindings(
     memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, true, spans_scratch, |oi| {
         let old = &old_nodes[oi];
         if old.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.live.is_empty()) { return; }
-        if let Some(&i) = node_index.get(&old.id) {
-            let mut kept = paint_tracks::LiveColors::default();
-            let mut kept_range = false;
-            if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
-                for bound in &mut rare.live {
-                    if let Some(previous) = old.live.iter().find(|b| b.property == bound.property && Arc::ptr_eq(&b.source, &bound.source)) {
-                        // Tweens on layout size clear `seen` so even unseeded contexts (e.g. fitted roots)
-                        // re-apply the current or finished tween value on the upcoming latch pass.
-                        bound.seen = if tx.commit.lands() || (bound.property.is_layout_size() && bound.is_tween()) { None } else { previous.seen };
-                        kept.add(bound.property);
-                        kept_range |= bound.property == crate::live::Property::RangeValue;
-                    }
+        let Some(&i) = node_index.get(&old.id) else { return };
+        let mut kept = paint_tracks::LiveColors::default();
+        let mut kept_range = false;
+        if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+            for bound in &mut rare.live {
+                if let Some(previous) = old.live.iter().find(|b| b.property == bound.property && Arc::ptr_eq(&b.source, &bound.source)) {
+                    // Tweens on layout size clear `seen` so even unseeded contexts (e.g. fitted roots)
+                    // re-apply the current or finished tween value on the upcoming latch pass.
+                    bound.seen = if tx.commit.lands() || (bound.property.is_layout_size() && bound.is_tween()) { None } else { previous.seen };
+                    kept.add(bound.property);
+                    kept_range |= bound.property == crate::live::Property::RangeValue;
                 }
             }
-            // A kept colour binding keeps the colour it last latched until it publishes again.
-            kept.carry(old, &mut nodes[i]);
-            // So does a kept live range value, over the number the view built with.
-            if kept_range
-                && let Some(v) = old.a11y.more.as_deref().and_then(|m| m.range).map(|r| r.value)
-                && let Some(r) = nodes[i].cold.get_mut_if_some().and_then(|c| c.a11y.more.as_deref_mut()).and_then(|m| m.range.as_mut())
-            {
-                r.value = v;
-            }
-            // Removing a binding restores the normal property, including transform defaults.
-            for previous in &old.live {
-                if !nodes[i].live.iter().any(|b| b.property == previous.property) {
-                    match previous.property {
-                        crate::live::Property::Offset => scene.set(old.id, prop::OFFSET, rune_motion::Vec2::ZERO),
-                        crate::live::Property::Scale => scene.set(old.id, prop::SCALE, 1.0),
-                        crate::live::Property::Trim => { scene.store_mut().remove(old.id, P_TRIM); }
-                        crate::live::Property::MotionBlur => { scene.store_mut().remove(old.id, P_MOTION_BLUR); }
-                        crate::live::Property::MotionBlurAffine => { scene.store_mut().remove(old.id, P_MOTION_BLUR_AFFINE); }
-                        crate::live::Property::IconProgress => { scene.store_mut().remove(old.id, P_ICON_PROGRESS); }
-                        crate::live::Property::WidthFrac => { scene.store_mut().remove(old.id, P_W_FRAC); }
-                        crate::live::Property::HeightFrac => { scene.store_mut().remove(old.id, P_H_FRAC); }
-                        crate::live::Property::Width => { scene.store_mut().remove(old.id, P_LIVE_W); }
-                        crate::live::Property::Height => { scene.store_mut().remove(old.id, P_LIVE_H); }
-                        _ => {}
-                    }
+        }
+        // A kept colour binding keeps the colour it last latched until it publishes again.
+        kept.carry(old, &mut nodes[i]);
+        // So does a kept live range value, over the number the view built with.
+        if kept_range
+            && let Some(v) = old.a11y.more.as_deref().and_then(|m| m.range).map(|r| r.value)
+            && let Some(r) = nodes[i].cold.get_mut_if_some().and_then(|c| c.a11y.more.as_deref_mut()).and_then(|m| m.range.as_mut())
+        {
+            r.value = v;
+        }
+        // Removing a binding restores the normal property immediately, cancelling any in-flight
+        // spring even if it was already moving toward that value.
+        for previous in &old.live {
+            if !nodes[i].live.iter().any(|b| b.property == previous.property) {
+                match previous.property {
+                    crate::live::Property::Offset => scene.snap(old.id, prop::OFFSET, rune_motion::Vec2::new(nodes[i].vis.offset[0], nodes[i].vis.offset[1])),
+                    crate::live::Property::Scale => scene.snap(old.id, prop::SCALE, 1.0),
+                    crate::live::Property::Opacity => scene.snap(old.id, prop::OPACITY, nodes[i].vis.opacity),
+                    crate::live::Property::Rotation => scene.snap(old.id, prop::ROTATION, nodes[i].vis.rotate),
+                    crate::live::Property::RotateY => scene.snap(old.id, P_ROTATE_Y, nodes[i].vis.rotate_y),
+                    crate::live::Property::Blur => scene.snap(old.id, prop::BLUR, nodes[i].vis.blur),
+                    crate::live::Property::Trim => { scene.store_mut().remove(old.id, P_TRIM); }
+                    crate::live::Property::MotionBlur => { scene.store_mut().remove(old.id, P_MOTION_BLUR); }
+                    crate::live::Property::MotionBlurAffine => { scene.store_mut().remove(old.id, P_MOTION_BLUR_AFFINE); }
+                    crate::live::Property::IconProgress => { scene.store_mut().remove(old.id, P_ICON_PROGRESS); }
+                    crate::live::Property::WidthFrac => { scene.store_mut().remove(old.id, P_W_FRAC); }
+                    crate::live::Property::HeightFrac => { scene.store_mut().remove(old.id, P_H_FRAC); }
+                    crate::live::Property::Width => { scene.store_mut().remove(old.id, P_LIVE_W); }
+                    crate::live::Property::Height => { scene.store_mut().remove(old.id, P_LIVE_H); }
+                    _ => {}
                 }
             }
         }
     });
 }
 
+#[inline]
+fn sibling_rank_key(n: &Node, has_sticky: bool) -> (i16, u8) {
+    let place = if !has_sticky { 0 }
+        else if n.above.is_some() || n.handlers.get().is_some_and(|h| h.modal.is_some()) || n.portal_meta().is_some() { 2 }
+        else if n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.sticky.as_deref()).is_some_and(crate::el::Sticky::has_edge) { 1 }
+        else { 0 };
+    (n.vis.paint_order, place)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_exit_slots(
+    node_index: &NodeIndex, scene: &Scene, nodes: &[Node], old_nodes: &[Node], old_ids: &[NodeId],
+    old_present_len: usize, present_len: usize, has_sticky: bool, had_slots: bool,
+) -> HashMap<NodeId, NodeId> {
+    let mut live_slots = HashMap::default();
+    let live_end = old_present_len.min(old_nodes.len());
+    let mut parents: Vec<(usize, usize)> = Vec::new();
+    for old in &old_nodes[..live_end] {
+        if old.is_moved_stub() || node_index.contains_key(&old.id) || (!had_slots && !scene.contains(old.id)) { continue; }
+        let Some(old_parent_idx) = old.parent() else { continue };
+        let Some(&parent_idx) = old_ids.get(old_parent_idx).and_then(|pid| node_index.get(pid)).filter(|&&p| p < present_len) else { continue };
+        if parents.last().is_none_or(|&(p, _)| p != old_parent_idx) { parents.push((old_parent_idx, parent_idx)); }
+    }
+    if parents.is_empty() { return live_slots; }
+    parents.sort_unstable_by_key(|&(p, _)| p);
+    parents.dedup_by_key(|p| p.0);
+    if parents.len() == 1 {
+        let (old_parent_idx, parent_idx) = parents[0];
+        let start = old_parent_idx + 1;
+        let mut end = start;
+        while end < live_end && old_nodes[end].parent().is_some_and(|p| p >= old_parent_idx) { end += 1; }
+        let (mut next_default, mut next_ranked): (Option<NodeId>, Vec<((i16, u8), NodeId)>) = (None, Vec::new());
+        for s in old_nodes[start..end].iter().rev() {
+            if s.parent() != Some(old_parent_idx) { continue; }
+            if let Some(&new_idx) = node_index.get(&s.id).filter(|&&idx| idx < present_len) {
+                if nodes[new_idx].parent() != Some(parent_idx) { continue; }
+                let rk = sibling_rank_key(&nodes[new_idx], has_sticky);
+                if rk == (0, 0) { next_default = Some(s.id); }
+                else if let Some(slot) = next_ranked.iter_mut().find(|(r, _)| *r == rk) { slot.1 = s.id; }
+                else { next_ranked.push((rk, s.id)); }
+            } else if !s.is_moved_stub() {
+                let rk = sibling_rank_key(s, has_sticky);
+                let before = if rk == (0, 0) { next_default } else { next_ranked.iter().find(|&&(r, _)| r == rk).map(|&(_, id)| id) };
+                if let Some(before_id) = before { live_slots.insert(s.id, before_id); }
+            }
+        }
+    } else {
+        let parent_map: HashMap<usize, usize> = parents.into_iter().collect();
+        let mut next_by_parent: HashMap<(usize, (i16, u8)), NodeId> = HashMap::default();
+        for s in old_nodes[..live_end].iter().rev() {
+            let Some(old_parent_idx) = s.parent() else { continue };
+            let Some(&parent_idx) = parent_map.get(&old_parent_idx) else { continue };
+            if let Some(&new_idx) = node_index.get(&s.id).filter(|&&idx| idx < present_len) {
+                if nodes[new_idx].parent() != Some(parent_idx) { continue; }
+                next_by_parent.insert((old_parent_idx, sibling_rank_key(&nodes[new_idx], has_sticky)), s.id);
+            } else if !s.is_moved_stub()
+                && let Some(&before_id) = next_by_parent.get(&(old_parent_idx, sibling_rank_key(s, has_sticky)))
+            {
+                live_slots.insert(s.id, before_id);
+            }
+        }
+    }
+    live_slots
+}
+
+fn finish_exit_slots(node_index: &NodeIndex, exit_slots: &mut HashMap<NodeId, NodeId>, live_slots: &HashMap<NodeId, NodeId>, nodes: &[Node], present_len: usize) {
+    if nodes.len() == present_len { exit_slots.clear(); return; }
+    if live_slots.is_empty() && exit_slots.is_empty() { return; }
+    let old_slots = std::mem::take(exit_slots);
+    let limit = live_slots.len() + old_slots.len();
+    for n in &nodes[present_len..] {
+        let Some(&first) = live_slots.get(&n.id).or_else(|| old_slots.get(&n.id)) else { continue };
+        let (mut target, mut steps) = (first, 0usize);
+        while !node_index.contains_key(&target) {
+            let Some(&next) = live_slots.get(&target).or_else(|| old_slots.get(&target)) else { break };
+            steps += 1;
+            if next == n.id || steps > limit { target = n.id; break; }
+            target = next;
+        }
+        if target != n.id && node_index.get(&target).is_some_and(|&ti| nodes[ti].parent() == n.parent()) {
+            exit_slots.insert(n.id, target);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn retire_removed_nodes(
     node_index: &mut NodeIndex,
+    exit_slots: &mut HashMap<NodeId, NodeId>,
     scene: &mut Scene,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
@@ -488,6 +600,7 @@ pub(super) fn retire_removed_nodes(
     text: &mut TextSystem,
     scale: f32,
     reduced_motion: bool,
+    has_sticky: bool,
     nodes: &mut Vec<Node>,
     old_nodes: &mut Vec<Node>,
     old_present_len: usize,
@@ -502,6 +615,9 @@ pub(super) fn retire_removed_nodes(
     scratch.old_ids.clear();
     scratch.old_ids.extend(old_nodes.iter().map(|n| n.id));
     let old_ids = &scratch.old_ids;
+    let live_slots = plan_exit_slots(
+        node_index, scene, nodes, old_nodes, old_ids, old_present_len, present_len, has_sticky, !exit_slots.is_empty(),
+    );
     let collapses = plan_hold_layout_collapses(
         node_index, scene, taffy, virtuals, flying, reduced_motion,
         nodes, old_nodes, old_ids, old_present_len, present_len, tx, instant, drew_nothing, exit_parents,
@@ -648,6 +764,7 @@ pub(super) fn retire_removed_nodes(
         node_index.insert(old.id, nodes.len());
         nodes.push(old);
     }
+    finish_exit_slots(node_index, exit_slots, &live_slots, nodes, present_len);
 }
 
 #[cfg(test)]

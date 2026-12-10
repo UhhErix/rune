@@ -37,7 +37,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 
 mod drag;
 #[cfg(feature = "panel")]
@@ -321,8 +322,8 @@ pub struct Knobs {
     /// The floating panel's shift from its default top-right dock, in window points.
     /// Persists across toggle open/close within the session and clamps to window bounds on draw.
     panel_offset: [f32; 2],
-    /// Drag phase for the floating panel header.
-    panel_drag: drag::PanelDrag,
+    /// Shared interior drag phase and live GPU offset for the floating panel header.
+    panel_drag: drag::DragState,
     /// The slider under the pointer, and the one being dragged.
     hot: Option<String>,
     /// The option of a choice under the pointer: its knob and index.
@@ -330,7 +331,7 @@ pub struct Knobs {
     drag: Option<String>,
     /// The preset each group last applied.
     active: BTreeMap<String, String>,
-    undo: Vec<BTreeMap<String, f32>>,
+    undo: VecDeque<BTreeMap<String, f32>>,
     redo: Vec<BTreeMap<String, f32>>,
     seed: u64,
 }
@@ -353,12 +354,12 @@ impl Knobs {
 
     /// The floating panel's offset `[dx, dy]` in window points from its default top-right dock.
     pub fn panel_offset(&self) -> [f32; 2] {
-        self.panel_offset
+        self.current_panel_offset()
     }
     /// Resets the floating panel back to its default top-right dock position `[0.0, 0.0]`.
     pub fn reset_panel_offset(&mut self) {
         self.panel_offset = [0.0, 0.0];
-        self.panel_drag = drag::PanelDrag::Idle;
+        self.reset_panel_drag();
     }
 
     /// The side panel's width, open or not.
@@ -406,7 +407,7 @@ impl Knobs {
         self.open = true;
         self.picking = false;
         self.kbd = false;
-        self.panel_drag = drag::PanelDrag::Idle;
+        self.reset_panel_drag();
         self.close_menu();
     }
     /// Starts picking a region of the window with the pointer.
@@ -470,7 +471,7 @@ impl Knobs {
     /// The field changed: `query` follows.
     #[cfg(feature = "panel")]
     pub(crate) fn edited(&mut self) {
-        self.query = self.edit.text.clone();
+        self.query.clone_from(&self.edit.text);
     }
     pub fn close(&mut self) {
         self.open = false;
@@ -481,7 +482,7 @@ impl Knobs {
         self.hot = None;
         self.hot_opt = None;
         self.drag = None;
-        self.panel_drag = drag::PanelDrag::Idle;
+        self.reset_panel_drag();
     }
     pub fn toggle(&mut self) {
         if self.open { self.close() } else { self.show() }
@@ -504,8 +505,8 @@ impl Knobs {
         let before = self.get(d);
         self.checkpoint();
         self.set(d, before + if up { unit } else { -unit });
-        if self.get(d) == before && self.undo.last() == Some(&self.values) {
-            self.undo.pop();
+        if self.get(d) == before && self.undo.back() == Some(&self.values) {
+            self.undo.pop_back();
         }
     }
 
@@ -517,10 +518,10 @@ impl Knobs {
     /// Remembers the values for Undo, once per change: call it before a change the panel makes
     /// itself (a drag calls it once, as it starts). A new change drops what Redo had.
     pub fn checkpoint(&mut self) {
-        if self.undo.last() != Some(&self.values) {
-            self.undo.push(self.values.clone());
+        if self.undo.back() != Some(&self.values) {
+            self.undo.push_back(self.values.clone());
             if self.undo.len() > 100 {
-                self.undo.remove(0);
+                self.undo.pop_front();
             }
         }
         self.redo.clear();
@@ -534,14 +535,14 @@ impl Knobs {
     }
     /// Takes back the last change. True if there was one.
     pub fn undo(&mut self) -> bool {
-        let Some(v) = self.undo.pop() else { return false };
+        let Some(v) = self.undo.pop_back() else { return false };
         self.redo.push(std::mem::replace(&mut self.values, v));
         true
     }
     /// Puts back the change Undo took. True if there was one.
     pub fn redo(&mut self) -> bool {
         let Some(v) = self.redo.pop() else { return false };
-        self.undo.push(std::mem::replace(&mut self.values, v));
+        self.undo.push_back(std::mem::replace(&mut self.values, v));
         true
     }
     pub fn can_undo(&self) -> bool {
@@ -561,7 +562,7 @@ impl Knobs {
     }
     /// Keeps every value as it is now, as what Revert goes back to.
     pub fn keep(&mut self) {
-        self.kept = self.values.clone();
+        self.kept.clone_from(&self.values);
     }
     /// Keeps `knobs` as they are now, the rest as they were kept.
     pub fn keep_some(&mut self, knobs: &[Knob]) {
@@ -665,11 +666,17 @@ impl Knobs {
     }
     /// Saves `g`'s values as a new preset and makes it active.
     pub fn save(&mut self, g: &Group) -> String {
-        let list = self.saved.entry(g.name.to_owned()).or_default();
-        let n = (1..).find(|n| !list.iter().any(|(s, _)| *s == format!("Saved {n}"))).unwrap_or(1);
-        let name = format!("Saved {n}");
         let vals = g.knobs.iter().map(|k| (k.name.to_owned(), self.get(k))).collect();
-        self.saved.entry(g.name.to_owned()).or_default().push((name.clone(), vals));
+        let list = self.saved.entry(g.name.to_owned()).or_default();
+        let mut name = String::with_capacity(12);
+        for n in 1u64.. {
+            name.clear();
+            write!(name, "Saved {n}").ok();
+            if !list.iter().any(|(s, _)| *s == name) {
+                break;
+            }
+        }
+        list.push((name.clone(), vals));
         self.active.insert(g.name.to_owned(), name.clone());
         name
     }
@@ -684,24 +691,31 @@ impl Knobs {
 
     /// `name = value` lines for `g`'s knobs; a choice adds its label.
     pub fn code(&self, g: &Group) -> String {
-        let line = |k: &Knob| {
-            let v = self.get(k);
-            match k.labels.get(v as usize) {
-                Some(label) => format!("{} = {} ({label})", k.name, trim(v)),
-                None => format!("{} = {}", k.name, trim(v)),
+        let mut out = String::with_capacity(g.knobs.len().saturating_mul(24));
+        let mut num = String::with_capacity(16);
+        for (i, k) in g.knobs.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
             }
-        };
-        g.knobs.iter().map(line).collect::<Vec<_>>().join("\n")
+            let v = self.get(k);
+            num.clear();
+            write!(num, "{v:.3}").ok();
+            let trimmed = num.trim_end_matches('0').trim_end_matches('.');
+            let trimmed = if trimmed == "-0" { "0" } else { trimmed };
+            match k.labels.get(v as usize) {
+                Some(label) => {
+                    write!(out, "{} = {trimmed} ({label})", k.name).ok();
+                }
+                None => {
+                    write!(out, "{} = {trimmed}", k.name).ok();
+                }
+            }
+        }
+        out
     }
 }
 
 const DEFAULT: &str = "Default";
-
-fn trim(v: f32) -> String {
-    let s = format!("{v:.3}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" { "0".into() } else { s.to_owned() }
-}
 
 /// Without the `panel` feature the layer is an empty element.
 #[cfg(not(feature = "panel"))]

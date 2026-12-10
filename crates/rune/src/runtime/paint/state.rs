@@ -20,6 +20,8 @@ pub(crate) struct PaintState {
     /// The shell shows native views for the first `max_native_materials` of `materials`; their
     /// elements skip their fill and cut their shadows out of their interior.
     pub(super) native_materials: bool,
+    /// macOS live GPU windows offload eligible unobstructed `El::dot_cycle` elements to Core Animation.
+    pub(super) native_dot_cycles: bool,
     /// Wayland compositor behind-window blur backs `El::system_material` elements on this
     /// transparent surface when `WindowBackdrop::None` is active.
     pub(super) wayland_blur_materials: bool,
@@ -39,6 +41,9 @@ pub(crate) struct PaintState {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws emitted for this frame's `instances`.
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
+    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
+    /// Open nested sticky subtrees inside an active scroll-fade-blur layer: `(sticky_node, draw_idx, inst_start, edge_mask)`.
+    pub(super) open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
     pub(super) animated_icons: bool,
     /// A painted animated SVG icon is active (moving or waiting on a flat hold), even while the
@@ -142,6 +147,12 @@ pub(crate) struct PaintState {
     pub(super) web_images: Vec<crate::web_image::WebImageDraw>,
     /// `El::native_view` elements built this frame, in paint order.
     pub(super) native_views: Vec<crate::native_view::NativeViewDraw>,
+    /// Pending macOS Core Animation `El::dot_cycle` offload candidates before overlap check.
+    pub(super) ca_dot_candidates: Vec<paint_keep::cycle::dot_cycle::CaDotCandidate>,
+    /// Unobstructed `El::dot_cycle` elements offloaded to Core Animation this frame.
+    pub(super) host_dot_cycles: Vec<paint_keep::cycle::dot_cycle::HostDotCycleDraw>,
+    /// Earliest ambient wake interval armed by GPU-painted `El::dot_cycle` elements this frame.
+    pub(super) dot_cycle_ambient: Option<f32>,
     /// Whether the built tree contains any `El::system_material` element this frame, including
     /// elements that painted nothing (0 opacity, dimmed out, clipped away, or opaque fill).
     pub(super) has_materials: bool,
@@ -168,9 +179,13 @@ pub(crate) struct PaintState {
     /// While `paint_rank` is kept: this frame's icons drawn through their transparent one-texel
     /// apron (`icon_inst` off the pixel grid), by atlas place (`apron_key`), for the gate's raster.
     pub(super) icon_aprons: Vec<[u32; 3]>,
+    /// While `paint_rank` is kept: per-node unsnapped exact rect, snapped box rect, and emitted
+    /// glyph bounds in device pixels, for `motion_gate`'s `pixel-jitter` check.
+    pub(in crate::runtime) pixel_probes: Vec<Option<crate::runtime::paint_probe::PixelProbe>>,
     /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
     pub(in crate::runtime) fast: super::content::shape_patch::PaintFastState,
     pub(in crate::runtime) paint_gauge: procwatch::Lease,
+    pub(in crate::runtime) interaction_gauge: procwatch::Lease,
     /// Strictly lazy per-window independent presentation bridge (`None` when unused: 0 allocs/threads).
     pub(crate) present: Option<Box<crate::present::PresentBridge>>,
     /// Still texts that copied their quads, for tests.
@@ -186,12 +201,14 @@ impl PaintState {
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
         static PAINT_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.paint");
+        static INTERACTION_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.interaction");
         Self {
             inh_scratch: Vec::new(),
             inh_cold: Vec::new(),
             drawn: Vec::new(),
             srgb_blend: true,
             native_materials: false,
+            native_dot_cycles: false,
             wayland_blur_materials: false,
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_acrylic_materials: false,
@@ -200,6 +217,8 @@ impl PaintState {
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(),
+            open_sfb_exempt: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
             node_animated_icon: false,
@@ -259,6 +278,9 @@ impl PaintState {
             materials: Vec::new(),
             web_images: Vec::new(),
             native_views: Vec::new(),
+            ca_dot_candidates: Vec::new(),
+            host_dot_cycles: Vec::new(),
+            dot_cycle_ambient: None,
             has_materials: false,
             has_compositor_markers: false,
             wayland_material_blurs: Vec::new(),
@@ -269,18 +291,126 @@ impl PaintState {
             material_fallback_warned: false,
             paint_rank: None,
             icon_aprons: Vec::new(),
+            pixel_probes: Vec::new(),
             fast: super::content::shape_patch::PaintFastState::default(),
             paint_gauge: procwatch::Lease::empty(&PAINT_GAUGE),
+            interaction_gauge: procwatch::Lease::empty(&INTERACTION_GAUGE),
             present: None,
             #[cfg(test)]
             quads_copied: 0,
         }
     }
 
+    /// Retained heap bytes of `PaintState`'s scratch vectors and auxiliary maps/sets (excluding
+    /// `keep`, `text_quads`, and `present`, which report separately).
+    pub(in crate::runtime) fn scratch_retained_bytes(&self) -> usize {
+        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
+        #[inline(always)] fn mb<K, V, S>(m: &std::collections::HashMap<K, V, S>) -> usize {
+            m.capacity().saturating_mul(size_of::<(K, V)>() + 1)
+        }
+        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+        let win_mat = vb(&self.windows_material_draws);
+        #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
+        let win_mat = 0;
+        let unresolved_str: usize = self.unresolved_anchor_warnings.iter().map(|(a, b)| a.capacity() + b.capacity()).sum();
+        let unresolved_tbl = self.unresolved_anchor_warnings.capacity().saturating_mul(size_of::<(String, String)>() + 1);
+        vb(&self.inh_scratch) + vb(&self.inh_cold) + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen)
+            + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
+            + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs)
+            + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta) + vb(&self.offset_snap_now) + vb(&self.row_lifts)
+            + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
+            + vb(&self.order_first) + vb(&self.order_next) + vb(&self.order_ranks) + vb(&self.order_lifted) + vb(&self.order_lifted_pos) + vb(&self.order_base_rank) + vb(&self.order_above)
+            + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch)
+            + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch) + vb(&self.bare_scratch) + vb(&self.bare_all_scratch)
+            + vb(&self.pages_scratch) + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.layer_scratch)
+            + vb(&self.cache_live_scratch) + vb(&self.cache_check_scratch) + vb(&self.cache_paint_scratch) + vb(&self.cache_inside_scratch)
+            + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views) + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles)
+            + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks) + vb(&self.icon_aprons) + vb(&self.pixel_probes)
+            + win_mat + self.paint_rank.as_ref().map_or(0, vb)
+            + mb(&self.icon_anim_clocks) + mb(&self.edge_top) + mb(&self.static_scales) + mb(&self.last_anchor_targets)
+            + mb(&self.node_caches) + mb(&self.text_rows) + unresolved_tbl + unresolved_str
+    }
+
     #[inline]
     pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, idle_rest: bool, tree: &types::TreeState) {
         paint_keep::rest_paint_state(self, live_nodes, live_inst, idle_rest, tree);
         if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) { self.present = None; }
+    }
+
+    /// Drops per-frame paint outputs, `PaintKeep` swap arenas, cached text/gradient quads,
+    /// GPU node cache entries, and scratch buffers when a closed window releases its GPU
+    /// (`RuntimeCore::release_hidden`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime) fn release_hidden(&mut self) {
+        self.keep.release_hidden();
+        self.text_quads.clear();
+        self.gradient_glyphs.clear();
+        self.fast.release_hidden();
+        self.inh_scratch = Vec::new();
+        self.inh_cold = Vec::new();
+        self.drawn = Vec::new();
+        self.element_shaders = Vec::new();
+        self.layer_masks = Vec::new();
+        self.layer_motion_blurs = Vec::new();
+        self.layer_scroll_fade_blurs = Vec::new();
+        self.open_sfb_exempt = Vec::new();
+        self.row_dy = Vec::new();
+        self.row_h = Vec::new();
+        self.row_mask = Vec::new();
+        self.drawn_scale = Vec::new();
+        self.seen = Vec::new();
+        self.turn_scratch = Vec::new();
+        self.unturned_drawn = Vec::new();
+        self.self_origin_delta = Vec::new();
+        self.offset_snap_now = Vec::new();
+        self.row_lifts = Vec::new();
+        self.layer_paint_order = Vec::new();
+        self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
+        self.lifted_anchors = Vec::new();
+        self.order_first = Vec::new();
+        self.order_next = Vec::new();
+        self.order_ranks = Vec::new();
+        self.order_lifted = Vec::new();
+        self.order_lifted_pos = Vec::new();
+        self.order_base_rank = Vec::new();
+        self.order_above = Vec::new();
+        self.dissolve_scratch = Vec::new();
+        self.glyph_scratch = Vec::new();
+        self.deco_scratch = Vec::new();
+        self.pill_icons_scratch = Vec::new();
+        self.pill_images_scratch = Vec::new();
+        self.bare_scratch = Vec::new();
+        self.bare_all_scratch = Vec::new();
+        self.pages_scratch = Vec::new();
+        self.quad_inst_scratch = Vec::new();
+        self.extra_carets_scratch = Vec::new();
+        self.layer_scratch = Vec::new();
+        self.cache_live_scratch = Vec::new();
+        self.cache_check_scratch = Vec::new();
+        self.cache_paint_scratch = Vec::new();
+        self.cache_inside_scratch = Vec::new();
+        self.icon_anim_clocks = Default::default();
+        self.edge_top = Default::default();
+        self.static_scales = Default::default();
+        self.last_anchor_targets = Default::default();
+        self.unresolved_anchor_warnings = Default::default();
+        self.node_caches = Default::default();
+        self.text_rows = Default::default();
+        self.materials = Vec::new();
+        self.web_images = Vec::new();
+        self.native_views = Vec::new();
+        self.ca_dot_candidates = Vec::new();
+        self.host_dot_cycles = Vec::new();
+        self.wayland_material_blurs = Vec::new();
+        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
+        {
+            self.windows_material_draws = Vec::new();
+        }
+        self.material_fallbacks = Vec::new();
+        self.paint_rank = None;
+        self.icon_aprons = Vec::new();
+        self.pixel_probes = Vec::new();
+        self.sync_paint_gauge(0, 0);
     }
 
     #[cfg(test)]
@@ -362,6 +492,17 @@ impl PaintState {
         self.keep.last_kept
     }
 
+    /// Debug builds: copy kept subtrees instead of repainting them for the self-check.
+    /// No-op in release builds.
+    #[inline]
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
+    pub(in crate::runtime) fn set_paint_keep_copies(&mut self, copies: bool) {
+        #[cfg(debug_assertions)]
+        {
+            self.keep.force_copy = copies;
+        }
+    }
+
     /// Debug builds: opt into panicking on any `PaintKeep` self-check mismatch for this runtime.
     /// No-op in release builds.
     #[inline]
@@ -386,6 +527,25 @@ impl PaintState {
     #[inline]
     pub(crate) fn set_native_materials(&mut self, native: bool) {
         self.native_materials = native;
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    #[inline]
+    pub(crate) fn set_native_dot_cycles(&mut self, native: bool) {
+        self.native_dot_cycles = native;
+    }
+
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn host_dot_cycles(&self) -> &[paint_keep::cycle::dot_cycle::HostDotCycleDraw] {
+        &self.host_dot_cycles
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_dot_cycles(&mut self) {
+        self.ca_dot_candidates.clear();
+        self.host_dot_cycles.clear();
+        self.dot_cycle_ambient = None;
     }
 
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
@@ -417,12 +577,12 @@ impl PaintState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn videos_active(&self) -> bool {
+    pub(crate) fn videos_active(&self) -> bool {
         self.videos_active
     }
 
     #[inline]
-    pub(in crate::runtime) fn shader_clocks_active(&self) -> bool {
+    pub(crate) fn shader_clocks_active(&self) -> bool {
         self.shader_clocks_active
     }
 
@@ -433,16 +593,16 @@ impl PaintState {
     #[inline]
     pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] { &self.layer_masks }
     pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] { &self.layer_motion_blurs }
+    pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] { &self.layer_scroll_fade_blurs }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
-    #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn has_compositor_markers(&self) -> bool {
         self.has_compositor_markers
     }
 
     #[inline]
-    pub(in crate::runtime) fn animated_icons(&self) -> bool {
+    pub(crate) fn animated_icons(&self) -> bool {
         self.animated_icons
     }
 

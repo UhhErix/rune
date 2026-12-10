@@ -3,8 +3,145 @@
 //! Guards against IEEE 754 negative zero (`-0.0`) and never rounds sub-budget percentile values
 //! in `[budget - 0.05, budget)` up to the budget threshold.
 
+use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
+
 use rune::FrameStage;
 use rune_perf::live::CacheCounts;
+
+/// Fixed-capacity stack formatter that hashes formatted output without heap allocation, spilling
+/// into `DefaultHasher` if an unusually wide value exceeds `N` bytes.
+struct StackFmt<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+    overflow: Option<DefaultHasher>,
+}
+
+impl<const N: usize> StackFmt<N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    fn finish_normalized(self, neg_zero: &str, pos_zero: &str) -> u64 {
+        if let Some(h) = self.overflow {
+            return h.finish();
+        }
+        let mut h = DefaultHasher::new();
+        let slice = &self.buf[..self.len];
+        if slice == neg_zero.as_bytes() {
+            pos_zero.as_bytes().hash(&mut h);
+        } else {
+            slice.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn finish(self) -> u64 {
+        if let Some(h) = self.overflow {
+            return h.finish();
+        }
+        let mut h = DefaultHasher::new();
+        self.buf[..self.len].hash(&mut h);
+        h.finish()
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackFmt<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if let Some(h) = self.overflow.as_mut() {
+            h.write(bytes);
+            return Ok(());
+        }
+        if self.len + bytes.len() <= N {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            let mut h = DefaultHasher::new();
+            h.write(&self.buf[..self.len]);
+            h.write(bytes);
+            self.overflow = Some(h);
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// Zero-allocation memo key matching [`format_1`] for every `f64` (including binary64 tie edges).
+pub(crate) fn format_1_key(v: Option<f64>) -> u64 {
+    let Some(v) = v.filter(|x| x.is_finite()) else {
+        return hash_bytes("—".as_bytes());
+    };
+    let mut f = StackFmt::<48>::new();
+    write!(&mut f, "{v:.1}").ok();
+    f.finish_normalized("-0.0", "0.0")
+}
+
+/// Zero-allocation memo key matching [`format_2`] for every `f64` (including binary64 tie edges).
+pub(crate) fn format_2_key(v: Option<f64>) -> u64 {
+    let Some(v) = v.filter(|x| x.is_finite()) else {
+        return hash_bytes("—".as_bytes());
+    };
+    let mut f = StackFmt::<48>::new();
+    write!(&mut f, "{v:.2}").ok();
+    f.finish_normalized("-0.00", "0.00")
+}
+
+/// Zero-allocation memo key matching [`format_alloc_mean`].
+pub(crate) fn format_alloc_mean_key(mean_bytes: Option<f64>) -> u64 {
+    let Some(bytes) = mean_bytes.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return hash_bytes("—".as_bytes());
+    };
+    let kb = bytes / 1024.0;
+    let mut f = StackFmt::<48>::new();
+    if kb >= 1024.0 {
+        write!(&mut f, "{:.1} MB/f", kb / 1024.0).ok();
+    } else {
+        write!(&mut f, "{} KB/f", kb.round() as u64).ok();
+    }
+    f.finish()
+}
+
+/// Zero-allocation memo key matching [`format_cache_pct`].
+pub(crate) fn format_cache_pct_key(counts: CacheCounts) -> (u64, bool) {
+    let total = counts.total();
+    let Some(rate) = counts.hit_rate().filter(|r| r.is_finite()) else {
+        return (hash_bytes("—".as_bytes()), false);
+    };
+    let pct = (rate * 100.0).clamp(0.0, 100.0);
+    let cold = total >= 50 && pct < 85.0;
+    let mut f = StackFmt::<32>::new();
+    write!(&mut f, "{pct:.1}%").ok();
+    (f.finish(), cold)
+}
+
+/// Zero-allocation memo key matching [`format_bytes_mb`] with `compact = false`.
+pub(crate) fn format_bytes_mb_key(bytes: Option<u64>) -> u64 {
+    let Some(bytes) = bytes else {
+        return hash_bytes("—".as_bytes());
+    };
+    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    let mut f = StackFmt::<48>::new();
+    if mb >= 1024.0 {
+        let gb = mb / 1024.0;
+        write!(&mut f, "{gb:.2} GB").ok();
+    } else {
+        write!(&mut f, "{} MB", mb.round() as u64).ok();
+    }
+    f.finish()
+}
 
 use crate::ui::ring::DEFAULT_BUDGET_MS;
 use crate::ui::snapshot::BinMetrics;
@@ -28,25 +165,39 @@ pub fn format_2(v: Option<f64>) -> String {
     if s == "-0.00" { "0.00".to_owned() } else { s }
 }
 
+/// Appends a signed MiB/s slope without negative zero directly into `out`.
+pub(crate) fn write_signed_rate(out: &mut String, mb_per_sec: Option<f64>, two_decimals: bool) {
+    let Some(v) = mb_per_sec.filter(|x| x.is_finite()) else {
+        out.push('—');
+        return;
+    };
+    let start = out.len();
+    let (zero, neg_zero) = if two_decimals {
+        ("0.00", "-0.00")
+    } else {
+        ("0.0", "-0.0")
+    };
+    if v > 0.0 {
+        out.push('+');
+    }
+    let num_start = out.len();
+    if two_decimals {
+        write!(out, "{v:.2}").ok();
+    } else {
+        write!(out, "{v:.1}").ok();
+    }
+    if &out[num_start..] == zero || &out[num_start..] == neg_zero {
+        out.truncate(start);
+        out.push_str(zero);
+    }
+    out.push_str(" MB/s");
+}
+
 /// Formats a signed MiB/s slope without negative zero.
 pub fn format_signed_rate(mb_per_sec: Option<f64>, two_decimals: bool) -> String {
-    let Some(v) = mb_per_sec.filter(|x| x.is_finite()) else {
-        return "—".to_owned();
-    };
-    let raw = if two_decimals {
-        format!("{v:.2}")
-    } else {
-        format!("{v:.1}")
-    };
-    let zero = if two_decimals { "0.00" } else { "0.0" };
-    if raw == zero || raw == format!("-{zero}") {
-        return format!("{zero} MB/s");
-    }
-    if v > 0.0 {
-        format!("+{raw} MB/s")
-    } else {
-        format!("{raw} MB/s")
-    }
+    let mut out = String::with_capacity(16);
+    write_signed_rate(&mut out, mb_per_sec, two_decimals);
+    out
 }
 
 /// Formats a quantile bin concisely without rounding sub-budget values up to `budget` or
@@ -89,16 +240,23 @@ pub fn format_bin_short(bin: Option<BinMetrics>, budget_ms: f64) -> String {
     }
 }
 
+/// Appends a signed rest-reclaim delta in MiB directly into `out`.
+pub(crate) fn write_rest_drop_mb(out: &mut String, drop_mb: i64) {
+    if drop_mb > 0 {
+        write!(out, "-{} MB", drop_mb.unsigned_abs()).ok();
+    } else if drop_mb < 0 {
+        write!(out, "+{} MB", drop_mb.unsigned_abs()).ok();
+    } else {
+        out.push_str("0 MB");
+    }
+}
+
 /// Formats a signed rest-reclaim delta in MiB (`drop_mb > 0` means RSS dropped -> `"-N MB"`,
 /// `drop_mb < 0` means RSS grew -> `"+N MB"`, `0` -> `"0 MB"`).
 pub fn format_rest_drop_mb(drop_mb: i64) -> String {
-    if drop_mb > 0 {
-        format!("-{} MB", drop_mb.unsigned_abs())
-    } else if drop_mb < 0 {
-        format!("+{} MB", drop_mb.unsigned_abs())
-    } else {
-        "0 MB".to_owned()
-    }
+    let mut out = String::with_capacity(12);
+    write_rest_drop_mb(&mut out, drop_mb);
+    out
 }
 
 /// Formats a quantile bin interval for plain-text summary reports.
@@ -112,41 +270,56 @@ pub fn format_bin_range(bin: Option<BinMetrics>) -> String {
     }
 }
 
-/// Formats a byte count in MiB/GiB (`compact = true` emits `"142M"` / `"1.2G"`).
-pub fn format_bytes_mb(bytes: Option<u64>, compact: bool) -> String {
+/// Appends a byte count in MiB/GiB directly into `out`.
+pub(crate) fn write_bytes_mb(out: &mut String, bytes: Option<u64>, compact: bool) {
     let Some(bytes) = bytes else {
-        return "—".to_owned();
+        out.push('—');
+        return;
     };
     let mb = (bytes as f64) / (1024.0 * 1024.0);
     if mb >= 1024.0 {
         let gb = mb / 1024.0;
         if compact {
-            format!("{gb:.1}G")
+            write!(out, "{gb:.1}G").ok();
         } else {
-            format!("{gb:.2} GB")
+            write!(out, "{gb:.2} GB").ok();
         }
     } else if compact {
-        format!("{}M", mb.round() as u64)
+        write!(out, "{}M", mb.round() as u64).ok();
     } else {
-        format!("{} MB", mb.round() as u64)
+        write!(out, "{} MB", mb.round() as u64).ok();
     }
 }
 
-/// Formats an application memory gauge byte count with KiB/B precision for small caches.
-pub fn format_bytes_gauge(bytes: u64) -> String {
+/// Formats a byte count in MiB/GiB (`compact = true` emits `"142M"` / `"1.2G"`).
+pub fn format_bytes_mb(bytes: Option<u64>, compact: bool) -> String {
+    let mut out = String::with_capacity(12);
+    write_bytes_mb(&mut out, bytes, compact);
+    out
+}
+
+/// Appends an application memory gauge byte count directly into `out`.
+pub(crate) fn write_bytes_gauge(out: &mut String, bytes: u64) {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let b = bytes as f64;
     if b >= GIB {
-        format!("{:.2} GB", b / GIB)
+        write!(out, "{:.2} GB", b / GIB).ok();
     } else if b >= MIB {
-        format!("{:.1} MB", b / MIB)
+        write!(out, "{:.1} MB", b / MIB).ok();
     } else if b >= KIB {
-        format!("{} KB", (b / KIB).round() as u64)
+        write!(out, "{} KB", (b / KIB).round() as u64).ok();
     } else {
-        format!("{bytes} B")
+        write!(out, "{bytes} B").ok();
     }
+}
+
+/// Formats an application memory gauge byte count with KiB/B precision for small caches.
+pub fn format_bytes_gauge(bytes: u64) -> String {
+    let mut out = String::with_capacity(12);
+    write_bytes_gauge(&mut out, bytes);
+    out
 }
 
 /// Formats mean UI-thread allocation bytes per frame (`"12 KB/f"` / `"1.4 MB/f"`).
@@ -276,12 +449,19 @@ pub fn group_label(key: &str) -> &'static str {
     }
 }
 
-/// Formats a host-supplied span duration in microseconds as concise milliseconds.
-pub fn format_span_us(us: u64) -> String {
+/// Appends a host-supplied span duration in microseconds as concise milliseconds into `out`.
+pub(crate) fn write_span_us(out: &mut String, us: u64) {
     let ms = (us as f64) / 1_000.0;
     if ms >= 10.0 {
-        format!("{ms:.1} ms")
+        write!(out, "{ms:.1} ms").ok();
     } else {
-        format!("{ms:.2} ms")
+        write!(out, "{ms:.2} ms").ok();
     }
+}
+
+/// Formats a host-supplied span duration in microseconds as concise milliseconds.
+pub fn format_span_us(us: u64) -> String {
+    let mut out = String::with_capacity(12);
+    write_span_us(&mut out, us);
+    out
 }

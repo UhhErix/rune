@@ -186,7 +186,7 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
     h.write_u64(inh_base);
     bits(&mut h, &band);
     let base = h.finish();
-    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip), base)
+    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip, c.fade_origin, c.paint_fade_origin), base)
 }
 
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold` and non-scroll `Inh` fields.
@@ -269,7 +269,7 @@ pub(super) fn cached_inh_keys(
     } else {
         raw_base
     };
-    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], pcold.group_rect, p.clip, p.paint_clip);
+    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], pcold.group_rect, p.clip, p.paint_clip, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]
     debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, i, p, pcold, is_default));
     (full, inh_base)
@@ -282,9 +282,7 @@ pub(super) struct ScanCtx {
     has_modal: bool,
     has_versioned_shape: bool,
     passive_shape_mode: crate::el::PassiveShapeMode,
-    has_reveals: bool,
-    has_loops: bool,
-    has_static_scales: bool,
+    has_reveals: bool, has_loops: bool, has_static_scales: bool, has_retreating_shadows: bool,
     has_keeps: bool,
     has_exits: bool,
     has_lifted: bool,
@@ -307,9 +305,8 @@ impl ScanCtx {
             has_modal: rt.active_modal().is_some(),
             has_versioned_shape: rt.tree.has_versioned_shapes(),
             passive_shape_mode: rt.paint.passive_shape_mode,
-            has_reveals: !rt.motion.reveals_is_empty(),
-            has_loops: !rt.motion.loops_is_empty(),
-            has_static_scales: !rt.paint.static_scales.is_empty(),
+            has_reveals: !rt.motion.reveals_is_empty(), has_loops: !rt.motion.loops_is_empty(),
+            has_static_scales: !rt.paint.static_scales.is_empty(), has_retreating_shadows: !rt.motion.retreating_shadows.is_empty(),
             has_keeps: rt.scroll.requests.has_keeps(),
             has_exits: !rt.scene.exiting().is_empty(),
             has_lifted: rt.paint.keep.has_lifted,
@@ -361,7 +358,8 @@ fn own_key_with(
             .parent()
             .is_some_and(|p| rt.paint.dissolve_scratch.get(p).copied().unwrap_or(false));
     let modal = !has_modal || rt.modal_member(i);
-    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2));
+    let in_cached = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(false);
+    h.write_u8((dissolve as u8) | ((modal as u8) << 1) | ((additive_parent as u8) << 2) | ((in_cached as u8) << 3));
     if has_versioned_shape
         && let Some(sb) = rt.tree.nodes[i].vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
         && sb.is_versioned()
@@ -384,11 +382,12 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize, ranged: &[bool]) -
     if ranged[i] || rt.paint.row_mask[i] >= 0.0 || ctx.collapsed_caret == Some(i) {
         return false;
     }
-    if ctx.has_reveals || ctx.has_loops || ctx.has_static_scales {
+    if ctx.has_reveals || ctx.has_loops || ctx.has_static_scales || ctx.has_retreating_shadows {
         let id = rt.tree.nodes[i].id;
         if (ctx.has_reveals && rt.motion.reveal_fading(id))
             || (ctx.has_loops && rt.motion.has_loop(id))
             || (ctx.has_static_scales && rt.paint.static_scales.contains_key(&id))
+            || (ctx.has_retreating_shadows && rt.motion.has_retreating_shadows(id))
         {
             return false;
         }
@@ -432,6 +431,7 @@ pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize) {
             rec.keep = false;
         }
     }
+    RuntimeCore::unmark_dot_cycles_after(k, start);
     #[cfg(test)]
     { k.unmarked += 1; }
     #[cfg(test)]
@@ -464,7 +464,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && vc.effect.is_none()
             && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none()
             && vc.web_image.is_none()
-    });
+    }) && !n.scroll_edges.fade_style.has_blur();
     let text_cold_ok = n.text().and_then(|t| t.cold.get()).is_none_or(|tc| {
         tc.advance_in.is_none()
             && !tc.pills.iter().any(crate::text::PillChip::has_image)
@@ -497,6 +497,7 @@ pub(super) fn dynamic_ok(rt: &RuntimeCore, i: usize, ranged: &[bool]) -> bool {
     (!rt.motion.reveal_fading(id))
         && (rt.motion.loops_is_empty() || !rt.motion.has_loop(id))
         && (rt.paint.static_scales.is_empty() || !rt.paint.static_scales.contains_key(&id))
+        && !rt.motion.has_retreating_shadows(id)
         && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
         && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
 }
@@ -561,12 +562,12 @@ impl PaintKeep {
         shrink_vec(&mut self.recs, nf);
         shrink_vec(&mut self.shift, nf);
         shrink_vec(&mut self.pages, 64);
-        shrink_vec(&mut self.images, 64);
+        shrink_vec(&mut self.images, 64); shrink_vec(&mut self.dot_cycles, 16);
         shrink_vec(&mut self.moved, 64);
         shrink_clear(&mut self.prev, scratch_nf);
         shrink_clear(&mut self.prev_shift, scratch_nf);
         shrink_clear(&mut self.prev_pages, 64);
-        shrink_clear(&mut self.prev_images, 64);
+        shrink_clear(&mut self.prev_images, 64); shrink_clear(&mut self.prev_dot_cycles, 16);
         shrink_clear(&mut self.instances, inst_floor);
         shrink_clear(&mut self.marks, inst_floor);
         for v in [&mut self.hits, &mut self.wheel] { shrink_clear(v, scratch_nf); }
@@ -596,13 +597,19 @@ impl PaintKeep {
         self.cycles.rest();
     }
 
-    /// O(1) retained heap bytes of `PaintKeep`'s primary instance, mark, record, and shift swap arenas.
+    /// O(1) retained heap bytes of `PaintKeep`'s swap arenas, hit/geometry buffers, and scan tables.
     #[inline]
     pub(in crate::runtime) fn retained_bytes(&self) -> usize {
-        self.instances.capacity() * size_of::<Instance>()
-            + self.marks.capacity() * size_of::<u32>()
-            + (self.recs.capacity() + self.prev.capacity()) * size_of::<PaintRec>()
-            + (self.shift.capacity() + self.prev_shift.capacity()) * size_of::<shift::ShiftRec>()
+        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
+        #[cfg(debug_assertions)] let dbg = vb(&self.verify) + vb(&self.verify_shift);
+        #[cfg(not(debug_assertions))] let dbg = 0;
+        vb(&self.instances) + vb(&self.marks) + vb(&self.recs) + vb(&self.prev) + vb(&self.shift) + vb(&self.prev_shift)
+            + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
+            + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen) + vb(&self.inh) + vb(&self.inh_cold) + vb(&self.sticky_frame)
+            + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images) + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
+            + vb(&self.moved) + vb(&self.moved_at) + self.prev_focus.as_ref().map_or(0, String::capacity)
+            + vb(&self.old) + vb(&self.end) + vb(&self.clean) + vb(&self.fits) + vb(&self.ranged) + vb(&self.own_at) + vb(&self.keep_at) + vb(&self.lifted_excl) + vb(&self.open)
+            + self.by_id.capacity().saturating_mul(size_of::<(NodeId, u32)>() + 1) + dbg
     }
 }
 
@@ -676,7 +683,7 @@ impl state::PaintState {
         let acrylic = (self.windows_acrylic_materials as u8) << 2;
         #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
         let acrylic = 0;
-        (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1) | acrylic
+        (self.native_materials as u8) | ((self.wayland_blur_materials as u8) << 1) | acrylic | ((self.native_dot_cycles as u8) << 3)
     }
 
     /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.
@@ -721,17 +728,11 @@ impl state::PaintState {
     }
 }
 
-pub(in crate::runtime::paint) fn rest_paint_state(
-    ps: &mut state::PaintState,
-    live_nodes: usize,
-    live_inst: usize,
-    idle_rest: bool,
-    tree: &types::TreeState,
-) {
+pub(in crate::runtime::paint) fn rest_paint_state(ps: &mut state::PaintState, live_nodes: usize, live_inst: usize, idle_rest: bool, tree: &types::TreeState) {
     use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
     let nf = (live_nodes.saturating_mul(2)).max(64);
     shrink_vec(&mut ps.inh_scratch, nf); shrink_vec(&mut ps.inh_cold, 32); shrink_vec(&mut ps.drawn, nf);
-    shrink_vec(&mut ps.element_shaders, 16); shrink_vec(&mut ps.layer_masks, 16); shrink_vec(&mut ps.layer_motion_blurs, 16);
+    shrink_vec(&mut ps.element_shaders, 16); shrink_vec(&mut ps.layer_masks, 16); shrink_vec(&mut ps.layer_motion_blurs, 16); shrink_vec(&mut ps.layer_scroll_fade_blurs, 16); shrink_vec(&mut ps.open_sfb_exempt, 8);
     for v in [&mut ps.row_dy, &mut ps.row_h, &mut ps.row_mask, &mut ps.drawn_scale] { shrink_vec(v, nf); }
     ps.edge_top.retain(|id, _| tree.node_index.contains_key(id));
     shrink_map(&mut ps.edge_top, 32);
@@ -747,8 +748,8 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_clear(&mut ps.order_ranks, 32); shrink_clear(&mut ps.order_lifted_pos, 32); shrink_vec(&mut ps.layer_scratch, 32);
     for v in [&mut ps.cache_live_scratch, &mut ps.cache_check_scratch, &mut ps.cache_inside_scratch] { shrink_vec(v, 32); }
     shrink_vec(&mut ps.cache_paint_scratch, 32);
-    shrink_vec(&mut ps.materials, 16); shrink_vec(&mut ps.web_images, 16); shrink_vec(&mut ps.native_views, 16);
-    shrink_vec(&mut ps.wayland_material_blurs, 16); shrink_vec(&mut ps.material_fallbacks, 16); shrink_vec(&mut ps.icon_aprons, 16);
+    shrink_vec(&mut ps.materials, 16); shrink_vec(&mut ps.web_images, 16); shrink_vec(&mut ps.native_views, 16); shrink_vec(&mut ps.ca_dot_candidates, 16); shrink_vec(&mut ps.host_dot_cycles, 16);
+    shrink_vec(&mut ps.wayland_material_blurs, 16); shrink_vec(&mut ps.material_fallbacks, 16); shrink_vec(&mut ps.icon_aprons, 16); shrink_vec(&mut ps.pixel_probes, 16);
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     shrink_vec(&mut ps.windows_material_draws, 16);
     if let Some(rank) = ps.paint_rank.as_mut() { shrink_vec(rank, nf); }
@@ -777,29 +778,20 @@ impl RuntimeCore {
     /// scene-wide, the element and its ancestors have no key, or `PaintKeep` did not record spans.
     ///
     /// Called only on the cold `NeedsGpu` refusal path so normal frames allocate nothing.
-    #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
-        allow(dead_code)
-    )]
-    pub(crate) fn needs_gpu_element_label(
-        &self,
-        why: crate::render::cpu_boot::NeedsGpu,
-        instance_index: Option<usize>,
-    ) -> Option<String> {
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> {
         let node_idx = if let Some(idx) = instance_index {
             self.paint.keep.node_for_instance(&self.tree.nodes, idx)?
         } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
-            self.tree.nodes.iter().enumerate().find_map(|(i, n)| {
-                (n.vis.surface.is_some() && self.paint.seen.get(i).copied().unwrap_or(false))
-                    .then_some(i)
-            })?
-        } else {
-            return None;
-        };
+            self.tree.nodes.iter().enumerate().find_map(|(i, n)| (n.vis.surface.is_some() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i))?
+        } else { return None; };
         let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
         (!label.is_empty()).then_some(label)
     }
 }
+
+#[path = "build/upload_prefix.rs"]
+mod upload_prefix;
 
 #[cfg(test)]
 #[path = "keep_scan_tests.rs"]

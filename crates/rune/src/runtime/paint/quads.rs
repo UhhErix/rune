@@ -445,7 +445,6 @@ impl TextQuads {
     }
 
     /// Drops every cached quad entry and spare buffer, freeing their heap storage.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn clear(&mut self) {
         self.entries = HashMap::default();
         self.spare = None;
@@ -582,6 +581,10 @@ impl TextQuads {
 
     pub(super) fn instance_ptr_and_cap(&self, node: NodeId, piece: usize) -> Option<(*const GlyphQuad, usize)> {
         self.entries.get(&(node, piece)).map(|e| (e.instances.as_ptr(), e.instances.capacity()))
+    }
+
+    pub(super) fn cached_pages(&self, node: NodeId, piece: usize) -> Option<&[(u16, u32)]> {
+        self.entries.get(&(node, piece)).map(|e| e.pages.as_slice())
     }
 }
 

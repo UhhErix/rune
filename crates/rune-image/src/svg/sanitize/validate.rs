@@ -4,10 +4,19 @@
 use super::path::validate_path_data;
 use super::values::{
     Pres, fmt_num, fmt_num_list, parse_clock, parse_coord, parse_finite, parse_length,
-    parse_nonneg, parse_numbers, parse_root_dim, set_attr, validate_dasharray, validate_points,
-    validate_presentation, validate_preserve_aspect_ratio, validate_safe_style, validate_transform,
+    parse_nonneg, parse_numbers, parse_root_dim, push_fmt_num, push_fmt_num_list, set_attr,
+    validate_dasharray, validate_dasharray_into, validate_points, validate_presentation,
+    validate_preserve_aspect_ratio, validate_safe_style, validate_transform,
 };
-use super::{AnimKind, ShapeKind, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
+use super::{AnimKind, SanitizeResult, ShapeKind, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
+
+fn bad_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
+    SvgDiagnostic::err_attr(SvgDiagnosticKind::InvalidValue, tag, attr, msg)
+}
+
+fn limit_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<SvgDiagnostic> {
+    SvgDiagnostic::err_attr(SvgDiagnosticKind::LimitExceeded, tag, attr, msg)
+}
 
 const FORBIDDEN_ATTRS: [&str; 17] = [
     "href",
@@ -47,7 +56,7 @@ const FORBIDDEN_REFS: [&str; 15] = [
     "@import",
 ];
 
-fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> Result<(), SvgDiagnostic> {
+fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> SanitizeResult<()> {
     let lower = name.to_ascii_lowercase();
     let local = lower.rsplit_once(':').map_or(lower.as_str(), |(_, l)| l);
     if lower.starts_with("on")
@@ -55,7 +64,7 @@ fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> Result<(), SvgDiagn
         || FORBIDDEN_ATTRS.contains(&lower.as_str())
         || FORBIDDEN_ATTRS.contains(&local)
     {
-        return Err(SvgDiagnostic::on_attr(
+        return Err(SvgDiagnostic::err_attr(
             SvgDiagnosticKind::DisallowedAttribute,
             tag,
             name,
@@ -71,7 +80,7 @@ fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> Result<(), SvgDiagn
         .collect();
     for bad in FORBIDDEN_REFS {
         if compact.contains(bad) {
-            return Err(SvgDiagnostic::on_attr(
+            return Err(SvgDiagnostic::err_attr(
                 SvgDiagnosticKind::DisallowedReference,
                 tag,
                 name,
@@ -82,13 +91,12 @@ fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> Result<(), SvgDiagn
     Ok(())
 }
 
-fn check_svg_xmlns(tag: &str, name: &str, val: &str) -> Result<bool, SvgDiagnostic> {
+fn check_svg_xmlns(tag: &str, name: &str, val: &str) -> SanitizeResult<bool> {
     if name != "xmlns" {
         return Ok(false);
     }
     if val != "http://www.w3.org/2000/svg" {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        return Err(bad_attr(
             tag,
             name,
             format!("invalid xmlns {val:?} on <{tag}>"),
@@ -103,14 +111,14 @@ fn apply_presentation(
     val: &str,
     out: &mut Vec<(&'static str, String)>,
     limits: &SvgLimits,
-) -> Result<(), SvgDiagnostic> {
+) -> SanitizeResult<()> {
     match validate_presentation(tag, name, val, limits)? {
         Pres::Emit(k, v) => {
             set_attr(out, k, v);
             Ok(())
         }
         Pres::Drop => Ok(()),
-        Pres::Unknown => Err(SvgDiagnostic::on_attr(
+        Pres::Unknown => Err(SvgDiagnostic::err_attr(
             SvgDiagnosticKind::DisallowedAttribute,
             tag,
             name,
@@ -119,12 +127,11 @@ fn apply_presentation(
     }
 }
 
-fn check_enum(tag: &str, attr: &str, val: &str, ok: &[&str]) -> Result<(), SvgDiagnostic> {
+fn check_enum(tag: &str, attr: &str, val: &str, ok: &[&str]) -> SanitizeResult<()> {
     if ok.contains(&val.trim()) {
         Ok(())
     } else {
-        Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::InvalidValue,
+        Err(bad_attr(
             tag,
             attr,
             format!("invalid {attr} {val:?} on <{tag}>"),
@@ -132,12 +139,11 @@ fn check_enum(tag: &str, attr: &str, val: &str, ok: &[&str]) -> Result<(), SvgDi
     }
 }
 
-fn check_xml_space(tag: &str, val: &str) -> Result<(), SvgDiagnostic> {
+fn check_xml_space(tag: &str, val: &str) -> SanitizeResult<()> {
     if matches!(val.trim(), "default" | "preserve") {
         return Ok(());
     }
-    Err(SvgDiagnostic::on_attr(
-        SvgDiagnosticKind::InvalidValue,
+    Err(bad_attr(
         tag,
         "xml:space",
         format!("invalid xml:space {val:?} on <{tag}>"),
@@ -149,7 +155,7 @@ pub(super) type RootMeta = (f32, f32, f32, Vec<(&'static str, String)>);
 pub(super) fn validate_root(
     attrs: &[(&str, String)],
     limits: &SvgLimits,
-) -> Result<RootMeta, SvgDiagnostic> {
+) -> SanitizeResult<RootMeta> {
     let mut view_box: Option<[f32; 4]> = None;
     let mut width: Option<f32> = None;
     let mut height: Option<f32> = None;
@@ -161,8 +167,7 @@ pub(super) fn validate_root(
         }
         if *name == "xmlns:xlink" {
             if val != "http://www.w3.org/1999/xlink" {
-                return Err(SvgDiagnostic::on_attr(
-                    SvgDiagnosticKind::InvalidValue,
+                return Err(bad_attr(
                     "svg",
                     name,
                     format!("invalid xmlns:xlink {val:?} on <svg>"),
@@ -175,8 +180,7 @@ pub(super) fn validate_root(
             "viewBox" => {
                 let nums = parse_numbers("svg", "viewBox", val, 8)?;
                 if nums.len() != 4 {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
+                    return Err(bad_attr(
                         "svg",
                         "viewBox",
                         format!("invalid viewBox {val:?} on <svg>"),
@@ -188,8 +192,7 @@ pub(super) fn validate_root(
                     || !(limits.min_view_dim..=limits.max_view_dim).contains(&w)
                     || !(limits.min_view_dim..=limits.max_view_dim).contains(&h)
                 {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::LimitExceeded,
+                    return Err(limit_attr(
                         "svg",
                         "viewBox",
                         format!("viewBox {val:?} out of bounds on <svg>"),
@@ -222,8 +225,7 @@ pub(super) fn validate_root(
                     val.trim(),
                     "auto" | "optimizeSpeed" | "optimizeLegibility" | "geometricPrecision"
                 ) {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
+                    return Err(bad_attr(
                         "svg",
                         "text-rendering",
                         format!("invalid text-rendering {val:?} on <svg>"),
@@ -243,7 +245,7 @@ pub(super) fn validate_root(
         (Some(vb), _, _) => vb,
         (None, Some(w), Some(h)) => [0.0, 0.0, w, h],
         _ => {
-            return Err(SvgDiagnostic::on_element(
+            return Err(SvgDiagnostic::err_element(
                 SvgDiagnosticKind::InvalidValue,
                 "svg",
                 "SVG needs viewBox or numeric width and height",
@@ -259,8 +261,7 @@ pub(super) fn validate_root(
         || tx.abs() > limits.max_coord
         || ty.abs() > limits.max_coord
     {
-        return Err(SvgDiagnostic::on_attr(
-            SvgDiagnosticKind::LimitExceeded,
+        return Err(limit_attr(
             "svg",
             "viewBox",
             "viewBox centering translation exceeds coordinate bounds on <svg>",
@@ -270,7 +271,7 @@ pub(super) fn validate_root(
 }
 
 /// Validates attributes on skipped metadata elements (`<title>`, `<desc>`) fail-closed.
-pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, String)]) -> Result<(), SvgDiagnostic> {
+pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, String)]) -> SanitizeResult<()> {
     for (name, val) in attrs {
         if check_svg_xmlns(tag, name, val)? {
             continue;
@@ -287,7 +288,7 @@ pub(super) fn validate_metadata(tag: &str, attrs: &[(&str, String)]) -> Result<(
                 | "aria-label"
         ) || name.starts_with("data-");
         if !allowed {
-            return Err(SvgDiagnostic::on_attr(
+            return Err(SvgDiagnostic::err_attr(
                 SvgDiagnosticKind::DisallowedAttribute,
                 tag,
                 name,
@@ -305,7 +306,7 @@ pub(super) fn validate_group(
     attrs: &[(&str, String)],
     parent_ctm: [f64; 6],
     limits: &SvgLimits,
-) -> Result<(Vec<(&'static str, String)>, [f64; 6]), SvgDiagnostic> {
+) -> SanitizeResult<(Vec<(&'static str, String)>, [f64; 6])> {
     let mut out = Vec::new();
     let mut ctm = parent_ctm;
     let mut inline_style: Option<&str> = None;
@@ -337,7 +338,7 @@ pub(super) fn validate_shape(
     attrs: &[(&str, String)],
     parent_ctm: [f64; 6],
     limits: &SvgLimits,
-) -> Result<(Vec<(&'static str, String)>, [f64; 6]), SvgDiagnostic> {
+) -> SanitizeResult<(Vec<(&'static str, String)>, [f64; 6])> {
     let tag = kind.tag();
     let mut out = Vec::new();
     let mut ctm = parent_ctm;
@@ -413,8 +414,7 @@ pub(super) fn validate_shape(
             (_, "pathLength") => {
                 let n = parse_finite(tag, "pathLength", val)?;
                 if !(0.0..=1e6).contains(&n) || n == 0.0 {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
+                    return Err(bad_attr(
                         tag,
                         "pathLength",
                         format!("pathLength {val:?} out of bounds on <{tag}>"),
@@ -431,14 +431,14 @@ pub(super) fn validate_shape(
         validate_safe_style(tag, style, &mut out, limits)?;
     }
     if kind == ShapeKind::Path && !has_d {
-        return Err(SvgDiagnostic::on_element(
+        return Err(SvgDiagnostic::err_element(
             SvgDiagnosticKind::InvalidValue,
             tag,
             "<path> missing d attribute",
         ));
     }
     if matches!(kind, ShapeKind::Polyline | ShapeKind::Polygon) && !has_points {
-        return Err(SvgDiagnostic::on_element(
+        return Err(SvgDiagnostic::err_element(
             SvgDiagnosticKind::InvalidValue,
             tag,
             format!("<{tag}> missing points attribute"),
@@ -451,7 +451,7 @@ pub(super) fn validate_anim(
     kind: AnimKind,
     attrs: &[(&str, String)],
     limits: &SvgLimits,
-) -> Result<Vec<(&'static str, String)>, SvgDiagnostic> {
+) -> SanitizeResult<Vec<(&'static str, String)>> {
     let tag = kind.tag();
     let is_dasharray = kind != AnimKind::AnimateTransform
         && attrs
@@ -492,7 +492,7 @@ pub(super) fn validate_anim(
                     ),
                 };
                 if !ok {
-                    return Err(SvgDiagnostic::on_attr(
+                    return Err(SvgDiagnostic::err_attr(
                         SvgDiagnosticKind::DisallowedAttribute,
                         tag,
                         "attributeName",
@@ -507,8 +507,7 @@ pub(super) fn validate_anim(
                     val.as_str(),
                     "translate" | "scale" | "rotate" | "skewX" | "skewY"
                 ) {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
+                    return Err(bad_attr(
                         tag,
                         "type",
                         format!("disallowed type {val:?} on <{tag}>"),
@@ -523,28 +522,30 @@ pub(super) fn validate_anim(
                 } else {
                     let secs = parse_clock(tag, "dur", val)?;
                     if !(limits.min_dur_secs..=limits.max_clock_secs).contains(&secs) {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::LimitExceeded,
+                        return Err(limit_attr(
                             tag,
                             "dur",
                             format!("dur {val:?} out of bounds on <{tag}>"),
                         ));
                     }
                     has_dur = true;
-                    out.push(("dur", format!("{}s", fmt_num(secs))));
+                    let mut dur = fmt_num(secs);
+                    dur.push('s');
+                    out.push(("dur", dur));
                 }
             }
             "begin" => {
                 let secs = parse_clock(tag, "begin", val)?;
                 if !(-limits.max_clock_secs..=limits.max_clock_secs).contains(&secs) {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::LimitExceeded,
+                    return Err(limit_attr(
                         tag,
                         "begin",
                         format!("begin {val:?} out of bounds on <{tag}>"),
                     ));
                 }
-                out.push(("begin", format!("{}s", fmt_num(secs))));
+                let mut begin = fmt_num(secs);
+                begin.push('s');
+                out.push(("begin", begin));
             }
             "repeatCount" => {
                 let t = val.trim();
@@ -553,8 +554,7 @@ pub(super) fn validate_anim(
                 } else {
                     let n = parse_finite(tag, "repeatCount", t)?;
                     if !(0.001..=limits.max_repeat_count).contains(&n) {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::LimitExceeded,
+                        return Err(limit_attr(
                             tag,
                             "repeatCount",
                             format!("invalid repeatCount {val:?} on <{tag}>"),
@@ -565,8 +565,7 @@ pub(super) fn validate_anim(
             }
             "calcMode" => {
                 if !matches!(val.as_str(), "linear" | "discrete" | "spline" | "paced") {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
+                    return Err(bad_attr(
                         tag,
                         "calcMode",
                         format!("invalid calcMode {val:?} on <{tag}>"),
@@ -576,8 +575,7 @@ pub(super) fn validate_anim(
             }
             "fill" => {
                 if !matches!(val.as_str(), "freeze" | "remove") {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
+                    return Err(bad_attr(
                         tag,
                         "fill",
                         format!("invalid fill {val:?} on <{tag}>"),
@@ -587,8 +585,7 @@ pub(super) fn validate_anim(
             }
             "additive" => {
                 if !matches!(val.as_str(), "replace" | "sum") {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
+                    return Err(bad_attr(
                         tag,
                         "additive",
                         format!("invalid additive {val:?} on <{tag}>"),
@@ -597,11 +594,11 @@ pub(super) fn validate_anim(
                 out.push(("additive", val.clone()));
             }
             "values" => {
-                let mut clean = Vec::new();
+                let mut clean = String::with_capacity(val.len());
+                let mut count = 0usize;
                 for (raw_count, p) in val.split(';').enumerate() {
                     if raw_count > limits.max_keyframes {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::LimitExceeded,
+                        return Err(limit_attr(
                             tag,
                             "values",
                             format!("values count out of bounds on <{tag}>"),
@@ -611,39 +608,36 @@ pub(super) fn validate_anim(
                     if p.is_empty() {
                         continue;
                     }
-                    if clean.len() >= limits.max_keyframes {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::LimitExceeded,
+                    if count >= limits.max_keyframes {
+                        return Err(limit_attr(
                             tag,
                             "values",
                             format!("values count out of bounds on <{tag}>"),
                         ));
                     }
+                    if count > 0 {
+                        clean.push(';');
+                    }
                     if is_dasharray {
-                        clean.push(validate_dasharray(tag, p, limits)?);
+                        validate_dasharray_into(tag, p, limits, &mut clean)?;
                     } else {
                         let nums = parse_numbers(tag, "values", p, 3)?;
                         if nums.is_empty() || nums.iter().any(|&n| n.abs() > 36_000.0) {
-                            return Err(SvgDiagnostic::on_attr(
-                                SvgDiagnosticKind::InvalidValue,
+                            return Err(bad_attr(
                                 tag,
                                 "values",
                                 format!("invalid keyframe value {p:?} on <{tag}>"),
                             ));
                         }
-                        clean.push(fmt_num_list(&nums));
+                        push_fmt_num_list(&mut clean, &nums);
                     }
+                    count += 1;
                 }
-                if clean.is_empty() {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
-                        tag,
-                        "values",
-                        format!("empty values on <{tag}>"),
-                    ));
+                if count == 0 {
+                    return Err(bad_attr(tag, "values", format!("empty values on <{tag}>")));
                 }
                 has_values_or_to = true;
-                out.push(("values", clean.join(";")));
+                out.push(("values", clean));
             }
             "from" | "to" | "by" => {
                 let key = match *name {
@@ -653,8 +647,7 @@ pub(super) fn validate_anim(
                 };
                 if is_dasharray {
                     if key == "by" {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::InvalidValue,
+                        return Err(bad_attr(
                             tag,
                             "by",
                             format!("'by' is not supported for stroke-dasharray on <{tag}>"),
@@ -668,8 +661,7 @@ pub(super) fn validate_anim(
                 } else {
                     let nums = parse_numbers(tag, key, val, 3)?;
                     if nums.is_empty() || nums.iter().any(|&n| n.abs() > 36_000.0) {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::InvalidValue,
+                        return Err(bad_attr(
                             tag,
                             key,
                             format!("invalid {name} {val:?} on <{tag}>"),
@@ -682,11 +674,11 @@ pub(super) fn validate_anim(
                 }
             }
             "keyTimes" => {
-                let mut clean = Vec::new();
+                let mut clean = String::with_capacity(val.len());
+                let mut count = 0usize;
                 for (raw_count, p) in val.split(';').enumerate() {
                     if raw_count > limits.max_keyframes {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::LimitExceeded,
+                        return Err(limit_attr(
                             tag,
                             "keyTimes",
                             format!("keyTimes count out of bounds on <{tag}>"),
@@ -696,9 +688,8 @@ pub(super) fn validate_anim(
                     if p.is_empty() {
                         continue;
                     }
-                    if clean.len() >= limits.max_keyframes {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::LimitExceeded,
+                    if count >= limits.max_keyframes {
+                        return Err(limit_attr(
                             tag,
                             "keyTimes",
                             format!("keyTimes count out of bounds on <{tag}>"),
@@ -706,31 +697,33 @@ pub(super) fn validate_anim(
                     }
                     let n = parse_finite(tag, "keyTimes", p)?;
                     if !(0.0..=1.0).contains(&n) {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::InvalidValue,
+                        return Err(bad_attr(
                             tag,
                             "keyTimes",
                             format!("keyTimes value {p:?} out of [0, 1] on <{tag}>"),
                         ));
                     }
-                    clean.push(fmt_num(n));
+                    if count > 0 {
+                        clean.push(';');
+                    }
+                    push_fmt_num(&mut clean, n);
+                    count += 1;
                 }
-                if clean.is_empty() {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
+                if count == 0 {
+                    return Err(bad_attr(
                         tag,
                         "keyTimes",
                         format!("keyTimes count out of bounds on <{tag}>"),
                     ));
                 }
-                out.push(("keyTimes", clean.join(";")));
+                out.push(("keyTimes", clean));
             }
             "keySplines" => {
-                let mut clean = Vec::new();
+                let mut clean = String::with_capacity(val.len());
+                let mut count = 0usize;
                 for (raw_count, p) in val.split(';').enumerate() {
                     if raw_count > limits.max_keyframes {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::LimitExceeded,
+                        return Err(limit_attr(
                             tag,
                             "keySplines",
                             format!("keySplines count out of bounds on <{tag}>"),
@@ -740,9 +733,8 @@ pub(super) fn validate_anim(
                     if p.is_empty() {
                         continue;
                     }
-                    if clean.len() >= limits.max_keyframes {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::LimitExceeded,
+                    if count >= limits.max_keyframes {
+                        return Err(limit_attr(
                             tag,
                             "keySplines",
                             format!("keySplines count out of bounds on <{tag}>"),
@@ -755,28 +747,30 @@ pub(super) fn validate_anim(
                         || !(limits.min_spline_y..=limits.max_spline_y).contains(&nums[1])
                         || !(limits.min_spline_y..=limits.max_spline_y).contains(&nums[3])
                     {
-                        return Err(SvgDiagnostic::on_attr(
-                            SvgDiagnosticKind::InvalidValue,
+                        return Err(bad_attr(
                             tag,
                             "keySplines",
                             format!("invalid keySplines segment {p:?} on <{tag}>"),
                         ));
                     }
-                    clean.push(fmt_num_list(&nums));
+                    if count > 0 {
+                        clean.push(';');
+                    }
+                    push_fmt_num_list(&mut clean, &nums);
+                    count += 1;
                 }
-                if clean.is_empty() {
-                    return Err(SvgDiagnostic::on_attr(
-                        SvgDiagnosticKind::InvalidValue,
+                if count == 0 {
+                    return Err(bad_attr(
                         tag,
                         "keySplines",
                         format!("keySplines count out of bounds on <{tag}>"),
                     ));
                 }
-                out.push(("keySplines", clean.join(";")));
+                out.push(("keySplines", clean));
             }
             "id" | "attributeType" => {}
             other => {
-                return Err(SvgDiagnostic::on_attr(
+                return Err(SvgDiagnostic::err_attr(
                     SvgDiagnosticKind::DisallowedAttribute,
                     tag,
                     other,
@@ -786,7 +780,7 @@ pub(super) fn validate_anim(
         }
     }
     if !has_attr || !has_values_or_to || (kind != AnimKind::Set && !has_dur) {
-        return Err(SvgDiagnostic::on_element(
+        return Err(SvgDiagnostic::err_element(
             SvgDiagnosticKind::InvalidValue,
             tag,
             format!("incomplete <{tag}> element"),

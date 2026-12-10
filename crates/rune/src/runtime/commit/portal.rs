@@ -73,9 +73,12 @@ impl PortalWarnings {
 
 #[derive(Clone)]
 struct AuthorCtx {
+    hidden: bool,
     inert: bool,
     disabled: bool,
     selection_off: bool,
+    freeze_while_selected: bool,
+    in_secure: bool,
     group: Option<Rc<str>>,
     flow: Flow,
     directed: bool,
@@ -88,9 +91,12 @@ struct AuthorCtx {
 impl Default for AuthorCtx {
     fn default() -> Self {
         Self {
+            hidden: false,
             inert: false,
             disabled: false,
             selection_off: false,
+            freeze_while_selected: false,
+            in_secure: false,
             group: None,
             flow: Flow::Ltr,
             directed: false,
@@ -132,10 +138,15 @@ fn collect_portals(
     {
         let saved = std::mem::take(path_buf);
         push_portal_root(path_buf, &meta.owner_path, meta.slot, el.key.as_deref());
+        let base_in_secure = meta.owner_in_secure || ctx.in_secure;
+        let base_hidden = meta.owner_hidden || ctx.hidden;
         let b = AuthorCtx {
-            inert: meta.owner_inert || ctx.inert,
+            hidden: base_hidden,
+            inert: base_hidden || meta.owner_inert || ctx.inert,
             disabled: ctx.disabled,
             selection_off: meta.owner_selection_off || ctx.selection_off,
+            freeze_while_selected: !base_in_secure && (meta.owner_freeze_while_selected || ctx.freeze_while_selected),
+            in_secure: base_in_secure,
             group: ctx.group.clone(),
             flow: if meta.owner_directed {
                 meta.owner_flow
@@ -157,10 +168,13 @@ fn collect_portals(
     let flags = el.flags;
     let (flow, _) = crate::el::step_direction(base_ctx.flow, crate::el::DirEvent::of(el));
     let directed = flags.dir().is_some() || base_ctx.directed;
-    let inert = flags.has(ElFlags::INERT) || base_ctx.inert;
+    let hidden = el.style.is_hidden() || base_ctx.hidden;
+    let inert = hidden || flags.has(ElFlags::INERT) || base_ctx.inert;
     let (
         disabled_own,
         selection_enabled,
+        freeze_own,
+        secure_own,
         animated_changes,
         instant_entrances_own,
         trace_ns_own,
@@ -170,16 +184,20 @@ fn collect_portals(
         Some(c) => (
             c.focus.disabled,
             c.selection_enabled,
+            c.freeze_while_selected,
+            c.a11y.secure,
             c.animated_changes,
             c.instant_entrances,
             c.trace_namespace,
             c.motion,
             c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()),
         ),
-        None => (false, None, false, false, None, None, false),
+        None => (false, None, None, false, false, false, None, None, false),
     };
     let disabled = disabled_own || base_ctx.disabled;
     let selection_off = crate::el::selection_off(selection_enabled, base_ctx.selection_off);
+    let in_secure = secure_own || base_ctx.in_secure;
+    let freeze_while_selected = !in_secure && crate::el::freeze_selected(freeze_own, base_ctx.freeze_while_selected);
     let group = if flags.has(ElFlags::SELECTION_GROUP) {
         Some(Rc::from(path_buf.as_str()))
     } else {
@@ -191,9 +209,12 @@ fn collect_portals(
     let trace_namespace = trace_ns_own.or(base_ctx.trace_namespace);
     let motion = motion_own.or(base_ctx.motion);
     let next_ctx = AuthorCtx {
+        hidden,
         inert,
         disabled,
         selection_off,
+        freeze_while_selected,
+        in_secure,
         group,
         flow,
         directed,
@@ -212,7 +233,9 @@ fn collect_portals(
         let owner_path: Rc<str> = Rc::from(path_buf.as_str());
         let multi = drained.len() > 1;
         let mut unkeyed_ordinal = 0u32;
-        let mut key_counts: Vec<(String, u32)> = Vec::new();
+        let mut key_counts: Vec<(String, u32)> =
+            if multi { Vec::with_capacity(drained.len()) } else { Vec::new() };
+        out.reserve(drained.len());
         for entry in drained {
             let slot = match entry.content.key.as_deref() {
                 Some(_) if !multi => PortalSlot::Keyed { dup: 0 },
@@ -364,22 +387,23 @@ fn finalize_portal_content(
         ctx,
     } = extracted;
     let duplicates = crate::input::key_diagnostics::repair(&mut content);
-    if !duplicates.is_empty() {
-        match meas.key_warnings.as_mut() {
-            Some(warnings) => warnings.extend(duplicates.into_iter().map(|d| d.message)),
-            None => crate::input::key_diagnostics::warn_once(&duplicates),
-        }
-    }
+    meas.key_diagnostics.record_duplicates(duplicates);
     if fallback {
         ensure_out_of_flow(&mut content);
+    }
+    if ctx.hidden {
+        content.style.set_hidden(true);
     }
     content.cold_mut().portal_mut().meta = Some(PortalMeta {
         target,
         owner_path: Rc::clone(&owner_path),
         slot,
         fallback,
+        owner_hidden: ctx.hidden,
         owner_inert: ctx.inert,
         owner_selection_off: ctx.selection_off,
+        owner_freeze_while_selected: ctx.freeze_while_selected,
+        owner_in_secure: ctx.in_secure,
         owner_flow: ctx.flow,
         owner_directed: ctx.directed,
         owner_instant_changes: ctx.instant_changes,
@@ -406,6 +430,8 @@ fn finalize_portal_content(
             ctx.inert,
             ctx.disabled,
             ctx.selection_off,
+            ctx.freeze_while_selected,
+            ctx.in_secure,
             ctx.group.as_deref(),
             false,
             keep_windows,

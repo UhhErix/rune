@@ -614,7 +614,7 @@ impl Keymap {
             })
             .map(|(idx, b)| (precedence_of(b, idx, root_to_leaf), b))
             .collect();
-        active.sort_by(|a, b| b.0.cmp(&a.0));
+        active.sort_unstable_by_key(|b| Reverse(b.0));
         let mut best: Option<(LabelPrecedence, &KeySequence)> = None;
         for (prec, binding) in &active {
             if binding.action.as_deref() != Some(action) {
@@ -660,12 +660,23 @@ impl Keymap {
     /// Pass `|chord| text_focused && types_character(chord)` so bare typing keys are never eaten
     /// while a text field holds keyboard focus, while continuation strokes inside an already
     /// pending chord (`strokes.len() > 1`, such as `c` in `ctrl+k c`) still match normally.
+    #[inline]
     pub fn match_strokes_filtered(
         &self,
         strokes: &[StrokeRef<'_>],
         resolved: &KeyContext,
         root_to_leaf: &[&KeyContext],
         suppress_first: impl Fn(Chord) -> bool,
+    ) -> StrokeMatch {
+        self.match_strokes_filtered_inner(strokes, resolved, root_to_leaf, &suppress_first)
+    }
+
+    fn match_strokes_filtered_inner(
+        &self,
+        strokes: &[StrokeRef<'_>],
+        resolved: &KeyContext,
+        root_to_leaf: &[&KeyContext],
+        suppress_first: &dyn Fn(Chord) -> bool,
     ) -> StrokeMatch {
         let n = strokes.len();
         if n == 0 || self.bindings.is_empty() {
@@ -699,8 +710,8 @@ impl Keymap {
                 longer.push((prec, binding));
             }
         }
-        exact.sort_by(|a, b| b.0.cmp(&a.0));
-        longer.sort_by(|a, b| b.0.cmp(&a.0));
+        exact.sort_unstable_by_key(|b| Reverse(b.0));
+        longer.sort_unstable_by_key(|b| Reverse(b.0));
 
         // A longer sequence stays active only if no higher-precedence explicit unbind suppresses it.
         let mut prefix_chord: Option<Chord> = None;

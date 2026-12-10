@@ -107,7 +107,7 @@ impl Running {
         if self.band == Some(top) { return; }
         self.band = Some(top);
         if let Some(canvas) = window.canvas() {
-            canvas.style().set_property("transform", &format!("translate3d(0,{top}px,0)")).ok();
+            canvas.style().set_property("transform", super::page::fmt_translate_y(top).as_str()).ok();
         }
     }
 
@@ -144,7 +144,7 @@ impl Running {
         let _ = rt.host.represented_file.take_change();
         let _ = rt.host.document_edited.take_change();
         rt.host.window_opacity = None;
-        if !self.embedded
+        if !self.embedded && !self.input.click_through.is_enabled()
             && let Some(title) = rt.host.window_title.take_change()
             && let Some(doc) = web_sys::window().and_then(|w| w.document())
         {
@@ -157,7 +157,7 @@ impl Running {
             && let Some((_, h)) = req.size
             && let Some(canvas) = window.canvas()
         {
-            canvas.style().set_property("height", &format!("{h}px")).ok();
+            canvas.style().set_property("height", super::page::fmt_px(h).as_str()).ok();
         }
     }
 }
@@ -178,9 +178,9 @@ pub(super) fn band_css(window: &Window, scale: f32, max_dim: u32) -> (f32, f32) 
 /// The canvas's CSS height is its band, in points.
 pub(super) fn set_band_height(window: &Window, band: f32) {
     if let Some(canvas) = window.canvas() {
-        let height = format!("{band}px");
-        if canvas.style().get_property_value("height").unwrap_or_default() != height {
-            canvas.style().set_property("height", &height).ok();
+        let height = super::page::fmt_px(band);
+        if canvas.style().get_property_value("height").unwrap_or_default() != height.as_str() {
+            canvas.style().set_property("height", height.as_str()).ok();
         }
     }
 }

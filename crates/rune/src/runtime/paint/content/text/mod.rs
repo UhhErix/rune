@@ -11,42 +11,42 @@ use super::{clip::band_line_range, icon::IconPaint, *};
 
 /// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
 /// glyph emission.
-pub(super) struct TextLeaf {
-    pub(super) i: usize,
-    pub(super) text_start: usize,
-    pub(super) s: f32,
-    pub(super) srgb: bool,
-    pub(super) now: f64,
-    pub(super) r: [f32; 4],
-    pub(super) o: f32,
-    pub(super) color: Color,
-    pub(super) tk: f32,
-    pub(super) raster: f32,
-    pub(super) scale_motion: ScaleMotion,
-    pub(super) gliding: bool,
-    pub(super) resting_image: bool,
-    pub(super) place_masks: bool,
-    pub(super) direct: bool,
-    pub(super) ins: [f32; 4],
-    pub(super) x0: f32,
-    pub(super) x1: f32,
-    pub(super) y0: f32,
-    pub(super) y1: f32,
-    pub(super) origin: [f32; 2],
-    pub(super) rest_origin: [f32; 2],
-    pub(super) still_origin: Option<[f32; 2]>,
-    pub(super) glide: [f32; 2],
-    pub(super) off: [f32; 2],
-    pub(super) clip: [f32; 4],
-    pub(super) fade: [f32; 4],
-    pub(super) shown: [f32; 2],
-    pub(super) shown_x: [f32; 2],
-    pub(super) text_fades: bool,
-    pub(super) input_caret: Option<[f32; 4]>,
-    pub(super) caret: Option<[f32; 4]>,
-    pub(super) selected_ink: Option<(usize, usize, [f32; 4])>,
-    pub(super) rows: std::ops::Range<f32>,
-    pub(super) inline_image_wake: Option<f64>,
+pub(in crate::runtime::paint) struct TextLeaf {
+    pub(in crate::runtime::paint) i: usize,
+    pub(in crate::runtime::paint) text_start: usize,
+    pub(in crate::runtime::paint) s: f32,
+    pub(in crate::runtime::paint) srgb: bool,
+    pub(in crate::runtime::paint) now: f64,
+    pub(in crate::runtime::paint) r: [f32; 4],
+    pub(in crate::runtime::paint) o: f32,
+    pub(in crate::runtime::paint) color: Color,
+    pub(in crate::runtime::paint) tk: f32,
+    pub(in crate::runtime::paint) raster: f32,
+    pub(in crate::runtime::paint) scale_motion: ScaleMotion,
+    pub(in crate::runtime::paint) gliding: bool,
+    pub(in crate::runtime::paint) resting_image: bool,
+    pub(in crate::runtime::paint) place_masks: bool,
+    pub(in crate::runtime::paint) direct: bool,
+    pub(in crate::runtime::paint) ins: [f32; 4],
+    pub(in crate::runtime::paint) x0: f32,
+    pub(in crate::runtime::paint) x1: f32,
+    pub(in crate::runtime::paint) y0: f32,
+    pub(in crate::runtime::paint) y1: f32,
+    pub(in crate::runtime::paint) origin: [f32; 2],
+    pub(in crate::runtime::paint) rest_origin: [f32; 2],
+    pub(in crate::runtime::paint) still_origin: Option<[f32; 2]>,
+    pub(in crate::runtime::paint) glide: [f32; 2],
+    pub(in crate::runtime::paint) off: [f32; 2],
+    pub(in crate::runtime::paint) clip: [f32; 4],
+    pub(in crate::runtime::paint) fade: [f32; 4],
+    pub(in crate::runtime::paint) shown: [f32; 2],
+    pub(in crate::runtime::paint) shown_x: [f32; 2],
+    pub(in crate::runtime::paint) text_fades: bool,
+    pub(in crate::runtime::paint) input_caret: Option<[f32; 4]>,
+    pub(in crate::runtime::paint) caret: Option<[f32; 4]>,
+    pub(in crate::runtime::paint) selected_ink: Option<(usize, usize, [f32; 4])>,
+    pub(in crate::runtime::paint) rows: std::ops::Range<f32>,
+    pub(in crate::runtime::paint) inline_image_wake: Option<f64>,
 }
 
 impl RuntimeCore {
@@ -196,6 +196,9 @@ impl RuntimeCore {
         self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
         self.paint_text_glyphs(&leaf, &link_fx, glyph_count);
         self.paint_text_carets(&leaf);
+        if self.paint.is_capturing_retained() {
+            self.record_captured_text_coverage(&leaf);
+        }
         if let Some(at) = leaf.inline_image_wake {
             self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
         }
@@ -222,6 +225,29 @@ impl RuntimeCore {
         });
         let fx_bleed_px = if has_fx { spec.effect_bleed_pt() * s } else { 0.0 };
         let lands = self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()));
+        let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
+        let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
+        let secret = spec.redacted || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure());
+        let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
+        let settled_reveal_fade = reveal.filter(|_| {
+            matches!(laid, crate::text::TextLayout::Paragraphs(_))
+                && n.input.is_none()
+                && n.elided.is_none()
+                && tabular.is_none()
+                && n.run_layout.is_none()
+                && !secret
+                && link_fx.is_empty()
+                && !has_hl_fg
+                && selected_ink.is_none()
+                && !has_grad
+                && !has_fx
+                && scale_motion == ScaleMotion::Still
+                && glide == [0.0; 2]
+                && !lands
+                && !place_masks
+                && !direct
+                && has_plain_paragraph_bytes(spec)
+        });
         let packed_fade = crate::render::pack_fade(fade, clip, clip);
         for piece in flow.pieces_in(leaf.rows.start, leaf.rows.end) {
             let layout = piece.layout;
@@ -237,10 +263,8 @@ impl RuntimeCore {
                 (ScaleMotion::Moving, Some(so)) => [so[0] + piece.x * raster, so[1] + piece.y * raster],
                 _ => [0.0, 0.0],
             };
-            let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
             let mut copied = false;
             let mut quads = None;
-            let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
             let band = if tk > 1e-4 {
                 let pad = 2.0 * em * s + fx_bleed_px + 2.0 / raster.max(1e-4);
                 (shown[0] - origin[1]) / tk - pad..(shown[1] - origin[1]) / tk + pad
@@ -250,11 +274,18 @@ impl RuntimeCore {
             let piece_lines = piece.line_range();
             let (band_lo, band_hi) = band_line_range(layout, &band);
             let vis_lines = band_lo.max(piece_lines.start)..band_hi.min(piece_lines.end);
-            let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
             if vis_lines.is_empty() && n.run_layout.is_none() && tabular.is_none() {
                 self.text.set_glide([0.0; 2]);
                 continue;
             }
+            let piece_reveal = if settled_reveal_fade.is_some_and(|fade_rev| {
+                is_settled_reveal_piece(&piece, spec.content_str(), fade_rev)
+            }) {
+                None
+            } else {
+                reveal
+            };
+            let bytes = piece_reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
             if has_grad {
                 self.paint.text_quads.remove(n.id, piece.index);
             }
@@ -271,7 +302,7 @@ impl RuntimeCore {
                         r_origin,
                         band: band.clone(),
                         lines: vis_lines.clone(),
-                        reveal,
+                        reveal: piece_reveal,
                     };
                     effects::paint_text_effects(
                         leaf,
@@ -300,8 +331,6 @@ impl RuntimeCore {
                 tk / raster
             } else {
                 let margin = (2.0 * em * s + 4.0).max(16.0);
-                let bytes = reveal.is_some() || !link_fx.is_empty() || has_hl_fg || selected_ink.is_some();
-                let secret = spec.redacted || n.input.as_ref().is_some_and(|inp| inp.edit.is_secure());
                 if secret {
                     self.paint.text_quads.remove(n.id, piece.index);
                 }
@@ -435,25 +464,29 @@ impl RuntimeCore {
                 if q.ink > 0 && let Some(c) = spans.get(q.ink as usize - 1).and_then(|sp| sp.color) {
                     override_color = Some(premul(c, o, srgb));
                 }
-                let cbyte = piece.content(q.byte as usize);
-                if let Some((a, b, c)) = selected_ink && (a..b).contains(&cbyte) {
-                    override_color = Some(c);
-                }
-                if has_hl_fg
-                    && let Some(c) = spec.cold.highlights.iter().rev().find_map(|h| {
-                        let (a, b) = n.elided.map_or((h.start as usize, h.end as usize), |e| e.mark(h.start as usize, h.end as usize, false));
-                        (a..b).contains(&cbyte).then_some(h.fg).flatten()
-                    })
-                {
-                    override_color = Some(premul(c, o, srgb));
-                }
-                if !link_fx.is_empty() && let Some(c) = link_fx.glyph_color(cbyte as u32) {
-                    override_color = Some(premul(c, o, srgb));
-                }
-                let reveal_a = if let Some(fade_rev) = reveal {
-                    let a = fade_rev.alpha(cbyte as u32, self.scene.store().node_time(n.id));
-                    if a <= 0.0 { continue; }
-                    a
+                let reveal_a = if bytes {
+                    let cbyte = piece.content(q.byte as usize);
+                    if let Some((a, b, c)) = selected_ink && (a..b).contains(&cbyte) {
+                        override_color = Some(c);
+                    }
+                    if has_hl_fg
+                        && let Some(c) = spec.cold.highlights.iter().rev().find_map(|h| {
+                            let (a, b) = n.elided.map_or((h.start as usize, h.end as usize), |e| e.mark(h.start as usize, h.end as usize, false));
+                            (a..b).contains(&cbyte).then_some(h.fg).flatten()
+                        })
+                    {
+                        override_color = Some(premul(c, o, srgb));
+                    }
+                    if !link_fx.is_empty() && let Some(c) = link_fx.glyph_color(cbyte as u32) {
+                        override_color = Some(premul(c, o, srgb));
+                    }
+                    if let Some(fade_rev) = piece_reveal {
+                        let a = fade_rev.alpha(cbyte as u32, self.scene.store().node_time(n.id));
+                        if a <= 0.0 { continue; }
+                        a
+                    } else {
+                        1.0
+                    }
                 } else {
                     1.0
                 };
@@ -520,3 +553,63 @@ fn band_pen_lead(layout: &parley::Layout<crate::text::Ink>, (lo, hi): (usize, us
     }
     [if min_x < 0.0 { -min_x + 1.0 / 256.0 } else { 0.0 }, (-min_y).max(0.0)]
 }
+
+/// Whether `uncopied` records any 3-byte UAX #9 isolate mark (`U+2066..=U+2069`) inserted into
+/// `content` by [`TextSpec::apply_isolates`].
+#[inline]
+fn has_applied_isolate_marks(content: &str, uncopied: &[(u32, u32)]) -> bool {
+    uncopied.iter().any(|&(a, b)| {
+        b.saturating_sub(a) == 3
+            && content
+                .get(a as usize..b as usize)
+                .is_some_and(|s| matches!(s, "\u{2066}" | "\u{2067}" | "\u{2068}" | "\u{2069}"))
+    })
+}
+
+/// Whether `spec` has no pills, inline replacements, widgets, or synthetic display/bidi byte
+/// mappings that could decouple a shaped paragraph's bytes from `spec.content_str()`.
+#[inline]
+fn has_plain_paragraph_bytes(spec: &TextSpec) -> bool {
+    if spec.is_input_plain_content() || spec.case().is_some() {
+        return false;
+    }
+    let Some(rare) = spec.cold.get().and_then(|c| c.rare.get()) else {
+        return true;
+    };
+    rare.source.is_none()
+        && rare.positioned.is_none()
+        && rare.live.is_none()
+        && rare.advance_in.is_none()
+        && !rare.text_columns.is_active()
+        && rare.pills.is_empty()
+        && rare.inline_boxes.is_empty()
+        && rare.inline_anchors.is_empty()
+        && rare.trailing_last_line.is_none()
+        && rare.line_widgets.is_empty()
+        && rare.case_ranges.is_empty()
+        && rare.concealed.is_empty()
+        && rare.replacements.is_empty()
+        && rare.isolates.is_empty()
+        && rare.soft_breaks.is_empty()
+        && !has_applied_isolate_marks(spec.content.as_str(), &rare.uncopied)
+}
+
+/// Whether `piece` is an independently shaped, non-empty identity-mapped paragraph whose source
+/// bytes `[piece.start, piece.end)` lie strictly before `fade`'s first still-fading unit.
+#[inline]
+fn is_settled_reveal_piece(
+    piece: &crate::text::Piece<'_>,
+    content: &str,
+    fade: crate::runtime::motion::reveal_phase::Fade<'_>,
+) -> bool {
+    piece.is_shaped_identity_paragraph()
+        && piece.end <= content.len()
+        && content.is_char_boundary(piece.start)
+        && content.is_char_boundary(piece.end)
+        && u32::try_from(piece.end)
+            .ok()
+            .is_some_and(|end| fade.first_fading_byte().is_some_and(|first| end <= first))
+}
+
+#[cfg(test)]
+mod reveal_tests;

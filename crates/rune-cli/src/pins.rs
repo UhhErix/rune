@@ -1,33 +1,204 @@
 //! Verification of Rune git URLs, revisions, `[patch.crates-io]` entries, and `Cargo.lock`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use serde_json::Value as JsonValue;
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::args::CheckArgs;
 use crate::config::{find_manifest, find_workspace_root, parse_toml};
-use crate::{CliError, default_patches};
+use crate::git_rev;
+use crate::{CliError, DEFAULT_REPO_URL, default_patches};
 
-const DEP_TABLES: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+/// File written beside a downstream workspace's `Cargo.toml` by `rune pins sync`.
+pub const RUNE_PIN_FILE: &str = ".rune-pin.json";
 
-#[derive(Debug, Clone)]
-struct DepEntry {
-    where_key: String,
-    crate_name: String,
-    git_url: Option<String>,
-    rev: Option<String>,
-    is_path: bool,
+/// The dependency tables a manifest (or a `[target.<cfg>]` table) can hold.
+pub(crate) const DEP_TABLES: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+
+/// Offline record of a workspace's Rune commit and the patches that commit requires.
+///
+/// Written by `rune pins sync` so `rune check --pins-only` can validate a downstream workspace
+/// without network access and without relying on the CLI binary's compile-time patch list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunePin {
+    pub rev: String,
+    pub required_patches: Vec<String>,
 }
 
-fn norm_url(url: &str) -> String {
+impl RunePin {
+    pub fn new(rev: &str, required_patches: &[String]) -> Self {
+        let mut patches = required_patches.to_vec();
+        patches.sort_unstable();
+        patches.dedup();
+        Self {
+            rev: rev.to_string(),
+            required_patches: patches,
+        }
+    }
+
+    /// Renders the pin file with a stable field order, sorted patch names, and a trailing newline.
+    pub fn render(&self) -> String {
+        let cap = 96
+            + DEFAULT_REPO_URL.len()
+            + self.rev.len()
+            + self
+                .required_patches
+                .iter()
+                .map(|name| name.len() + 8)
+                .sum::<usize>();
+        let mut out = String::with_capacity(cap);
+        out.push_str("{\n");
+        writeln!(out, "  \"repo\": {},", JsonStr(DEFAULT_REPO_URL)).ok();
+        writeln!(out, "  \"rev\": {},", JsonStr(&self.rev)).ok();
+        out.push_str("  \"required_patches\": [");
+        if self.required_patches.is_empty() {
+            out.push_str("]\n}\n");
+            return out;
+        }
+        out.push('\n');
+        for (index, name) in self.required_patches.iter().enumerate() {
+            write!(out, "    {}", JsonStr(name)).ok();
+            if index + 1 < self.required_patches.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  ]\n}\n");
+        out
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let value: JsonValue =
+            serde_json::from_str(text).map_err(|err| format!("invalid {RUNE_PIN_FILE}: {err}"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| format!("{RUNE_PIN_FILE} must be a JSON object"))?;
+        let repo = object
+            .get("repo")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("{RUNE_PIN_FILE} is missing \"repo\""))?;
+        if !git_rev::is_upstream_rune_url(repo) {
+            return Err(format!(
+                "{RUNE_PIN_FILE} \"repo\" is {repo}; expected {DEFAULT_REPO_URL}"
+            ));
+        }
+        let rev = object
+            .get("rev")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("{RUNE_PIN_FILE} is missing \"rev\""))?;
+        if !is_full_git_sha(rev) {
+            return Err(format!(
+                "{RUNE_PIN_FILE} \"rev\" is not a full 40-character commit: {rev}"
+            ));
+        }
+        let patches = object
+            .get("required_patches")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| format!("{RUNE_PIN_FILE} is missing \"required_patches\""))?;
+        let mut names = Vec::with_capacity(patches.len());
+        for patch in patches {
+            let name = patch
+                .as_str()
+                .ok_or_else(|| format!("{RUNE_PIN_FILE} \"required_patches\" must be strings"))?;
+            names.push(name.to_string());
+        }
+        Ok(Self::new(rev, &names))
+    }
+}
+
+/// Reads `.rune-pin.json` when present; absence is not an error.
+pub fn read_rune_pin(path: &Path) -> Result<Option<RunePin>, CliError> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|err| CliError::new(format!("failed to read {}: {err}", path.display())))?;
+    RunePin::parse(&text)
+        .map(Some)
+        .map_err(|err| CliError::new(format!("{}: {err}", path.display())))
+}
+
+/// Returns `true` for a full 40-character hexadecimal commit.
+pub fn is_full_git_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Compares the Rune revs declared in `app_manifest_text` (dependencies and patches) with the pin.
+pub fn check_pinned_rev(app_manifest_text: &str, pin_rev: &str) -> Result<Vec<String>, String> {
+    let doc = app_manifest_text
+        .parse::<DocumentMut>()
+        .map_err(|err| format!("invalid app manifest TOML: {err}"))?;
+    let revs: BTreeSet<String> = collect_dep_entries(&doc)
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .git_url
+                .as_deref()
+                .is_some_and(git_rev::is_upstream_rune_url)
+        })
+        .filter_map(|entry| entry.rev)
+        .collect();
+    let mut problems = Vec::new();
+    for rev in revs {
+        if !rev_matches(&rev, pin_rev) {
+            let pin_lower = pin_rev.to_ascii_lowercase();
+            problems.push(format!(
+                "Rune rev {rev} does not match {RUNE_PIN_FILE}'s {pin_lower}; run `rune pins sync`"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
+/// Whether manifest `rev` (full or abbreviated to at least 7 digits) names `commit`, ignoring
+/// hex case.
+fn rev_matches(rev: &str, commit: &str) -> bool {
+    rev.eq_ignore_ascii_case(commit)
+        || (rev.len() >= 7
+            && commit
+                .get(..rev.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(rev)))
+}
+
+struct JsonStr<'a>(&'a str);
+
+impl fmt::Display for JsonStr<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char('"')?;
+        for c in self.0.chars() {
+            match c {
+                '"' => f.write_str("\\\"")?,
+                '\\' => f.write_str("\\\\")?,
+                '\x08' => f.write_str("\\b")?,
+                '\x0c' => f.write_str("\\f")?,
+                '\n' => f.write_str("\\n")?,
+                '\r' => f.write_str("\\r")?,
+                '\t' => f.write_str("\\t")?,
+                c if (c as u32) < 0x20 => write!(f, "\\u{:04x}", c as u32)?,
+                c => f.write_char(c)?,
+            }
+        }
+        f.write_char('"')
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DepEntry {
+    pub(crate) where_key: String,
+    pub(crate) crate_name: String,
+    pub(crate) git_url: Option<String>,
+    pub(crate) rev: Option<String>,
+    pub(crate) is_path: bool,
+}
+
+fn norm_url(url: &str) -> &str {
     let trimmed = url.trim().trim_end_matches('/');
-    trimmed
-        .strip_suffix(".git")
-        .unwrap_or(trimmed)
-        .to_string()
+    trimmed.strip_suffix(".git").unwrap_or(trimmed)
 }
 
 fn is_rune_crate(name: &str) -> bool {
@@ -46,6 +217,7 @@ pub fn required_patches_from_manifest(rune_manifest_text: &str) -> Result<Vec<St
         .and_then(|p| p.get("crates-io"))
         .and_then(Item::as_table_like)
     {
+        out.reserve(table.len());
         for (key, _) in table.iter() {
             out.push(key.to_string());
         }
@@ -156,7 +328,7 @@ pub fn check_pins(
         for (key, item) in patch_table.iter() {
             if let Some(tbl) = item.as_table_like()
                 && let Some(git) = tbl.get("git").and_then(Item::as_str)
-                && all_rune_urls.contains(&norm_url(git))
+                && all_rune_urls.contains(norm_url(git))
             {
                 patched.insert(key.to_string());
             }
@@ -176,16 +348,71 @@ pub fn check_pins(
 
     if let Some(lock_str) = lock_text {
         let revs: BTreeSet<String> = pins.iter().filter_map(|(_, r)| r.clone()).collect();
-        problems.extend(check_lock(lock_str, &all_rune_urls, &revs, wasm_bindgen_cli)?);
+        problems.extend(check_lock(
+            lock_str,
+            &all_rune_urls,
+            &revs,
+            &wanted,
+            wasm_bindgen_cli,
+        )?);
     }
 
     Ok(problems)
+}
+
+/// Returns true for a package that came from crates.io instead of a patch source.
+fn is_crates_io_source(source: &str) -> bool {
+    source.starts_with("registry+https://github.com/rust-lang/crates.io-index")
+        || source.starts_with("sparse+https://index.crates.io")
+}
+
+/// The crates.io versions of a required-patch crate that its patch should have replaced.
+///
+/// A patch replaces only semver-compatible versions, so a crates.io copy at another major
+/// version (`0.29` beside a patched `0.30`) is legitimate. A crates.io copy is a leak when
+/// nothing of that name resolved from the patch at all, or when it is compatible with a
+/// patched version.
+fn registry_leaks<'a>(registry: &'a [String], patched: Option<&[String]>) -> Vec<&'a str> {
+    registry
+        .iter()
+        .filter(|version| match patched {
+            None => true,
+            Some(patched) => patched
+                .iter()
+                .any(|patched| semver_compatible(version, patched)),
+        })
+        .map(String::as_str)
+        .collect()
+}
+
+/// Cargo's caret rule: versions are compatible when they share the leftmost nonzero component.
+fn semver_compatible(a: &str, b: &str) -> bool {
+    match (semver_compat_key(a), semver_compat_key(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn semver_compat_key(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version.split_once(['-', '+']).map_or(version, |(c, _)| c);
+    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+    let major = parts.next().flatten()?;
+    let minor = parts.next().flatten().unwrap_or(0);
+    let patch = parts.next().flatten().unwrap_or(0);
+    Some(if major > 0 {
+        (major, 0, 0)
+    } else if minor > 0 {
+        (0, minor, 0)
+    } else {
+        (0, 0, patch)
+    })
 }
 
 fn check_lock(
     lock_text: &str,
     urls: &BTreeSet<String>,
     revs: &BTreeSet<String>,
+    required_patches: &BTreeSet<String>,
     wasm_bindgen_cli: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let doc = lock_text
@@ -194,6 +421,9 @@ fn check_lock(
     let mut problems = Vec::new();
     let mut commits: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut wasm_versions: BTreeSet<String> = BTreeSet::new();
+    // Locked versions of each required-patch crate, split by where they resolved from.
+    let mut registry_versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut patched_versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     if let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) {
         for pkg in packages.iter() {
@@ -204,17 +434,40 @@ fn check_lock(
                 wasm_versions.insert(ver.to_string());
             }
             let source = pkg.get("source").and_then(Item::as_str).unwrap_or("");
+            if !name.is_empty() && required_patches.contains(name) {
+                let version = pkg.get("version").and_then(Item::as_str).unwrap_or("");
+                let versions = if is_crates_io_source(source) {
+                    &mut registry_versions
+                } else {
+                    &mut patched_versions
+                };
+                versions
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(version.to_string());
+            }
             if let Some(rest) = source.strip_prefix("git+")
                 && let Some((url_part, commit)) = rest.split_once('#')
             {
-                let base_url = url_part.split('?').next().unwrap_or(url_part);
-                if urls.contains(&norm_url(base_url)) {
+                let base_url = url_part.split_once('?').map_or(url_part, |(b, _)| b);
+                if urls.contains(norm_url(base_url)) {
                     commits
                         .entry(commit.to_string())
                         .or_default()
                         .push(name.to_string());
                 }
             }
+        }
+    }
+
+    for (name, versions) in &registry_versions {
+        let leaked = registry_leaks(versions, patched_versions.get(name).map(Vec::as_slice));
+        if !leaked.is_empty() {
+            problems.push(format!(
+                "Cargo.lock: {name} {} resolves from crates.io, not its [patch.crates-io] entry; \
+                 check that entry's git URL and rev, then run `rune pins sync`",
+                leaked.join(", ")
+            ));
         }
     }
 
@@ -227,15 +480,15 @@ fn check_lock(
             "Cargo.lock: Rune's crates resolve to more than one commit (two copies of Rune):"
                 .to_string(),
         );
-        for (commit, mut names) in commits.clone() {
-            names.sort();
+        for (commit, names) in &mut commits {
+            names.sort_unstable();
             problems.push(format!("  {commit}: {}", names.join(", ")));
         }
     }
 
     if !revs.is_empty() {
         for commit in commits.keys() {
-            if !revs.iter().any(|rev| commit.starts_with(rev.as_str())) {
+            if !revs.iter().any(|rev| rev_matches(rev, commit)) {
                 problems.push(format!(
                     "Cargo.lock: Rune is locked at {commit}, not the manifest's rev; run `cargo update -p rune`"
                 ));
@@ -262,7 +515,7 @@ fn check_lock(
     Ok(problems)
 }
 
-fn collect_dep_entries(doc: &DocumentMut) -> Vec<DepEntry> {
+pub(crate) fn collect_dep_entries(doc: &DocumentMut) -> Vec<DepEntry> {
     let mut entries = Vec::new();
     for table_name in DEP_TABLES {
         if let Some(tbl) = doc.get(table_name).and_then(Item::as_table_like) {
@@ -308,7 +561,10 @@ fn push_table_entries(entries: &mut Vec<DepEntry>, where_key: &str, tbl: &dyn Ta
             .and_then(Item::as_str)
             .unwrap_or(key)
             .to_string();
-        let git_url = spec.get("git").and_then(Item::as_str).map(norm_url);
+        let git_url = spec
+            .get("git")
+            .and_then(Item::as_str)
+            .map(|url| norm_url(url).to_string());
         let rev = spec.get("rev").and_then(Item::as_str).map(ToString::to_string);
         let is_path = spec.get("path").and_then(Item::as_str).is_some();
         if git_url.is_some() || is_path {
@@ -358,7 +614,17 @@ pub fn run_check(opts: &CheckArgs) -> Result<(), CliError> {
         })?
     };
 
-    let required = resolve_required_patches(opts.rune_manifest.as_deref())?;
+    // A workspace pin file makes CI checks fully offline and independent of this binary's
+    // compile-time Rune patch list. An explicit --rune-manifest always wins.
+    let pin = if opts.rune_manifest.is_none() {
+        read_rune_pin(&ws_root.join(RUNE_PIN_FILE))?
+    } else {
+        None
+    };
+    let required = match &pin {
+        Some(pin) => pin.required_patches.clone(),
+        None => resolve_required_patches(opts.rune_manifest.as_deref())?,
+    };
     let lock_path = opts
         .lock_path
         .clone()
@@ -377,13 +643,16 @@ pub fn run_check(opts: &CheckArgs) -> Result<(), CliError> {
         &manifest_path,
         &crate_text,
     )?;
-    let problems = check_pins(
+    let mut problems = check_pins(
         &check_text,
         &required,
         lock_text.as_deref(),
         opts.wasm_bindgen_cli.as_deref(),
     )
     .map_err(CliError::new)?;
+    if let Some(pin) = &pin {
+        problems.extend(check_pinned_rev(&check_text, &pin.rev).map_err(CliError::new)?);
+    }
 
     if !problems.is_empty() {
         for problem in &problems {
@@ -400,7 +669,7 @@ pub fn run_check(opts: &CheckArgs) -> Result<(), CliError> {
         return Ok(());
     }
 
-    let mut cmd = Command::new("cargo");
+    let mut cmd = Command::new(crate::cargo_program());
     cmd.arg("check")
         .arg("--manifest-path")
         .arg(&manifest_path)

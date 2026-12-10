@@ -12,13 +12,12 @@ use crate::runtime::semantic::SemanticView;
 /// Own-node text/label hash folded bottom-up by `node::content_prints`.
 #[inline]
 pub(in crate::a11y) fn own_content_print(n: &Node) -> u64 {
-    if n.a11y.hidden || n.role() == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
+    if n.a11y.hidden || n.hidden || n.role() == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
         0
     } else if let Some(l) = n.label.as_deref() {
         hash_str(l)
     } else {
         n.text()
-            .as_deref()
             .filter(|_| n.input.is_none())
             .map_or(0, |t| hash_str(&text::spoken_text(t)))
     }
@@ -120,7 +119,7 @@ pub(super) fn visit_node(
     w.in_sticky = w.in_sticky || view.has_anchor(i) || (ctx.has_sticky && view.has_sticky_at(i));
     w.secure = w.secure || n.is_secure();
     if !w.gone {
-        w.gone = n.is_moved_stub() || n.a11y.hidden || n.vis.opacity <= 0.01 || view.is_exiting(n.id)
+        w.gone = n.is_moved_stub() || n.a11y.hidden || n.hidden || n.vis.opacity <= 0.01 || view.is_exiting(n.id)
             || !view.scene_contains(n.id)
             || crate::runtime::is_elided_inline_child(nodes, i);
     }

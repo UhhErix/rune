@@ -192,6 +192,8 @@ pub struct VisualCold {
     pub(crate) shape_builder: Option<Rc<ShapeBuilder>>,
     /// A terminal's cell grid (`grid`), painted over the fill.
     pub(crate) grid: Option<Rc<crate::el::grid::Grid>>,
+    /// Single-element wall-clock dot-cycle grid (`El::dot_cycle`).
+    pub(crate) dot_cycle: Option<Box<crate::el::DotCycle>>,
     /// An RGBA image scaled into the element's rect, over the fill and shape.
     pub pixels: Option<crate::pixels::Pixels>,
     /// How `pixels` keeps its aspect ratio; `None` stretches it to the rect.
@@ -316,6 +318,9 @@ pub struct VisualCold {
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
     /// CSS `height: 1px; transform: scaleY(0.5)` across DPI scales.
     pub(crate) hairline: bool,
+    /// `El::pixel_snap_offset(false)`: skip paint-only `offset_delta_px` snapping on this
+    /// element's `El::offset` while preserving `exact_off` for descendants.
+    pub(crate) no_offset_snap: bool,
     /// `El::growth_card`: clamps a bordered card's painted bottom to its enclosing streaming row's
     /// presented bottom (`[inset_bottom_pt, min_h_pt]`) so its rounded bottom border stays intact
     /// while interior rows/lines grow smoothly inside it.
@@ -384,6 +389,7 @@ impl Empty for VisualCold {
         shape: None,
         shape_builder: None,
         grid: None,
+        dot_cycle: None,
         pixels: None,
         pixels_fit: None,
         pixels_wrap: None,
@@ -442,6 +448,7 @@ impl Empty for VisualCold {
         paint_contain: None,
         motion_snaps: false,
         hairline: false,
+        no_offset_snap: false,
         growth_card: None,
         offset: [0.0; 2],
         paint_alpha: 1.0,

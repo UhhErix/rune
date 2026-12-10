@@ -14,7 +14,7 @@ use crate::ui::observer::PerfObserverHandle;
 use crate::ui::snapshot::{PanelSnapshot, VerdictKind};
 use crate::ui::theme::{self, PerfTheme};
 use crate::ui::{PerfAction, PerfAttribution, PerfByteGauge, PerfSpanEntry};
-use crate::{Activity, Capture, Control};
+use crate::{Activity, Capture, Control, FastPathsReport};
 
 type ActionCallback<S> = Rc<dyn Fn(&mut S, PerfAction, &mut Tx)>;
 
@@ -23,6 +23,7 @@ pub(crate) struct PanelViewCtx<'a, S: 'static> {
     pub theme: PerfTheme,
     pub pub_rev: u64,
     pub snapshot: Rc<PanelSnapshot>,
+    pub fast_paths: Option<Rc<FastPathsReport>>,
     pub observer: PerfObserverHandle,
     pub budget_ms: f32,
     pub live_bars: bool,
@@ -65,7 +66,6 @@ pub(crate) fn chart_el<S: 'static>(
 }
 
 pub(crate) fn chart_tray(key: &str, theme: &PerfTheme, radius: f32, pad: f32, child: El) -> El {
-    let inner_r = (radius - pad).max(1.0);
     col()
         .key(key)
         .fill(theme.surface_1)
@@ -81,8 +81,6 @@ pub(crate) fn chart_tray(key: &str, theme: &PerfTheme, radius: f32, pad: f32, ch
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
-                .radius(inner_r)
-                .clip_rounded(inner_r)
                 .child(child),
         )
 }

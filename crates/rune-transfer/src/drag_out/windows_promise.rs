@@ -53,6 +53,20 @@ pub fn file_contents_format() -> u16 {
     })
 }
 
+/// Private clipboard format advertised only by Rune's `PromiseDataObject` wrapper so Rune's Win32
+/// drop target can distinguish mixed `CF_HDROP` + promised-file drags from Windows Shell
+/// `IDataObject`s that redundantly synthesize `FileGroupDescriptorW` / `FileContents` alongside
+/// `CF_HDROP` for ordinary files on disk.
+pub fn rune_promise_marker_format() -> u16 {
+    static FMT: OnceLock<u16> = OnceLock::new();
+    // SAFETY: `wide(...)` returns a NUL-terminated UTF-16 string.
+    *FMT.get_or_init(|| unsafe {
+        windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(
+            super::windows::wide("Rune.PromisedFiles").as_ptr(),
+        ) as u16
+    })
+}
+
 /// Wraps an eager shell `IDataObject` with lazy virtual-file descriptors and streams for
 /// `promises`, delegating all other formats (drag image bits, drop descriptions, PNG, text,
 /// custom MIME types, and existing local files) to `inner`.
@@ -126,13 +140,19 @@ struct PromiseDataObject {
 
 impl PromiseDataObject {
     fn ensure_staging_dir(&self) -> std::io::Result<PathBuf> {
-        let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = guard.as_ref() {
+        if let Some(dir) = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(dir.clone());
         }
-        let dir = create_staging_dir()?;
-        *guard = Some(dir.clone());
-        Ok(dir)
+        let fresh = create_staging_dir()?;
+        let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            let winner = existing.clone();
+            drop(guard);
+            std::fs::remove_dir_all(&fresh).ok();
+            return Ok(winner);
+        }
+        *guard = Some(fresh.clone());
+        Ok(fresh)
     }
 
     fn materialize_index(&self, idx: usize) -> std::io::Result<PathBuf> {
@@ -146,18 +166,24 @@ impl PromiseDataObject {
     }
 
     fn cleanup_staging(&self) {
-        let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = guard.as_ref()
-            && std::fs::remove_dir_all(dir).is_ok()
+        let dir = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(dir) = dir else { return };
+        if let Err(err) = std::fs::remove_dir_all(&dir)
+            && err.kind() != std::io::ErrorKind::NotFound
         {
-            *guard = None;
+            let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(dir);
+            }
         }
     }
 }
 
 impl Drop for PromiseDataObject {
     fn drop(&mut self) {
-        self.cleanup_staging();
+        if let Some(dir) = self.staging_dir.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }
 
@@ -170,8 +196,28 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
         let fmt = unsafe { &*pformatetcin };
         let desc_fmt = file_descriptor_format();
         let contents_fmt = file_contents_format();
+        let marker_fmt = rune_promise_marker_format();
 
-        if fmt.cfFormat == desc_fmt {
+        if marker_fmt != 0 && !self.promises.is_empty() && fmt.cfFormat == marker_fmt {
+            if fmt.dwAspect != DVASPECT_CONTENT.0 {
+                return Err(DV_E_DVASPECT.into());
+            }
+            if fmt.lindex != -1 {
+                return Err(DV_E_LINDEX.into());
+            }
+            if fmt.tymed & (TYMED_HGLOBAL.0 as u32) == 0 {
+                return Err(DV_E_TYMED.into());
+            }
+            let h = super::windows::hglobal(&[])
+                .ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            return Ok(STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: h },
+                pUnkForRelease: ManuallyDrop::new(None),
+            });
+        }
+
+        if desc_fmt != 0 && fmt.cfFormat == desc_fmt {
             if fmt.dwAspect != DVASPECT_CONTENT.0 {
                 return Err(DV_E_DVASPECT.into());
             }
@@ -190,7 +236,7 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
             });
         }
 
-        if fmt.cfFormat == contents_fmt {
+        if contents_fmt != 0 && fmt.cfFormat == contents_fmt {
             if fmt.dwAspect != DVASPECT_CONTENT.0 {
                 return Err(DV_E_DVASPECT.into());
             }
@@ -240,7 +286,8 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
         }
         // SAFETY: caller passed a non-null `FORMATETC` per COM `IDataObject::QueryGetData`.
         let fmt = unsafe { &*pformatetc };
-        if fmt.cfFormat == file_descriptor_format() {
+        let marker_fmt = rune_promise_marker_format();
+        if marker_fmt != 0 && !self.promises.is_empty() && fmt.cfFormat == marker_fmt {
             if fmt.dwAspect != DVASPECT_CONTENT.0 {
                 return DV_E_DVASPECT;
             }
@@ -252,7 +299,21 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
             }
             return S_OK;
         }
-        if fmt.cfFormat == file_contents_format() {
+        let desc_fmt = file_descriptor_format();
+        if desc_fmt != 0 && fmt.cfFormat == desc_fmt {
+            if fmt.dwAspect != DVASPECT_CONTENT.0 {
+                return DV_E_DVASPECT;
+            }
+            if fmt.lindex != -1 {
+                return DV_E_LINDEX;
+            }
+            if fmt.tymed & (TYMED_HGLOBAL.0 as u32) == 0 {
+                return DV_E_TYMED;
+            }
+            return S_OK;
+        }
+        let contents_fmt = file_contents_format();
+        if contents_fmt != 0 && fmt.cfFormat == contents_fmt {
             if fmt.dwAspect != DVASPECT_CONTENT.0 {
                 return DV_E_DVASPECT;
             }
@@ -296,6 +357,7 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
         }
         let desc_fmt = file_descriptor_format();
         let contents_fmt = file_contents_format();
+        let marker_fmt = rune_promise_marker_format();
         let mut formats = vec![
             FORMATETC {
                 cfFormat: desc_fmt,
@@ -318,7 +380,10 @@ impl IDataObject_Impl for PromiseDataObject_Impl {
             let mut fetched = 0u32;
             // SAFETY: `slot` is valid for 1 entry and `fetched` is a live local `u32`.
             while unsafe { inner_enum.Next(&mut slot, Some(&mut fetched)) } == S_OK && fetched == 1 {
-                if slot[0].cfFormat != desc_fmt && slot[0].cfFormat != contents_fmt {
+                if slot[0].cfFormat != desc_fmt
+                    && slot[0].cfFormat != contents_fmt
+                    && (marker_fmt == 0 || slot[0].cfFormat != marker_fmt)
+                {
                     formats.push(slot[0]);
                 }
             }
@@ -439,6 +504,32 @@ mod tests {
             }
             assert!(fmts.contains(&file_descriptor_format()));
             assert!(fmts.contains(&file_contents_format()));
+            let marker_fmt = rune_promise_marker_format();
+            assert_ne!(marker_fmt, 0);
+            assert!(!fmts.contains(&marker_fmt));
+
+            let marker_query = FORMATETC {
+                cfFormat: marker_fmt,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            assert_eq!(data.QueryGetData(&marker_query), S_OK);
+            assert_eq!(
+                data.QueryGetData(&FORMATETC { lindex: 0, ..marker_query }),
+                DV_E_LINDEX
+            );
+            assert_eq!(
+                data.QueryGetData(&FORMATETC { tymed: TYMED_ISTREAM.0 as u32, ..marker_query }),
+                DV_E_TYMED
+            );
+            let mut marker_stg = data.GetData(&marker_query).expect("marker GetData");
+            assert_eq!(marker_stg.tymed, TYMED_HGLOBAL.0 as u32);
+            ReleaseStgMedium(&mut marker_stg);
+
+            let plain_shell: IDataObject = SHCreateDataObject(None, None, None).expect("plain");
+            assert_ne!(plain_shell.QueryGetData(&marker_query), S_OK);
 
             let mut stg = data.GetData(&desc_query).expect("FileGroupDescriptorW");
             let h = stg.u.hGlobal.0;
@@ -481,9 +572,12 @@ mod tests {
     fn promised_data_object_streams_contents_once_and_reports_errors_and_async_state() {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_c = Arc::clone(&calls);
-        let ok = PromisedFile::bytes("hello.txt", move || {
+        let staged_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let path_sink = Arc::clone(&staged_path);
+        let ok = PromisedFile::new("hello.txt", move |dest| {
             calls_c.fetch_add(1, Ordering::SeqCst);
-            Ok(b"hello windows".to_vec())
+            *path_sink.lock().unwrap() = Some(dest.to_path_buf());
+            std::fs::write(dest, b"hello windows")
         });
         let err_count = Arc::new(AtomicUsize::new(0));
         let err_count_c = Arc::clone(&err_count);
@@ -518,11 +612,11 @@ mod tests {
             assert_eq!(read_stream(stream), b"hello windows");
             ReleaseStgMedium(&mut stg);
 
-            // Second GetData reuses the staged file without re-running the writer.
+            // Second GetData reuses the staged file without re-running the writer; keep stg2 open
+            // across EndOperation below to verify sharing-violation retry on Drop.
             let mut stg2 = data.GetData(&q0).expect("GetData lindex 0 repeat");
             let stream2 = stg2.u.pstm.as_ref().expect("IStream repeat");
             assert_eq!(read_stream(stream2), b"hello windows");
-            ReleaseStgMedium(&mut stg2);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
 
             // Failing item returns E_FAIL and invokes on_error once.
@@ -548,8 +642,15 @@ mod tests {
             };
             assert_eq!(err_oob.code(), DV_E_LINDEX);
 
+            // EndOperation runs while stg2 still holds SHCreateStreamOnFileEx open without
+            // FILE_SHARE_DELETE; Drop must retry after ReleaseStgMedium and remove the directory.
             async_cap.EndOperation(S_OK, None, 0).expect("EndOperation");
             assert!(!async_cap.InOperation().expect("InOperation after end").as_bool());
+            ReleaseStgMedium(&mut stg2);
+            drop(async_cap);
+            drop(data);
         }
+        let file = staged_path.lock().unwrap().clone().expect("writer recorded staged file");
+        assert!(!file.parent().expect("staging dir").exists(), "Drop must remove staging directory");
     }
 }
