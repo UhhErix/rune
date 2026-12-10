@@ -287,9 +287,11 @@ fn native_surface_and_surface_draw_layout_sizes() {
     assert_eq!(align_of::<NativeSurface>(), 8);
     assert_eq!(size_of::<Option<NativeSurface>>(), 8);
     assert_eq!(align_of::<Option<NativeSurface>>(), 8);
-    assert_eq!(size_of::<SurfaceDraw>(), 88);
+    // Fork's fractional `SurfacePlace { anchor: [f32; 2], unscaled: bool }` is 12 B (vs upstream's 3 B [Align; 2]),
+    // adding 8 B to `SurfaceDraw` and `SurfaceStamp` (96 B vs upstream's 88 B).
+    assert_eq!(size_of::<SurfaceDraw>(), 96);
     assert_eq!(align_of::<SurfaceDraw>(), 8);
-    assert_eq!(size_of::<SurfaceStamp>(), 88);
+    assert_eq!(size_of::<SurfaceStamp>(), 96);
     assert_eq!(align_of::<SurfaceStamp>(), 8);
 }
 
