@@ -15,6 +15,7 @@ impl El {
             wheel_outside: false,
             secondary_repost: None,
             scope: None,
+            live: Vec::new(),
             scrim: None,
             dismiss,
         });
@@ -83,6 +84,21 @@ impl El {
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
     pub fn modal_trap(self) -> Self {
         self.set_modal_inner(false, None)
+    }
+    /// Keeps the nodes with these keys, and everything inside them, live for the pointer while
+    /// this modal is open (call it after [`El::modal`] or [`El::modal_tx`]): a menu's bar stays
+    /// hoverable, and its presses land. Such a node gets the pointer, its cursor and its presses
+    /// as it does with no modal open. It stays outside the modal for Tab and assistive
+    /// technology, and a press on it takes no focus. A press on it first dismisses each open
+    /// modal that dismisses on an outside press, innermost first, then delivers the press, in the
+    /// same frame. A nested modal keeps a node live only when it names it too, so a dialog over a
+    /// menu makes the bar inert again. With no modal open, or with the default (no keys),
+    /// nothing changes.
+    pub fn modal_live<K: Into<String>>(mut self, keys: impl IntoIterator<Item = K>) -> Self {
+        if let Some(m) = self.modal_mut() {
+            m.live = keys.into_iter().map(Into::into).collect();
+        }
+        self
     }
     /// Paints a full-window scrim of `color` behind this modal (call after [`El::modal`],
     /// [`El::modal_tx`] or [`El::modal_trap`]): the room under it stays visible, dimmed, and the

@@ -129,6 +129,12 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
     #[doc(hidden)] pub exempt_surface_nodes: Vec<usize>,
     /// `TreeState::nodes_gen` when this scope was built; mismatch falls back to full scan.
     #[doc(hidden)] pub nodes_gen: u64,
+    /// Nodes live through every open modal (`El::modal_live`): members for the pointer, outside
+    /// the modal for Tab, focus and assistive technology. `None` when no node is.
+    #[doc(hidden)] pub live: Option<Box<[bool]>>,
+    /// The open modals that dismiss on an outside press, innermost first, for a press on a live
+    /// node.
+    #[doc(hidden)] pub outside: Vec<usize>,
 }
 
 /// Sequential Tab-order sort key for node `i`: positive `tab_index` values ascending before
@@ -662,6 +668,20 @@ impl ModalScope {
         let exempt_surface_nodes = exempt.as_deref().map_or_else(Vec::new, |ex| {
             nodes.iter().enumerate().filter_map(|(j, n)| (ex[j] && is_modal_exempt_surface(n)).then_some(j)).collect()
         });
+        // `El::modal_live`: nodes every open modal names stay reachable by the pointer.
+        let stack: Vec<usize> = all.iter().map(|&(i, _)| i).collect();
+        let live = super::modal_live::through(nodes, &stack);
+        if let Some(live) = live.as_deref() {
+            for (slot, &l) in members.iter_mut().zip(live) {
+                if l { *slot = true; }
+            }
+        }
+        let mut outside: Vec<usize> = stack
+            .iter()
+            .copied()
+            .filter(|&m| nodes[m].handlers.get().and_then(|h| h.modal.as_ref()).is_some_and(|spec| spec.outside && spec.dismiss.is_some()))
+            .collect();
+        outside.sort_by_key(|&m| std::cmp::Reverse(paint_pos(m)));
         Some(Self {
             layers,
             members: members.into_boxed_slice(),
@@ -670,6 +690,8 @@ impl ModalScope {
             exempt: exempt.map(Vec::into_boxed_slice),
             exempt_surface_nodes,
             nodes_gen,
+            live,
+            outside,
         })
     }
 }

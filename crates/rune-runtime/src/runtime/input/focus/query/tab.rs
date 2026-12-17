@@ -6,7 +6,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn tab_order(&self) -> Vec<usize> {
         let mut all: Vec<_> = self.tree
             .walk_present()
-            .filter(|&i| self.tree.node(i).focus.order >= 0 && self.can_focus(i))
+            .filter(|&i| self.tree.node(i).focus.order >= 0 && self.can_focus(i) && !self.kbd.live_through(i))
             .collect();
         if all
             .iter()

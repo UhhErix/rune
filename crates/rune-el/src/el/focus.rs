@@ -203,6 +203,8 @@ impl crate::cold::Empty for FocusSpec {
     pub wheel_outside: bool,
     pub secondary_repost: Option<bool>,
     pub scope: Option<String>,
+    /// [`El::modal_live`]: the keys whose nodes (and their subtrees) stay live while it's open.
+    pub live: Vec<String>,
     /// [`El::modal_scrim`]: the scrim painted behind it.
     pub scrim: Option<ModalScrim>,
 }
