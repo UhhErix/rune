@@ -321,6 +321,7 @@ impl RuntimeCore {
         prev_pos: Option<(f32, f32)>,
         touch: bool,
         activation: Option<crate::PressActivation>,
+        dismiss: Vec<String>,
     ) -> bool {
         self.host.titlebar.other_press();
         let now = self.now_clock();
@@ -347,6 +348,15 @@ impl RuntimeCore {
             .velocity(self.start_drag_velocity(touch));
         held.click_slop = click_slop;
         held.touch = touch;
+        // Dismissals of a live press (`El::modal_live`): now for a press delivered on down, else
+        // at release, unless a scroll cancels the press.
+        if on_down {
+            for path in dismiss {
+                self.frame.queue.push(Action::Dismiss(path));
+            }
+        } else {
+            held.dismiss = dismiss;
+        }
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
         if let Some(point) = on_down_point {

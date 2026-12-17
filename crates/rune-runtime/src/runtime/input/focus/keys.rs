@@ -84,7 +84,9 @@ impl RuntimeCore {
                 .filter(|&p| p < len)
         })
         .take(len)
-        .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
+        // A node live through the open modal (`El::modal_live`), such as the trigger that owns a
+        // portaled menu, is pointer-only: key dispatch stops there.
+        .take_while(|&j| self.allowed(j) && !self.kbd.live_through(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
         .filter_map(|j| {
             let f = if preview { &self.tree.nodes[j].focus.key_preview } else { &self.tree.nodes[j].focus.key };
             Some((j, f.clone()?))

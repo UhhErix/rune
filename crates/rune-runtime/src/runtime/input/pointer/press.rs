@@ -314,13 +314,14 @@ impl RuntimeCore {
         let pending = self.pointer.press.take_first();
         if self.node_disabled(ti) {
             if !self.node_press_disabled(ti) && self.tree.nodes[ti].handlers.on_press.is_some() {
-                // A live (`El::modal_live`) control still dismisses the open outside-press modals.
-                if self.kbd.live_through(ti) {
-                    for i in self.kbd.outside_modals().to_vec() {
-                        self.frame.queue.push(Action::Dismiss(self.tree.nodes[i].path.to_string()));
-                    }
-                }
-                return self.begin_aria_disabled_press(ti, x, y, prev_pos, touch, activation);
+                // A live (`El::modal_live`) control still dismisses the open outside-press modals,
+                // on the same timing as any other press: on down, or at an uncancelled release.
+                let dismiss: Vec<String> = if self.kbd.live_through(ti) {
+                    self.kbd.outside_modals().iter().map(|&i| self.tree.nodes[i].path.to_string()).collect()
+                } else {
+                    Vec::new()
+                };
+                return self.begin_aria_disabled_press(ti, x, y, prev_pos, touch, activation, dismiss);
             }
             let _ = self.disarm_space_for_pointer(None);
             self.pointer.clear_press_clicks();
