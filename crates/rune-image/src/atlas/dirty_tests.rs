@@ -173,6 +173,7 @@ fn pre_uploaded_standalone_and_block_replacements_emit_page_scoped_dirty_rects()
     drain_dirty(&mut atlas);
     assert_eq!(atlas.dirty_images(), DirtyImages::None);
 
+    let before_adoption = atlas.pages[sp].content_gen();
     let (placed2, _, _) = atlas
         .place_standalone_image(
             &px_standalone,
@@ -190,6 +191,7 @@ fn pre_uploaded_standalone_and_block_replacements_emit_page_scoped_dirty_rects()
             true,
         )
         .expect("replace pre-uploaded standalone gen 2");
+    assert_ne!(before_adoption, atlas.pages[sp].content_gen());
     assert_eq!(placed2.page, sp, "in-place replacement reuses same page index");
     assert!(atlas.pages[sp].dirty.is_none());
     assert_eq!(
@@ -251,6 +253,7 @@ fn pre_uploaded_standalone_and_block_replacements_emit_page_scoped_dirty_rects()
     drain_dirty(&mut atlas);
     assert_eq!(atlas.dirty_images(), DirtyImages::None);
 
+    let before_block = atlas.pages[bp].content_gen();
     let (bp2, _, _) = atlas
         .place_budgeted_block_head_slot(
             &px_block,
@@ -265,6 +268,7 @@ fn pre_uploaded_standalone_and_block_replacements_emit_page_scoped_dirty_rects()
             true,
         )
         .expect("replace pre-uploaded block gen 2");
+    assert_ne!(before_block, atlas.pages[bp].content_gen());
     assert_eq!(bp2.page, bp, "in-place block replacement reuses same page index");
     assert!(atlas.pages[bp].dirty.is_none());
     assert_eq!(

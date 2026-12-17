@@ -87,8 +87,8 @@ use crate::window::surface::{PresentedSurface, QuietOrigin, resting_app_runtime_
     !looped
         && origin_ok
         && !app.compositor_animating()
-        && !app.compositor_draws_own()
-        && !rt.paint.has_compositor_markers()
+        && !app.compositor_blocks_quiet()
+        && !rt.paint.volatile_markers()
         && !rt.has_uncomposited_retained_frame()
         && renderer_srgb == rt.srgb_blend()
         && presented.is_some_and(|p| p.unchanged_surface(rt, config, surface, animating, next_tick))
@@ -149,7 +149,7 @@ impl Host {
             || self.is_tracing()
             || self.app_woken.is_pending()
             || self.app.compositor_animating()
-            || self.app.compositor_draws_own()
+            || self.app.compositor_blocks_quiet()
             || self.app.compositor_offscreen_pending()
             || self.window_motion_moving()
             || self.window_motion_pending()
@@ -313,7 +313,7 @@ impl WindowFrame<'_> {
             && (!live_resize || self.quiet_surface_matches_window(l))
             && Presented::is_valid(&l.presented)
             && !self.host.app.compositor_animating()
-            && !self.host.app.compositor_draws_own()
+            && !self.host.app.compositor_blocks_quiet()
             && !tracing
             && !window_frame_pending
             && !frame_moving

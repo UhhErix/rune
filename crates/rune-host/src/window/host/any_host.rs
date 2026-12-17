@@ -160,6 +160,8 @@ impl AnyHost for Host {
     }
     fn has_shown(&self) -> bool { self.shown }
     fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
+    #[cfg(target_os = "windows")]
+    fn keeps_running(&self) -> bool { self.keep_running }
     fn keeps_loop(&self) -> bool { self.keeps_loop }
     fn closing_ends_app(&mut self) { self.ends_app = true; }
     fn close_after_quit_consent(&mut self, event_loop: &ActiveEventLoop) {
@@ -301,8 +303,23 @@ impl AnyHost for Host {
     fn reopen_hook(&mut self, event_loop: &ActiveEventLoop, has_visible_windows: bool) -> bool {
         self.in_turn(|h| h.reopen_hook_in_turn(event_loop, has_visible_windows))
     }
-    fn has_power_hook(&self) -> bool { !self.life.finished() && self.app.has_power() }
-    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::app::shell_hooks::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
+    fn has_power_hook(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        if self.explicit_hold() && self.life.shown() { return true; }
+        !self.life.finished() && self.app.has_power()
+    }
+    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::app::shell_hooks::PowerEvent) {
+        self.in_turn(|h| {
+            #[cfg(target_os = "windows")]
+            if matches!(event, crate::app::shell_hooks::PowerEvent::WillSleep) && h.explicit_hold() {
+                h.cancel_held();
+                if h.win.as_ref().is_some_and(|w| w.native.held.preparing()) {
+                    h.held_request(crate::window::held::Request::retire());
+                }
+            }
+            h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event));
+        })
+    }
     fn has_clipboard_change_hook(&self) -> bool { !self.life.finished() && self.app.has_clipboard_change() }
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
     fn wants_display_watch(&self) -> bool {

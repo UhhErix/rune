@@ -217,6 +217,8 @@ impl Host {
                     }
                 }
             }
+            #[cfg(target_os = "windows")]
+            WakeEvent::Held(_, request) => self.dispatch_held(event_loop,request),
             WakeEvent::Window(_, request) => {
                 self.window_request(event_loop, request);
                 self.shell(event_loop);

@@ -49,6 +49,7 @@ pub fn wrap_send_window_pointer(
 
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct WindowOptionsExtra {
+    #[doc(hidden)] pub held: Option<Box<crate::HeldWindowOptions>>,
     #[doc(hidden)] pub native: Option<MacWindowOptions>,
     #[doc(hidden)] pub windows: Option<WindowsWindowOptions>,
     #[doc(hidden)] pub linux: Option<LinuxWindowOptions>,
@@ -217,7 +218,7 @@ impl WindowOptions {
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
         let rest_after = extra.rest_after.take();
         tr.merge_from(std::mem::take(&mut extra.transient));
-        if !extra.inspect_deny_input && !extra.whole_frames && extra.on_window_pointer.is_none() { self.extra = None; }
+        if !extra.inspect_deny_input && !extra.whole_frames && extra.on_window_pointer.is_none() && extra.held.is_none() { self.extra = None; }
         rest_after
     }
 

@@ -199,6 +199,8 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn terminate_in_turn(&mut self) {
+        #[cfg(target_os = "windows")]
+        self.cancel_held();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
         self.native_handle.mark_closed(None);
@@ -224,6 +226,8 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn quit_hook_in_turn(&mut self) {
+        #[cfg(target_os = "windows")]
+        self.cancel_held();
         let redraw = quit_hook_core(&mut *self.app, &mut self.clipboard, self.life);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.flush_wayland_external_links(None);
@@ -554,7 +558,10 @@ impl Host {
 /// When a Windows window polls DXGI `GetFrameStatistics` for an in-flight `on_frame_presented` frame.
 #[doc(hidden)] pub fn dxgi_present_deadline(win: Option<&Win>, has_pending: bool) -> Option<Instant> {
     #[cfg(target_os = "windows")]
-    return has_pending.then(|| win.and_then(|w| w.native.dxgi_present.next_deadline())).flatten();
+    return win.and_then(|w| {
+        let next = (has_pending || w.native.held.has_drawables()).then(|| w.native.dxgi_present.next_deadline()).flatten();
+        next.into_iter().chain(w.native.held.deadline()).min()
+    });
     #[cfg(not(target_os = "windows"))]
     { let _ = (win, has_pending); None }
 }

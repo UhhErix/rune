@@ -166,6 +166,13 @@ pub trait Compositor<S: 'static>: 'static {
     /// otherwise keep the default `true`.
     fn draws_own(&self) -> bool { true }
 
+    /// Allows native windows to skip rendering when the frame is unchanged.
+    /// Return true only if output depends solely on the instances, marks, effect
+    /// slots (including data), surface size, scale and captured backdrop. No clock,
+    /// hidden state or required per-frame side effects. Sampled at installation.
+    /// Animation and explicit compositor redraw requests still force a draw.
+    fn stable_when_unchanged(&self) -> bool { false }
+
     /// Opts in to partial frames: a frame where only small regions change redraws only them into
     /// the frame the window keeps, and on Windows presents only them, as a window without a
     /// compositor does. False by default: every frame draws the whole window.

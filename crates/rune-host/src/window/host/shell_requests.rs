@@ -105,6 +105,8 @@ impl Host {
     /// borderless window, a macOS borderless window, and a window without a minimize button
     /// ignore it.
     #[doc(hidden)] pub fn minimize(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.explicit_hold() { return; }
         let Some(w) = self.win.as_mut().filter(|_| self.life.shown()) else { return minimize_ignored("a hidden window") };
         let is_panel = w.is_panel() || self.macos_window.launcher;
         let has_minimize_button = w.window.enabled_buttons().contains(winit::window::WindowButtons::MINIMIZE);

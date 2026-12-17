@@ -71,6 +71,10 @@ use exit::{prepare_fast_exit_wayland_with, run_display_close};
             live_main_hosts += 1;
         }
     }
+    #[cfg(target_os = "windows")]
+    crate::quit::win32_session::sync_keep_running(
+        hosts.iter().flatten().any(|h| !h.finished() && h.keeps_running())
+    );
     crate::quit::sync_hooks(has_request, has_cleanup, live_main_hosts);
     winit::platform::macos::set_quit_key_interception(has_quit_key);
 }

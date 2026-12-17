@@ -87,6 +87,8 @@ use wall::WallWakeState;
     /// One-shot redraw requested by `Compositor::render` (`Frame::request_redraw`); cleared at
     /// the start of the follow-up compositor render so the window returns to idle automatically.
     compositor_redraw: bool,
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub compositor_generation: u64,
     /// One-shot latch set when `prepare_window_render` runs default-UI `prepare_ui` inside
     /// `FrameStage::Upload`, consumed once by `draw_default_ui` so quiet compositors skip
     /// duplicate uploads.
@@ -112,6 +114,8 @@ impl FrameState {
             poll_capped: false,
             visible_rows_followups: 0,
             compositor_redraw: false,
+            #[cfg(target_os = "windows")]
+            compositor_generation: 0,
             default_ui_prepared: DefaultUiPrepared::None,
             frame_seq: 0,
             public_frame_id: 0,
@@ -224,6 +228,8 @@ impl FrameState {
 
     #[inline]
     #[doc(hidden)] pub fn request_compositor_redraw(&mut self) {
+        #[cfg(target_os = "windows")]
+        { self.compositor_generation = self.compositor_generation.wrapping_add(1); }
         self.compositor_redraw = true;
     }
 

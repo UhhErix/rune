@@ -24,7 +24,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         el().key("img")
             .size(s.elem_size[0], s.elem_size[1])
             .pixels_fit(&s.pixels, s.fit)
-            .surface_anchor(s.place.anchor[0], s.place.anchor[1])
+            .surface_anchor_fraction(s.place.anchor[0], s.place.anchor[1])
             .surface_unscaled(s.place.unscaled)
             .on_pointer_move_any(move |p, _| sink.borrow_mut().push(p)),
     )

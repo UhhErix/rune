@@ -13,6 +13,8 @@ use super::*;
     App(usize),
     #[cfg(not(target_arch = "wasm32"))]
     Live(usize),
+    #[cfg(target_os = "windows")]
+    Held(usize, held::Request),
     Window(usize, WindowRequest),
     Focus(usize),
     #[cfg(not(target_arch = "wasm32"))]
@@ -302,6 +304,9 @@ use super::*;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn stop_pacing(&mut self) {}
+    /// True for hosts retained by App::keep_running after their window closes.
+    #[cfg(target_os = "windows")]
+    fn keeps_running(&self) -> bool { false }
     /// False for hosts that must not keep the loop running alone (overlays).
     fn keeps_loop(&self) -> bool { true }
     /// An app window's key; overlays have none.

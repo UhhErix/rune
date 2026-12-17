@@ -84,6 +84,8 @@ pub enum Attention {
 
 #[derive(Default)]
 #[doc(hidden)] pub struct NativeWindow {
+    #[cfg(target_os = "windows")]
+    pub(super) hold: super::held::Published,
     #[cfg(not(any(target_os = "ios", target_os = "android")))] #[doc(hidden)] pub window: Mutex<Weak<Window>>,
     #[doc(hidden)] pub number: AtomicU32,
     #[doc(hidden)] pub transient_outcome: std::sync::atomic::AtomicU8,
@@ -124,6 +126,8 @@ pub enum Attention {
     #[doc(hidden)] pub stats: Arc<Mutex<SurfaceStats>>,
     #[doc(hidden)] pub residency: frame::ResidencyCell,
     #[doc(hidden)] pub route: Mutex<Route>,
+    #[cfg(target_os = "windows")]
+    closed_sink: Mutex<Option<BoundSink>>,
     /// True once the window's host permanently finishes or fails to open; further requests drop.
     #[doc(hidden)] pub closed: AtomicBool,
     /// Why the window could not be opened or created, when known.
@@ -322,6 +326,32 @@ impl WindowHandle {
         matches!(&*crate::sync::lock_unpoisoned(&self.native.route), Route::Unbound { queued } if !queued.is_empty())
     }
 
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn remember_dispatcher(&self, proxy: &EventLoopProxy<WakeEvent>) {
+        *crate::sync::lock_unpoisoned(&self.native.closed_sink) = Some(BoundSink::EventLoop(proxy.clone()));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn send_held(&self, request: super::held::Request) {
+        let event = move |slot| WakeEvent::Held(slot, request);
+        let sink = {
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+            match &mut *route {
+                Route::Unbound { queued } => { queued.push(Box::new(event)); return; }
+                Route::Bound { proxy, slot, .. } => Some((proxy.clone(), *slot)),
+                Route::Closed => crate::sync::lock_unpoisoned(&self.native.closed_sink)
+                    .clone().map(|proxy| (proxy, usize::MAX)),
+                Route::Callback { send, slot } => {
+                    let (send, slot) = (send.clone(), *slot);
+                    drop(route);
+                    send(event(slot));
+                    return;
+                }
+            }
+        };
+        if let Some((proxy, slot)) = sink { proxy.send(event(slot)); }
+    }
+
     #[doc(hidden)] pub fn send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         enum Dispatch { Bound(BoundSink, usize), Callback(Arc<dyn Fn(WakeEvent) + Send + Sync>, usize) }
@@ -392,7 +422,10 @@ impl WindowHandle {
         self.native.panel.store(false, Ordering::Release);
         self.native.minimized.store(MINIMIZED_UNKNOWN, Ordering::Release);
         #[cfg(target_os = "windows")]
-        self.native.hwnd.store(0, Ordering::Release);
+        {
+            self.native.hwnd.store(0, Ordering::Release);
+            self.native.hold.set(false, false);
+        }
     }
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn set_win32_hwnd(&self, window: &Window) {
@@ -453,7 +486,13 @@ impl WindowHandle {
         self.native.ready.store(false, Ordering::Release);
         self.clear_minimized_state();
         self.native.closed.store(true, Ordering::Release);
-        let dropped = std::mem::replace(&mut *crate::sync::lock_unpoisoned(&self.native.route), Route::Closed);
+        let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+        #[cfg(target_os = "windows")]
+        if let Route::Bound { proxy: BoundSink::EventLoop(proxy), .. } = &*route {
+            *crate::sync::lock_unpoisoned(&self.native.closed_sink) = Some(BoundSink::EventLoop(proxy.clone()));
+        }
+        let dropped = std::mem::replace(&mut *route, Route::Closed);
+        drop(route);
         drop(dropped);
     }
     pub fn key(&self) -> &str { &self.key }
@@ -651,6 +690,8 @@ impl WindowHandle {
     /// Supported on macOS (`NSWindow.alphaValue` + `ignoresMouseEvents`) and Windows
     /// (`DWMWA_CLOAK` + `WS_EX_TRANSPARENT`). Returns `false` elsewhere or when closed/hidden.
     pub fn set_concealed(&self, concealed: bool) -> bool {
+        #[cfg(target_os = "windows")]
+        if self.native.hold.active() { return false; }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let Ok(window) = self.window() else { return false };

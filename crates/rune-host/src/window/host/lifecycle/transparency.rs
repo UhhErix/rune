@@ -307,6 +307,8 @@ impl Host {
         transparent: bool,
     ) {
         self.backdrop_wants_transparent = false;
+        #[cfg(target_os = "windows")]
+        if self.defer_held_transparency(event_loop,transparent) { return; }
         if self.life.finished() || self.poll_gpu_loss() {
             return;
         }
@@ -504,6 +506,8 @@ impl Host {
     /// app state, and in-view keyboard focus intact. Fires `on_window_released` once; never runs
     /// `on_close`.
     #[doc(hidden)] pub fn teardown_native_window_keeping_gpu(&mut self, was_shown: bool) {
+        #[cfg(target_os = "windows")]
+        self.cancel_held();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();

@@ -291,8 +291,10 @@ impl Host {
 
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn poll_dxgi_present(&mut self) {
+        self.expire_held();
+        let held = self.win.as_ref().is_some_and(|w| w.native.held.has_drawables());
         let has_retained = self.app.rt().has_pending_present_confirmations();
-        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() && !has_retained {
+        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() && !has_retained && !held {
             if let Some(w) = self.win.as_mut() { w.native.dxgi_present.clear_waiting(); }
             return;
         }
@@ -302,9 +304,20 @@ impl Host {
         }
         let Some(w) = self.win.as_mut() else { return };
         let Some(surface) = w.surface.as_ref() else { return };
+        w.native.held.drawables(&mut retained_drawables);
         let hz = super::draw::display_hz(w);
         let mut after_comps = Vec::new();
         let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, &retained_drawables, crate::time::now(), hz, &mut after_comps);
+        if held {
+            if stopped {self.held_feedback(crate::window::win32::present_time::Feedback::Unavailable);}
+            else {
+                for &(seq,_) in &after_comps {
+                    if let Some(w)=self.win.as_ref() {
+                        self.held_feedback(w.native.dxgi_present.feedback(seq));
+                    }
+                }
+            }
+        }
         let outcomes: Vec<_> = after_comps.into_iter().map(|(seq, at)| (seq, PresentedOutcome::Presented(at))).collect();
         self.apply_drawable_after_presented(&outcomes);
         if stopped { self.resolve_dxgi_after_presented_without_clock(); }

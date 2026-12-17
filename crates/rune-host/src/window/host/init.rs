@@ -512,6 +512,14 @@ impl Host {
             keeps_loop,
             incoming,
         } = init;
+        #[cfg(target_os = "windows")]
+        let options = {
+            let mut options = options;
+            if let Some(held) = options.extra.as_mut().and_then(|e| e.held.as_deref_mut()) {
+                held.placement = held.placement.or(initial_placement);
+            }
+            options
+        };
         let titlebar = titlebar.filter(|_| !options.borderless);
         // `RUNE_OPEN_INACTIVE`: a tool's launch (an accessibility probe, a capture) leaves the user's
         // focus and keyboard where they are, as `App::open_inactive` does.
@@ -560,6 +568,7 @@ impl Host {
             frame_presented.set_source(log.clone());
         }
         let has_comp = app.has_compositor();
+        let stable = app.stable_when_unchanged();
         let meter = SurfaceMeter::new(native_handle.key(), native_handle.native.stats.clone());
         // One window replays: the one `--window` names, else the first window the app opens.
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
@@ -589,6 +598,7 @@ impl Host {
             rt.set_os_drag(rune_transfer::drag_out::supported(wayland));
             rt.transparent = options.transparent;
             rt.track_marks = has_comp;
+            rt.paint.install_compositor(stable);
             rt.wall_start = Some(crate::time::now());
             rt.host.open_urls_natively = interactive;
             if interactive {

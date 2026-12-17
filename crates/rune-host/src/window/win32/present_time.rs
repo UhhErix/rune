@@ -292,6 +292,11 @@ impl DxgiStatsSeam for SwapChainSeam<'_> {
     StopWaiting,
 }
 
+/// Strict presentation evidence. A missing timestamp alone says nothing about
+/// discard: compare the unwrapped count with the actual DXGI sample.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[doc(hidden)] pub enum Feedback { Confirmed(u64), Discarded(u64), Unavailable }
+
 /// Per-window DXGI presentation timestamp tracker owned by Windows `Win::native`.
 #[derive(Default)]
 #[doc(hidden)] pub struct DxgiPresentTracker {
@@ -514,6 +519,18 @@ impl DxgiPresentTracker {
                 return None;
             }
             last_u64.checked_add(u64::from(ahead))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_feedback(&self,seq:u64,discard:bool)->Feedback {
+        Self { last_stats_count: Some(seq + u64::from(discard)), ..Default::default() }.feedback(seq)
+    }
+    #[doc(hidden)] pub fn feedback(&self, seq: u64) -> Feedback {
+        match self.last_stats_count {
+            Some(actual) if actual == seq => Feedback::Confirmed(seq),
+            Some(actual) if actual > seq => Feedback::Discarded(seq),
+            _ => Feedback::Unavailable,
         }
     }
 

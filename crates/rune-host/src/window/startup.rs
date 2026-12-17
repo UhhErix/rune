@@ -269,7 +269,13 @@ impl Windows {
     #[cfg(not(target_os = "macos"))]
     #[inline(always)]
     #[doc(hidden)] pub fn guard(&mut self, _event_loop: &ActiveEventLoop, f: impl FnOnce(&mut Self)) {
+        #[cfg(not(target_os = "windows"))]
         f(self);
+        #[cfg(target_os = "windows")]
+        crate::quit::win32_session::guarded(self, f, |this, ending| {
+            this.quit(_event_loop, ending, ending);
+            this.cleanup(_event_loop);
+        });
     }
     /// Drains and rejects any queued window/shared-window opens while exiting or running quit
     /// cleanup so handles returned during teardown (such as `on_close` calling both
@@ -347,6 +353,12 @@ impl Windows {
                 let (spec, is_opened_root) = entry;
                 #[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "json"), test, feature = "test-hooks")))]
                 let spec = entry;
+                // Rejection precedes host binding. Keep a completion route even
+                // when no slot will ever belong to this handle.
+                #[cfg(target_os = "windows")]
+                if let Some(handle) = spec.rejection_handle() {
+                    handle.remember_dispatcher(&self.proxy);
+                }
                 let Some(spec) = admit_open_spec(&self.hosts, spec, |h| h.finished(), |h| h.key()) else {
                     continue;
                 };

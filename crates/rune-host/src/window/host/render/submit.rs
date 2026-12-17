@@ -29,6 +29,8 @@ use super::*;
     // Unpack so `frame` (the live `wgpu::SurfaceTexture`) can always be dropped BEFORE any
     // terminal surface/GPU teardown runs (`note_frame_texture_released`).
     let PreparedWindowFrame {
+        #[cfg(target_os = "windows")]
+        held_stamp,
         frame,
         view,
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -327,7 +329,8 @@ use super::*;
         l.native.compositor_pace.note_presented(crate::time::now());
     }
     #[cfg(target_os = "windows")]
-    if (host.frame_presented.wanted()
+    if (l.native.held.preparing()
+        || host.frame_presented.wanted()
         || host.app.rt().has_pending_after_presented()
         || host.app.rt().wants_present_feedback())
         && !gpu.is_lost()
@@ -402,7 +405,11 @@ use super::*;
     if !FrameMove::moving(&host.frame_move) {
         l.present_with_transaction(false);
     }
-    if !l.first_frame.ready() && !waits && l.first_frame.deadline().is_none() {
+    #[cfg(target_os = "windows")]
+    let asynchronous = l.native.held.preparing();
+    #[cfg(not(target_os = "windows"))]
+    let asynchronous = false;
+    if !l.first_frame.ready() && (asynchronous || (!waits && l.first_frame.deadline().is_none())) {
         if !gpu.is_lost() {
             l.first_frame.gpu_done();
             gpu.queue
@@ -515,6 +522,8 @@ use super::*;
     );
     #[cfg(not(feature = "frame-profile"))]
     let _ = (looped, info);
+    #[cfg(target_os = "windows")]
+    host.track_held_present(present_ok, *drawable, held_stamp);
     #[cfg(target_os = "windows")]
     if let Some(completed) = drag_exit_completed {
         host.finish_resize_sync_exit_frame(completed);

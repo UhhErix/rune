@@ -15,7 +15,7 @@ use super::{
 };
 
 fn caption() -> Caption {
-    Caption { height: 36.0, state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: false, layout: None, edges: crate::titlebar::linux::Sides::NONE, system_bar: false, csd_radius: 0.0 }
+    Caption { height: 36.0, style: crate::CaptionStyle::new(), state: CaptionState::Idle, maximized: false, minimizable: true, maximizable: true, hidden: false, mirrored: false, layout: None, edges: crate::titlebar::linux::Sides::NONE, system_bar: false, csd_radius: 0.0 }
 }
 
 /// An 800 px wide restored window at 96 dpi with an 8 px top resize edge, the point in client pixels.
@@ -587,6 +587,7 @@ mod live_hwnd_tests {
             let state = Rc::new(State {
                 height: Cell::new(36.0),
                 controls: Cell::new(true),
+                style: Cell::new(crate::CaptionStyle::new()),
                 caption: Cell::new(CaptionState::Idle),
                 dpi_rect: Cell::new(None),
                 drag_hits: RefCell::new(Vec::new()),

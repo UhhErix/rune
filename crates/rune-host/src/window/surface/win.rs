@@ -692,7 +692,7 @@ impl Win {
         #[cfg(target_os = "windows")]
         let changing = full_screen != self.is_full_screen();
         #[cfg(target_os = "windows")]
-        if changing {
+        if changing && !self.native.held.active() {
             // Cloak with DWM transitions disabled until the resized frame lands so DWM never
             // composes the classic frame, a transition ghost, or a stale-size swap chain.
             self.native

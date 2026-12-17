@@ -84,6 +84,22 @@ impl Host {
         crate::marks::mark("window.create");
         let built = self.shown && self.build_for_show();
         let plan = self.window_plan(event_loop, token, focus);
+        #[cfg(target_os = "windows")]
+        let held = self.options.extra.as_ref().and_then(|e| e.held.as_deref()).copied();
+        #[cfg(target_os = "windows")]
+        let plan = if let Some(options) = held {
+            let mut plan = plan;
+            plan.visible = true;
+            plan.focus = false;
+            plan.center_on_create &= options.placement.is_none();
+            if let Some(p) = options.placement {
+                let (pos, size) = p.restore.unwrap_or((p.position, p.content_size));
+                plan.attrs = plan.attrs.with_position(winit::dpi::PhysicalPosition::new(pos.0, pos.1))
+                    .with_inner_size(winit::dpi::PhysicalSize::new(size.0, size.1));
+                plan.open_as = crate::windows::OpenAs::Normal.maximized(p.maximized).full_screen(p.full_screen);
+            }
+            plan
+        } else { plan };
         let attrs = plan.attrs;
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         let window_level = attrs.window_level;
@@ -182,9 +198,13 @@ impl Host {
         let cloak = crate::platform::win32::Cloak::default();
         // Its first frame on the CPU renderer, painted before it shows (`cpu_frame`).
         #[cfg(target_os = "windows")]
-        let cpu_first = cfg!(feature = "cpu-boot") && visible && !launcher && !self.is_terminal_gpu_policy() && cpu_frame::opens_on_cpu(self);
+        let cpu_first = cfg!(feature = "cpu-boot") && held.is_none() && visible && !launcher && !self.is_terminal_gpu_policy() && cpu_frame::opens_on_cpu(self);
         #[cfg(target_os = "windows")]
-        if visible && !cpu_first {
+        let held_state = if let Some(options) = held {
+            crate::window::held::create(&window, options, open_as, self.windows_window.skip_taskbar).map_err(|e| e.to_string())?
+        } else { Default::default() };
+        #[cfg(target_os = "windows")]
+        if held.is_none() && visible && !cpu_first {
             // Unfocused (`App::open_inactive` or `WindowsWindowOptions::no_activate`), it never activates.
             let until = crate::time::now() + win::READY_FALLBACK;
             if open_as.full_screens() { cloak.hold_fullscreen(&window, until, focus); } else if self.recreating_for_transparency { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
@@ -522,7 +542,10 @@ impl Host {
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = Arc::downgrade(&window);
         self.native_handle.set_shown(visible);
         #[cfg(target_os = "windows")]
-        self.native_handle.set_win32_hwnd(&window);
+        {
+            self.native_handle.native.hold.set(held.is_some(), false);
+            self.native_handle.set_win32_hwnd(&window);
+        }
         #[cfg(target_os = "macos")]
         let miniaturize_observer = self
             .native_handle
@@ -668,6 +691,7 @@ impl Host {
             );
             Native {
                 cloak,
+                held: held_state,
                 frame,
                 compositor_pace,
                 slot,
@@ -764,6 +788,10 @@ impl Host {
         self.sync_subpixel_order();
         self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.sync_window_opacity_on_create();
+        #[cfg(target_os = "windows")]
+        if let Some(extra) = self.options.extra.as_mut() { extra.held = None; }
+        #[cfg(target_os = "windows")]
+        if held.is_some_and(|o| o.placement.is_some()) { self.placement = None; }
         self.apply_placement(event_loop);
         #[cfg(target_os = "macos")]
         if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }

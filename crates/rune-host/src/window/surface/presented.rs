@@ -131,7 +131,7 @@ fn same_element_shader(
         && !rt.keys_queued()
         && !rt.drag_ends_pending()
         && !rt.has_active_pointer_interaction()
-        && !rt.paint.has_compositor_markers()
+        && !rt.paint.volatile_markers()
         && !rt.live_pending()
         && !rt.text.async_fallbacks_ready()
         && rt.host.window_frame.is_none()
@@ -247,6 +247,10 @@ impl NativeViewStamp {
     #[doc(hidden)] pub layer_drop_shadows: Vec<crate::render::LayerDropShadowDraw>,
     #[doc(hidden)] pub backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     #[doc(hidden)] pub effect_backdrops: Vec<crate::render::EffectBackdropDraw>,
+    /// `El::mark`s of a stable compositor's frame (`Compositor::stable_when_unchanged`).
+    #[doc(hidden)] pub marks: Vec<u32>,
+    /// The image pages this frame drew from: index, page id and content generation.
+    #[doc(hidden)] pub image_pages: Vec<(usize, u64, u64)>,
     #[doc(hidden)] pub meta: PresentedMeta,
 }
 
@@ -266,6 +270,10 @@ impl NativeViewStamp {
     #[doc(hidden)] pub transparent: bool,
     #[doc(hidden)] pub composed: bool,
     #[doc(hidden)] pub has_compositor_markers: bool,
+    stable_compositor: u64,
+    // Instances only encode page and UV. Adoption can change the texture
+    // behind them and drain all upload damage before the next comparison.
+    image_layout: u64,
     atlas_rasterized: u64,
     atlas_resets: u64,
     outlines_gen: u64,
@@ -292,8 +300,10 @@ impl PresentedMeta {
             scale: rt.env.scale,
             window_scale: rt.window_scale(),
             transparent: rt.transparent,
-            composed,
+            composed: composed && rt.paint.stable_compositor == 0,
+            stable_compositor: rt.paint.stable_compositor,
             has_compositor_markers: rt.paint.has_compositor_markers(),
+            image_layout: rt.images.layout_gen(),
             atlas_rasterized: rt.text.atlas.rasterized(),
             atlas_resets: rt.text.atlas.resets(),
             outlines_gen: rt.text.atlas.outlines.generation(),
@@ -365,6 +375,7 @@ impl Presented {
 
     #[inline]
     fn clear_stamps(&mut self) {
+        self.marks.clear();
         #[cfg(feature = "native-surface")]
         self.surfaces.clear();
         self.materials.clear();
@@ -376,6 +387,7 @@ impl Presented {
         self.layer_drop_shadows.clear();
         self.backdrop_filters.clear();
         self.effect_backdrops.clear();
+        self.image_pages.clear();
     }
 
     /// Whether this snapshot is valid, uncomposed, and matches the live surface's swap-chain
@@ -385,7 +397,7 @@ impl Presented {
     #[doc(hidden)] pub fn matches_surface(&self, surface: PresentedSurface) -> bool {
         self.valid
             && !self.meta.composed
-            && !self.meta.has_compositor_markers
+            && (!self.meta.has_compositor_markers || self.meta.stable_compositor != 0)
             && self.meta.swap == surface.swap
             && self.meta.has_alpha == surface.has_alpha
             && self.meta.corners_bits == canon_f32_bits(surface.corners)
@@ -631,15 +643,37 @@ impl Presented {
             layer_drop_shadows: Vec::new(),
             backdrop_filters: Vec::new(),
             effect_backdrops: Vec::new(),
+            marks: Vec::new(),
+            image_pages: Vec::new(),
             meta,
         });
         p.valid = resting;
         p.shown = true;
         p.clear_stamps();
-        if composed {
+        // EffectSlot::data is packed into Instance::uv and covered by digest_for.
+        // El::mark is a separate, parallel stream.
+        if meta.stable_compositor != 0 {
+            p.marks.extend_from_slice(&rt.marks);
+        }
+        if meta.composed {
             (p.instances_len, p.instances_digest, p.visible_snapshot) = (0, [0; 2], None);
             p.digest_cache.set(None);
         } else {
+            // Match the renderer's page binding. Reuse capacity and store only
+            // one stamp per page, regardless of how many quads sample it.
+            if !rt.images.pages.is_empty() {
+                for i in &rt.instances {
+                    if i.kind() == Some(crate::render::Kind::Image) {
+                        let index = i.params[0] as usize;
+                        if p.image_pages.last().is_some_and(|s| s.0 == index) { continue; }
+                        let stamp = rt.images.pages.get(index)
+                            .map_or((index, 0, 0), |page| (index, page.page_id(), page.content_gen()));
+                        p.image_pages.push(stamp);
+                    }
+                }
+                p.image_pages.sort_unstable();
+                p.image_pages.dedup();
+            }
             p.instances_len = rt.instances.len();
             p.instances_digest = p.digest_for(rt);
             p.visible_snapshot = visible_instances_digest(&rt.instances, config.width, config.height);
@@ -819,7 +853,10 @@ impl Presented {
             && atlas.pages.iter().all(|p| p.dirty.is_none())
             && !atlas.has_pending_fills();
         let stamps_ok = self.shown
-            && !self.meta.composed && !self.meta.has_compositor_markers && !rt.paint.has_compositor_markers()
+            && !self.meta.composed
+            && (!self.meta.has_compositor_markers || self.meta.stable_compositor != 0)
+            && !rt.paint.volatile_markers()
+            && (self.meta.stable_compositor == 0 || self.marks == rt.marks)
             && self.meta == PresentedMeta::sample(rt, config, surface, false)
             && !rt.paint.shader_clocks_active() && !rt.paint.videos_active() && !rt.paint.animated_icons()
             && self.materials.as_slice() == rt.system_materials()
@@ -843,6 +880,11 @@ impl Presented {
             && rt.images.all_shown_current();
         if !stamps_ok { return false; }
         let exact = rt.images.pages.iter().all(|p| p.dirty.is_none())
+            && self.image_pages.iter().all(|&(index, id, generation)| {
+                id != 0 && rt.images.pages.get(index).is_some_and(|page| {
+                    page.dirty.is_none() && page.page_id() == id && page.content_gen() == generation
+                })
+            })
             && self.instances_len == rt.instances.len()
             && self.instances_digest == self.digest_for(rt);
         if exact { return true; }

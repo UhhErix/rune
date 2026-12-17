@@ -52,6 +52,8 @@ fn push_opened(opened: AnyWindowSpec) {
 pub struct AnyWindowSpec(Box<dyn ErasedWindow>);
 
 impl AnyWindowSpec {
+    #[cfg(target_os = "windows")]
+    pub(crate) fn rejection_handle(&self) -> Option<&crate::WindowHandle> { self.0.rejection_handle() }
     pub fn key(&self) -> &str { self.0.key() }
 
     /// Rejects this unstarted window spec (for example due to an empty or duplicate key),
@@ -177,6 +179,8 @@ trait ErasedWindow {
     fn key(&self) -> &str;
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn reject(self: Box<Self>, reason: String);
+    #[cfg(target_os = "windows")]
+    fn rejection_handle(&self) -> Option<&crate::WindowHandle> { None }
     fn is_shared(&self) -> bool { false }
     fn is_overlay(&self) -> bool { false }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>>;
@@ -298,6 +302,8 @@ fn reject_shared_web_in_canvas(handle: &crate::WindowHandle) -> String {
 }
 
 impl<S: 'static> ErasedWindow for Erased<S> {
+    #[cfg(target_os = "windows")]
+    fn rejection_handle(&self) -> Option<&crate::WindowHandle> { self.handle.as_ref() }
     fn key(&self) -> &str { &self.spec.key }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn reject(self: Box<Self>, reason: String) {
@@ -381,6 +387,8 @@ struct ErasedShared<S: 'static> {
 }
 
 impl<S: 'static> ErasedWindow for ErasedShared<S> {
+    #[cfg(target_os = "windows")]
+    fn rejection_handle(&self) -> Option<&crate::WindowHandle> { Some(&self.handle) }
     fn key(&self) -> &str { &self.spec.key }
     #[cfg(not(target_arch = "wasm32"))]
     fn opens_at_launch(&self) -> bool { self.spec.options.visible }

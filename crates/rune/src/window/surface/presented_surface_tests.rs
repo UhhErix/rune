@@ -913,3 +913,78 @@ fn presented_settle_invalidates_when_surface_frame_pushed_between_latch_and_sett
             .unchanged_surface(rt.core(), &cfg, ps, false, None)
     );
 }
+
+#[test]
+fn ordinary_frame_only_redraws_for_an_image_page_it_samples() {
+    let visible = crate::Pixels::from_rgba(16, 16, [255, 0, 0, 255].repeat(256));
+    let other = crate::Pixels::from_rgba(2048, 16, [0, 0, 255, 255].repeat(32768));
+    let mut rt = Runtime::new(
+        visible.clone(),
+        |p, _| el().size(16., 16.).pixels(p),
+        (400., 200.),
+        Env::new(true, 1.),
+    );
+    rt.set_live_visible(true);
+    rt.frame(0.);
+    let cfg = config();
+    let drain = |rt: &mut Runtime<crate::Pixels>| {
+        for i in 0..rt.core().images.pages.len() {
+            rt.core_mut()
+                .images
+                .drain_page_uploads(i, false, |_, _, _, _, _| {});
+        }
+    };
+    let shown = rt
+        .core()
+        .instances
+        .iter()
+        .find(|i| i.kind() == Some(crate::render::Kind::Image))
+        .unwrap()
+        .params[0] as usize;
+    let other_page = rt
+        .core_mut()
+        .images
+        .place(&other, [2048., 16.])
+        .unwrap()
+        .page;
+    assert_ne!(shown, other_page);
+    drain(&mut rt);
+    let mut snapshot = None;
+    Presented::record(&mut snapshot, &rt, &cfg, false);
+    let mut redraws = 0;
+    let mut wake = |rt: &Runtime<crate::Pixels>| {
+        if !snapshot.as_ref().unwrap().same(rt, &cfg) {
+            redraws += 1;
+            Presented::record(&mut snapshot, rt, &cfg, false);
+        }
+        redraws
+    };
+    assert_eq!(wake(&rt), 0);
+    other.set(2048, 16, [255, 255, 0, 255].repeat(32768));
+    assert_eq!(
+        rt.core_mut()
+            .images
+            .place(&other, [2048., 16.])
+            .unwrap()
+            .page,
+        other_page
+    );
+    drain(&mut rt);
+    assert_eq!(wake(&rt), 0, "unrelated page caused an ordinary redraw");
+    let before = bytemuck::cast_slice::<_, u8>(&rt.core().instances).to_vec();
+    visible.set(16, 16, [0, 255, 0, 255].repeat(256));
+    assert_eq!(
+        rt.core_mut()
+            .images
+            .place(&visible, [16., 16.])
+            .unwrap()
+            .page,
+        shown
+    );
+    drain(&mut rt);
+    assert_eq!(before, bytemuck::cast_slice::<_, u8>(&rt.core().instances));
+    assert_eq!(wake(&rt), 1, "sampled page replacement stayed stale");
+    for _ in 0..200 {
+        assert_eq!(wake(&rt), 1);
+    }
+}

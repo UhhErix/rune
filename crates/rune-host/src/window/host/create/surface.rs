@@ -139,6 +139,8 @@ impl Host {
         #[cfg(target_os = "macos")]
         self.revoke_metal_pose_lease();
         self.assert_no_live_frame_texture();
+        #[cfg(target_os = "windows")]
+        self.fail_held(crate::RevealError::Presentation);
         if self.is_terminal_gpu_policy() {
             return Err(ReattachError::other("terminal GPU loss policy refuses device replacement"));
         }

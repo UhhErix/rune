@@ -47,6 +47,7 @@ crate::link::link!("user32.dll" "system" {
     pub fn GetMessageExtraInfo() -> crate::Win32::Foundation::LPARAM;
     pub fn GetMessageW(lpmsg: *mut MSG, hwnd: crate::Win32::Foundation::HWND, wmsgfiltermin: u32, wmsgfiltermax: u32) -> crate::core::BOOL;
     pub fn GetParent(hwnd: crate::Win32::Foundation::HWND) -> crate::Win32::Foundation::HWND;
+    pub fn GetPropA(hwnd: crate::Win32::Foundation::HWND, lpstring: crate::core::PCSTR) -> crate::Win32::Foundation::HANDLE;
     pub fn GetSubMenu(hmenu: HMENU, npos: i32) -> HMENU;
     pub fn GetSystemMenu(hwnd: crate::Win32::Foundation::HWND, brevert: crate::core::BOOL) -> HMENU;
     pub fn GetSystemMetrics(nindex: SYSTEM_METRICS_INDEX) -> i32;
@@ -82,6 +83,7 @@ crate::link::link!("user32.dll" "system" {
     pub fn RegisterClassW(lpwndclass: *const WNDCLASSW) -> u16;
     pub fn RegisterWindowMessageA(lpstring: crate::core::PCSTR) -> u32;
     pub fn RegisterWindowMessageW(lpstring: crate::core::PCWSTR) -> u32;
+    pub fn RemovePropA(hwnd: crate::Win32::Foundation::HWND, lpstring: crate::core::PCSTR) -> crate::Win32::Foundation::HANDLE;
     pub fn SendMessageW(hwnd: crate::Win32::Foundation::HWND, msg: u32, wparam: crate::Win32::Foundation::WPARAM, lparam: crate::Win32::Foundation::LPARAM) -> crate::Win32::Foundation::LRESULT;
     pub fn SetCursor(hcursor: HCURSOR) -> HCURSOR;
     pub fn SetCursorPos(x: i32, y: i32) -> crate::core::BOOL;
@@ -90,6 +92,7 @@ crate::link::link!("user32.dll" "system" {
     pub fn SetMenu(hwnd: crate::Win32::Foundation::HWND, hmenu: HMENU) -> crate::core::BOOL;
     pub fn SetMenuDefaultItem(hmenu: HMENU, uitem: u32, fbypos: u32) -> crate::core::BOOL;
     pub fn SetParent(hwndchild: crate::Win32::Foundation::HWND, hwndnewparent: crate::Win32::Foundation::HWND) -> crate::Win32::Foundation::HWND;
+    pub fn SetPropA(hwnd: crate::Win32::Foundation::HWND, lpstring: crate::core::PCSTR, hdata: crate::Win32::Foundation::HANDLE) -> crate::core::BOOL;
     pub fn SetTimer(hwnd: crate::Win32::Foundation::HWND, nidevent: usize, uelapse: u32, lptimerfunc: TIMERPROC) -> usize;
     pub fn SetWindowDisplayAffinity(hwnd: crate::Win32::Foundation::HWND, dwaffinity: WINDOW_DISPLAY_AFFINITY) -> crate::core::BOOL;
     #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec", target_arch = "x86_64"))]

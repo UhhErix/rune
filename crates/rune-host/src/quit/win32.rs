@@ -29,7 +29,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::win32_session::{SessionMessage, classify_message};
-use super::{Event, Hooks, Loop, QuitReason, State};
+use super::{Event, Hooks, QuitReason, State};
 
 /// How long the window runs the loop for the hooks before it answers anyway: Windows shows
 /// that the app is preventing shutdown after five seconds.
@@ -77,6 +77,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
         }
         SessionMessage::Cancel => {
             // Another app refused, or the user cancelled: the app runs on.
+            super::win32_session::cancel_session();
             super::send(Event::Cancel);
             0
         }
@@ -91,17 +92,19 @@ fn answer(ending: bool, reason: QuitReason) {
     super::on_os_session_end_off_ffi();
     // The loop carries out the effects when the quit reaches it.
     let _ = super::send(Event::Start { ending, after: super::After::Exit, reason });
-    let sent = DELIVER.with(|d| d.try_borrow().ok().and_then(|d| d.as_ref().map(|d| d(ending)))).unwrap_or(false);
+    let sent = super::win32_session::dispatch(ending, |ending| {
+        DELIVER.with(|d| d.try_borrow().ok().and_then(|d| d.as_ref().map(|d| d(ending)))).unwrap_or(false)
+    });
     match super::loop_state() {
-        Loop::Handling => {
-            // SAFETY: ends whatever menu this thread tracks; nothing when none does.
+        super::Loop::Handling => {
+            // SAFETY: end the current thread's modal menu, if any.
             unsafe { EndMenu() };
-            if ending && !answered(ending) {
+            if sent && ending && !answered(ending) {
                 eprintln!("rune: the session ended inside a loop handler, before the windows' App::on_quit ran");
             }
         }
-        Loop::Idle if sent => run_loop(ending),
-        Loop::Idle => {}
+        super::Loop::Idle if sent => run_loop(ending),
+        super::Loop::Idle => {}
     }
 }
 

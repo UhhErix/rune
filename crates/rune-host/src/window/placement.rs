@@ -228,7 +228,7 @@ impl<S: 'static> crate::App<S> {
     /// compositor-owned). When no connected display shows a grabbable portion of the saved frame's
     /// top strip (for example after unplugging a monitor), the saved position is dropped so the
     /// window opens where a new window would while keeping the saved size. Restores `maximized`
-    /// and `full_screen` state; `minimized` is ignored so the window opens visible.
+    /// and `full_screen` state; `minimized` is restored only for a held Windows window.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, WindowPlacement, el};

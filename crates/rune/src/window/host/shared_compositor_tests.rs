@@ -1,6 +1,9 @@
 //! Deterministic unit, headless, and virtual-desktop tests for `SharedWindowSpec::compositor`
 //! and `compose::Frame::window_key` (Fixes #4903).
 
+#[path = "shared_compositor_tests/stable.rs"]
+mod stable;
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};

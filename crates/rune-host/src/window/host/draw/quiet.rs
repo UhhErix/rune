@@ -194,7 +194,7 @@ thread_local! {
     host_ready
         && frame_decision != crate::window::surface::FrameDecision::PoseOnly
         && !rt.has_active_scroll_coast()
-        && !rt.paint.has_compositor_markers()
+        && !rt.paint.volatile_markers()
         && rt.live_visible()
         && !rt.has_pending_input()
         && (!rt.stale() || virtual_fill_sole)
@@ -360,7 +360,7 @@ impl WindowFrame<'_> {
                         && l.swap_generation() != 0
                         && Presented::has_shown(&l.presented)
                         && !self.host.app.compositor_animating()
-                        && !self.host.app.compositor_draws_own()
+                        && !self.host.app.compositor_blocks_quiet()
                         && !window_frame_pending
                         && !frame_moving
                         && ((self.from_display_tick && self.may_skip_native_present(l))
@@ -563,8 +563,8 @@ impl WindowFrame<'_> {
         let rt = self.host.app.rt();
         self.state.looped.is_none()
             && !self.host.app.compositor_animating()
-            && !self.host.app.compositor_draws_own()
-            && !rt.paint.has_compositor_markers()
+            && !self.host.app.compositor_blocks_quiet()
+            && !rt.paint.volatile_markers()
             && !rt.has_uncomposited_retained_frame()
             && renderer.srgb_blend() == rt.srgb_blend()
             && !(self.host.wide_color_depth != rt.wide_color_depth()
@@ -603,7 +603,7 @@ impl WindowFrame<'_> {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.host.sync_wayland_drop();
         let now = self.state.now.unwrap_or_else(crate::time::now);
-        let (window_moving, composed, trace_frames) = (self.host.window_motion_moving(), self.host.app.compositor_draws_own(), self.host.has_trace_frames());
+        let (window_moving, composed, trace_frames) = (self.host.window_motion_moving(), self.host.app.compositor_blocks_quiet(), self.host.has_trace_frames());
         let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
         gpu_telemetry::drain_display_link_gate_skips(self.host);
         gpu_telemetry::drain_macos_present_time_if_observed(self.host);

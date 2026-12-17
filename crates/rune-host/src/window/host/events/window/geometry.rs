@@ -394,6 +394,8 @@ impl Host {
             l.presented = None;
             app.rt_mut().cancel_timer_frame();
             self.idle = true;
+            #[cfg(target_os = "windows")]
+            self.cancel_held();
             self.reset_frame_hold();
             self.on_shortcuts_inhibit_minimized(true);
             #[cfg(target_os = "windows")]

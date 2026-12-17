@@ -171,6 +171,13 @@ pub struct WINDOWPLACEMENT {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct STYLESTRUCT {
+    pub styleOld: u32,
+    pub styleNew: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WINDOWPOS {
     pub hwnd: crate::Win32::Foundation::HWND,

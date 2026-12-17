@@ -428,6 +428,13 @@ pub trait EffectCompositor: 'static {
         true
     }
 
+    /// Allows native windows to skip rendering when the frame is unchanged.
+    /// Return true only if output depends solely on the instances, marks, effect
+    /// slots (including data), surface size, scale and captured backdrop. No clock,
+    /// hidden state or required per-frame side effects. Sampled at installation.
+    /// Animation and explicit compositor redraw requests still force a draw.
+    fn stable_when_unchanged(&self) -> bool { false }
+
     /// Opts in to partial-frame redraws (see [`Compositor::partial_frames`]).
     fn partial_frames(&self) -> bool {
         false
@@ -470,6 +477,10 @@ impl EffectCompositor for Box<dyn EffectCompositor> {
 
     fn draws_own(&self) -> bool {
         (**self).draws_own()
+    }
+
+    fn stable_when_unchanged(&self) -> bool {
+        (**self).stable_when_unchanged()
     }
 
     fn partial_frames(&self) -> bool {
@@ -544,6 +555,10 @@ impl<S: 'static, C: EffectCompositor> Compositor<S> for StatelessCompositor<C> {
 
     fn draws_own(&self) -> bool {
         self.0.draws_own()
+    }
+
+    fn stable_when_unchanged(&self) -> bool {
+        self.0.stable_when_unchanged()
     }
 
     fn partial_frames(&self) -> bool {

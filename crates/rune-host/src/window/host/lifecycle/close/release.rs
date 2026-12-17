@@ -18,6 +18,8 @@ impl Host {
     }
 
     fn release_inner(&mut self, allow_park: bool) {
+        #[cfg(target_os = "windows")]
+        self.cancel_held();
         #[cfg(target_os = "macos")]
         self.revoke_metal_pose_lease();
         self.reset_minimized_gpu();
@@ -166,6 +168,8 @@ impl Host {
             self.clear_trace();
             self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             if self.win.is_some() {
+                #[cfg(target_os = "windows")]
+                self.cancel_held();
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 self.flush_wayland_external_links(None);
                 self.notify_window_released();

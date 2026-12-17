@@ -14,6 +14,8 @@ mod release;
 
 impl Host {
     #[doc(hidden)] pub fn close(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "windows")]
+        self.cancel_held();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.deferred_flash_close.clear();
         if crate::quit::cleanup::is_active()
@@ -321,6 +323,8 @@ impl Host {
     /// Marks this host permanently finished, closing its `WindowHandle` and `AppHandle` queues
     /// so queued and subsequent requests drop instead of waking a dead slot.
     #[doc(hidden)] pub fn finish_host(&mut self) {
+        #[cfg(target_os = "windows")]
+        self.cancel_held();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(window) = self.native_handle.native_window() {
             crate::window::shell_hooks::taskbar_remove_window(&window);
@@ -423,6 +427,10 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn hide(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "windows")]
+        self.cancel_held();
+        #[cfg(target_os = "windows")]
+        if self.explicit_hold() { return; }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.deferred_flash_close.clear();
         self.hide_window(event_loop, false);

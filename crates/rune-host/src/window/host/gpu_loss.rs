@@ -121,6 +121,8 @@ impl Host {
             return;
         }
         self.release_shortcuts_inhibit();
+        #[cfg(target_os = "windows")]
+        self.fail_held(crate::RevealError::Presentation);
         if let Some((gpu, _)) = self.gpu.as_ref() {
             self.terminal_loss.detach_gpu(gpu);
             if gpu.is_lost() && self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, gpu)) {
@@ -219,6 +221,8 @@ impl Host {
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn recreate_surface_same_device(&mut self) -> bool {
         self.assert_no_live_frame_texture();
+        #[cfg(target_os = "windows")]
+        self.fail_held(crate::RevealError::Presentation);
         if self.poll_gpu_loss() {
             return false;
         }

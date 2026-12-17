@@ -239,6 +239,8 @@ use super::*;
     #[doc(hidden)] pub has_materials: bool,
     /// Whether this painted frame emitted any `KIND_EFFECT` slot or non-zero compositor mark.
     #[doc(hidden)] pub has_compositor_markers: bool,
+    /// Nonzero only for an installed stable native compositor.
+    #[doc(hidden)] pub stable_compositor: u64,
     /// Wayland blur regions emitted by `El::system_material` elements this frame (empty unless
     /// `wayland_blur_materials` is enabled).
     #[doc(hidden)] pub wayland_material_blurs: Vec<crate::system_material::WaylandMaterialBlur>,
@@ -416,6 +418,7 @@ impl PaintState {
             dot_cycle_ambient: None,
             has_materials: false,
             has_compositor_markers: false,
+            stable_compositor: 0,
             wayland_material_blurs: Vec::new(),
             #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
             windows_material_draws: Vec::new(),
@@ -617,6 +620,15 @@ impl PaintState {
             || !self.layer_drop_shadows.is_empty()
             || !self.backdrop_filters.is_empty()
             || !self.effect_backdrops.is_empty()
+    }
+
+    #[doc(hidden)] pub fn install_compositor(&mut self, stable: bool) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.stable_compositor = if stable { NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { 0 };
+    }
+
+    #[doc(hidden)] pub fn volatile_markers(&self) -> bool {
+        self.has_compositor_markers && self.stable_compositor == 0
     }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.

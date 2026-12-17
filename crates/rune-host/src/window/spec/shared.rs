@@ -445,7 +445,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// (`position / scale`, `content_size / scale`) on macOS, physical desktop pixels
     /// (preferring `restore` when saved while maximized or minimized) on Windows and X11, and
     /// logical size on Wayland (where position is compositor-owned). Restores `maximized` and
-    /// `full_screen` state; `minimized` is ignored so the window opens visible.
+    /// `full_screen` state; `minimized` is restored only for a held Windows window.
     pub fn window_placement(mut self, placement: WindowPlacement) -> Self {
         self.options.position = None;
         if crate::window::placement::placement_has_size(&placement) { self.options.physical_size = None; }

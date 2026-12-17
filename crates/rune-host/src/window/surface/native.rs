@@ -181,6 +181,8 @@ impl Prime {
 #[derive(Default)]
 #[doc(hidden)] pub struct Native {
     /// Holds a window that's just been shown off screen until its frame lands.
+    pub(in crate::window) held: crate::window::held::State,
+    pub(in crate::window) deferred_transparency: Option<bool>,
     #[doc(hidden)] pub cloak: crate::platform::win32::Cloak,
     /// The frame without a title bar a window with `App::titlebar` has.
     #[doc(hidden)] pub frame: Option<crate::platform::win32::CustomFrame>,

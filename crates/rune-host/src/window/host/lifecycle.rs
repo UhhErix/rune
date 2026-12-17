@@ -566,6 +566,8 @@ impl Host {
     /// no longer live; uncovered, its first frame paints the settled state of what changed
     /// meanwhile (guarantee 8).
     #[doc(hidden)] pub fn set_cover(&mut self, cover: Cover, on: bool) {
+        #[cfg(target_os = "windows")]
+        if self.win.as_ref().is_some_and(|w| w.native.held.preparing()) { return; }
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
         { l.native.prime.stop(); }

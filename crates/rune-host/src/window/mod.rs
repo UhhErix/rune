@@ -85,6 +85,7 @@ use crate::windows::{AnyWindowSpec, Display};
 #[doc(hidden)] pub mod host;
 #[doc(hidden)] pub mod keyboard_dispatch;
 #[doc(hidden)] pub mod keys;
+#[doc(hidden)] pub mod held;
 #[cfg(target_os = "linux")]
 #[doc(hidden)] pub mod linux;
 #[cfg(any(target_os = "macos", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
