@@ -279,3 +279,35 @@ fn keys_never_reach_a_live_node_while_the_modal_is_open() {
     rt.frame(0.0);
     assert_eq!(rt.state.log, ["dismiss"], "Escape closes the modal, not the live node");
 }
+
+/// A bar whose empty part is a bare window-drag region the open menu names live, like a title bar.
+fn drag_view(s: &App, _: &mut Cx<App>) -> El {
+    let bar = row().key("bar").size(300.0, 40.0).child(el().key("drag").size(300.0, 40.0).window_drag());
+    let mut root = col().key("root").size(300.0, 300.0).child(bar);
+    if s.open {
+        root = root.child(
+            col()
+                .key("menu")
+                .absolute(0.0, 100.0)
+                .size(100.0, 100.0)
+                .modal(true, |s: &mut App| {
+                    s.open = false;
+                    s.log.push("dismiss");
+                })
+                .modal_live(["drag"])
+                .child(el().key("item-a").size(100.0, 40.0).focusable(true)),
+        );
+    }
+    root
+}
+
+#[test]
+fn a_press_on_a_live_window_drag_region_dismisses_the_menu() {
+    let mut rt = Runtime::new(App::default(), drag_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| s.open = true);
+    rt.frame(0.0);
+    click(&mut rt, (200.0, 20.0));
+    assert!(!rt.state.open, "pressing the live drag region closes the menu");
+    assert_eq!(rt.state.log, ["dismiss"]);
+}
