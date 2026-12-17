@@ -185,6 +185,10 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn live_visible(&self) -> bool { self.core().live_visible() }
 
+    /// Whether this window is live for drawing, like `Tx::window_visible`.
+    /// A held Windows window is live while preparing its first visible frame.
+    pub fn window_visible(&self) -> bool { self.live_visible() }
+
     #[inline(always)]
     pub fn live_pending(&self) -> bool { self.core().live_pending() }
 

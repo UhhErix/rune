@@ -17,6 +17,9 @@ use crate::window::win32::handover;
 static FIRST_ENCODED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[doc(hidden)] pub struct PreparedWindowFrame {
+    /// The held-window stamp this frame answers (`held::Stamp`).
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub held_stamp: Option<crate::window::held::Stamp>,
     #[doc(hidden)] pub frame: rune_gpu::SurfaceTexture,
     #[doc(hidden)] pub view: rune_gpu::TextureView,
     #[doc(hidden)] pub encoder: rune_render_core::draw::TrackedEncoder,

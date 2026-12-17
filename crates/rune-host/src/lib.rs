@@ -338,6 +338,7 @@ pub(crate) use window::displays::{DisplayEvent, displays};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use window::geometry::WindowGeometry;
+pub use window::held::{HeldWindowOptions, RevealError, holds_supported};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use window::wm_state::{DecorationMode, TiledEdges, WindowActions, WindowManagerState};

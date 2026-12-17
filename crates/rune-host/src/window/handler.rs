@@ -267,6 +267,10 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 return;
             }
             let slot = match &event {
+                #[cfg(target_os = "windows")]
+                WakeEvent::Held(usize::MAX, _) => return, // Drop completes Closed on this UI turn.
+                #[cfg(target_os = "windows")]
+                WakeEvent::Held(i, _) => *i,
                 WakeEvent::DisplayTick(_) => return,
                 WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
                     | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::InhibitShortcuts(i, _) | WakeEvent::SystemChrome(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _) | WakeEvent::Opacity(i, _) | WakeEvent::BindOpacity(i, _)

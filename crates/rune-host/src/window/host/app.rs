@@ -262,6 +262,14 @@ pub(super) fn memory_warning_app_with_drop(
     fn compositor_features(&self) -> rune_gpu::Features;
     fn compositor_animating(&self) -> bool;
     fn compositor_draws_own(&self) -> bool;
+    fn stable_when_unchanged(&self) -> bool;
+    fn compositor_blocks_quiet(&self) -> bool {
+        if self.rt().paint.stable_compositor != 0 {
+            self.compositor_offscreen_pending()
+        } else {
+            self.compositor_draws_own()
+        }
+    }
     /// `Compositor::partial_frames`.
     fn compositor_partial_frames(&self) -> bool;
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool;

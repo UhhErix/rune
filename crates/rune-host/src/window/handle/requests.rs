@@ -222,7 +222,7 @@ impl WindowHandle {
     /// stopped), as with [`hide`](Self::hide).
     pub fn hide_now(&self) {
         #[cfg(target_os = "windows")]
-        if let Ok(window) = self.window() { crate::platform::win32::hide_now(&window); }
+        if !self.native.hold.active() && let Ok(window) = self.window() { crate::platform::win32::hide_now(&window); }
         self.hide();
     }
     /// Focus/activate an already-visible window, restoring it if minimized.

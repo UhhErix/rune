@@ -104,6 +104,7 @@ impl<S: 'static> TypedWindowApp<S> {
         comp: impl crate::compose::Compositor<S>,
     ) -> Self {
         self.rt.core_mut().track_marks = true;
+        self.rt.core_mut().paint.install_compositor(comp.stable_when_unchanged());
         self.comp = Some(Box::new(comp));
         self
     }
@@ -127,6 +128,7 @@ impl<S: 'static> TypedWindowApp<S> {
         );
         let comp = spec.take_compositor();
         shared_rt.core_mut().track_marks = comp.is_some();
+        shared_rt.core_mut().paint.install_compositor(comp.as_ref().is_some_and(|c| c.stable_when_unchanged()));
         let turn_scope = shared_rt.take_turn_scope();
         Self {
             rt: HostRuntime::Shared(shared_rt),
@@ -194,6 +196,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let mut rt = crate::app::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
         rt.core_mut().set_window_key(Some(&window_key));
         shared.menus.sync_app_menu_title(rt.core_mut());
+        rt.core_mut().paint.install_compositor(comp.as_ref().is_some_and(|c| c.stable_when_unchanged()));
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
         rt.core_mut().set_host_trackpad_momentum(cfg!(target_os = "macos"));
         let mut rt = match shared_state {
@@ -644,6 +647,10 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.comp.as_ref().is_some_and(|c| c.animating()) || self.rt.core().frame.compositor_redraw_requested()
     }
 
+    fn stable_when_unchanged(&self) -> bool {
+        self.comp.as_ref().is_some_and(|c| c.stable_when_unchanged())
+    }
+
     fn compositor_draws_own(&self) -> bool {
         self.comp.as_ref().is_some_and(|c| c.draws_own())
     }
@@ -700,6 +707,9 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     fn release_compositor_gpu(&mut self) {
         if let Some(c) = self.comp.as_mut() {
             c.release_gpu();
+            if self.rt.core().paint.stable_compositor != 0 {
+                self.rt.core_mut().paint.install_compositor(true);
+            }
         }
     }
 

@@ -340,7 +340,14 @@ pub(crate) fn apply_fullscreen_diff(
     let entering = new.intersects(
         WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
     );
-    let activate_flag = if entering { 0 } else { SWP_NOACTIVATE };
+    // A held window (Rune's `WindowOptions::held`) enters full screen without activating: the
+    // host sets this property for the hold's lifetime only.
+    // SAFETY: reads a property of `window`, owned by this UI thread.
+    let held = entering
+        && unsafe {
+            !rune_win32::Win32::UI::WindowsAndMessaging::GetPropA(window, b"Rune.Held.NoActivate\0".as_ptr()).is_null()
+        };
+    let activate_flag = if entering && !held { 0 } else { SWP_NOACTIVATE };
 
     // SAFETY: synchronous style + placement update on `window` owned by this UI thread.
     unsafe {

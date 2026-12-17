@@ -36,6 +36,8 @@ pub use self::unfocused::{
     info: &mut StepInfo,
 ) -> RenderPrep<PreparedWindowFrame> {
     let _upload = StageGuard::enter(FrameStage::Upload);
+    #[cfg(target_os = "windows")]
+    let held_stamp = host.held_stamp();
     host.app.rt_mut().frame.clear_default_ui_prepared();
     let (size, has_alpha) = match host.win.as_ref() {
         Some(l) => ((l.config.width, l.config.height), l.has_offscreen_pass()),
@@ -76,6 +78,8 @@ pub use self::unfocused::{
         let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
         profile.set_whole_why("retained pose");
         return RenderPrep::Ready(PreparedWindowFrame {
+            #[cfg(target_os = "windows")]
+            held_stamp,
             frame: drawable,
             view,
             encoder,
@@ -99,6 +103,8 @@ pub use self::unfocused::{
         profile.mark_uploaded();
         let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
         return RenderPrep::Ready(PreparedWindowFrame {
+            #[cfg(target_os = "windows")]
+            held_stamp,
             frame: drawable,
             view,
             encoder,
@@ -582,6 +588,8 @@ pub use self::unfocused::{
     }
     profile.mark_uploaded();
     RenderPrep::Ready(PreparedWindowFrame {
+        #[cfg(target_os = "windows")]
+        held_stamp,
         frame: drawable,
         view,
         encoder,

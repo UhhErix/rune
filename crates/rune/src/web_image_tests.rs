@@ -69,7 +69,7 @@ fn layout_border_inset_fit_anchor_filter_and_placeholder_fill() {
     assert_eq!(draw.rect, [22.0, 12.0, 60.0, 44.0]);
     assert_eq!(draw.radii, [10.0, 10.0, 10.0, 10.0]);
     assert_eq!(draw.fit, Some(SurfaceFit::Fill));
-    assert_eq!(draw.anchor, [Align::Start, Align::End]);
+    assert_eq!(draw.anchor, [0.0, 1.0]);
     assert!(!draw.unscaled);
     assert!(draw.nearest);
     assert!(draw.clip.is_none());

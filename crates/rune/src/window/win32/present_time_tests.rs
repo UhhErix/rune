@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use super::*;
+use rune_host::window::win32::present_time::Feedback;
 use crate::frame::encoded::{FrameReports, OnFrameEncoded};
 use crate::frame::presented::{FramePresentReports, FramePresented, OnFramePresented};
 use crate::FrameEncoded;
@@ -609,4 +610,43 @@ fn pending_present_invalidates_on_untracked_timeout_and_none_until_reseeded() {
     assert!(tracker.next_deadline().unwrap() > initial_deadline);
     tracker.defer_poll_while_in_flight(t3 + SETTLE_TIMEOUT - Duration::from_millis(1), Some(165.0));
     assert_eq!(tracker.next_deadline(), Some(t3 + SETTLE_TIMEOUT));
+}
+
+#[test]
+fn held_dxgi_requires_exact_count_even_without_qpc() {
+    let now = crate::time::now();
+    let mut tracker = DxgiPresentTracker::default();
+    let dxgi = FakeDxgi::new(1000, 1000);
+    dxgi.qpc.set(None);
+    let mut out = Vec::new();
+    for i in 1..=3 {
+        dxgi.present(i);
+        assert_eq!(
+            tracker.record_present_with(&dxgi, now, None),
+            Some(i.into())
+        );
+    }
+    let pending = [1, 2, 3];
+    assert_eq!(
+        tracker.poll_with(&dxgi, now, None, &pending, &mut out),
+        PollAction::KeepWaiting
+    );
+    assert!(out.is_empty());
+    dxgi.land(2, 900);
+    assert_eq!(
+        tracker.poll_with(&dxgi, now, None, &pending, &mut out),
+        PollAction::Completed
+    );
+    assert_eq!(
+        out.iter()
+            .map(|(seq, _)| tracker.feedback(*seq))
+            .collect::<Vec<_>>(),
+        vec![Feedback::Discarded(1), Feedback::Confirmed(2)]
+    );
+    dxgi.stats.set(StatsRead::Unsupported);
+    assert_eq!(
+        tracker.poll_with(&dxgi, now, None, &[3], &mut out),
+        PollAction::StopWaiting
+    );
+    assert_eq!(tracker.feedback(3), Feedback::Unavailable);
 }

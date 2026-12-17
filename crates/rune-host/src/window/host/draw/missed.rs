@@ -125,6 +125,9 @@ impl Host {
         l.timer_frame.drawn();
         let now = crate::time::now();
         let occluded = missed == Missed::Occluded;
+        // A held window draws cloaked: DWM reports it occluded while it prepares.
+        #[cfg(target_os = "windows")]
+        let occluded = occluded && !l.native.held.preparing();
         if occluded {
             crate::marks::mark_once(&FIRST_OCCLUDED, "frame.occluded");
             // Covered or asleep with no notification yet: rest as if one came, and look
@@ -157,6 +160,8 @@ impl Host {
             }
         }
         self.meter.set_pacing(l.pacing_state(!occluded));
+        #[cfg(target_os = "windows")]
+        self.fail_held(crate::RevealError::Presentation);
         if occluded {
             self.app.set_live_visible(false);
             #[cfg(target_os = "macos")]

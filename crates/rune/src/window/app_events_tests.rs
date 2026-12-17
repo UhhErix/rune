@@ -116,6 +116,8 @@ impl AnyHost for TestHost {
     fn owns(&self, _: WindowId) -> bool { false }
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
     fn finished(&self) -> bool { self.life.finished() }
+    #[cfg(target_os = "windows")]
+    fn keeps_running(&self) -> bool { self.keep_running }
     fn keeps_loop(&self) -> bool { self.keeps_loop }
 
     fn vanish(&mut self) {
@@ -858,4 +860,119 @@ fn native_focus_gate_suppresses_initial_and_duplicate_unfocused_events_until_fir
     assert_eq!(rt.state.app_focus, [true, false, true, true, false]);
     assert_eq!(rt.state.el_focus, [true, false, true, true, false]);
     assert_eq!(take_shell_action(rt.core_mut()), ShellCloseAction::ProgrammaticClose);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn restart_manager_exits_keep_running_host_even_inside_a_handler() {
+    use crate::quit::{After, handling, win32_session::*};
+    sync_keep_running(true);
+    for inside in [false, true] {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mem = crate::clipboard::memory();
+        let mut host = TestHost::new("main", true, events.clone(), &mem, None);
+        host.keep_running = true;
+        let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(host))];
+        let mut state = QuitState::Running;
+        let handler = inside.then(handling);
+        let mut exited = false;
+        for (message, wparam) in [(WM_QUERYENDSESSION, 0), (WM_ENDSESSION, 1)] {
+            let (ending, reason) = match classify_message(message, wparam, ENDSESSION_CLOSEAPP) {
+                SessionMessage::Query(reason) => (false, reason),
+                SessionMessage::End(reason) => (true, reason),
+                _ => unreachable!(),
+            };
+            step_quit(&mut state)(Event::Start { ending, after: After::Exit, reason });
+            if !defer_session(ending) {
+                exited = quit_hosts(&mut hosts, ending, ending, false, reason, step_quit(&mut state));
+            }
+            assert_eq!(exited, ending && !inside);
+        }
+        assert_eq!(take_session(), None);
+        drop(handler);
+        if let Some(ending) = take_session() {
+            exited = quit_hosts(&mut hosts, ending, ending, false, crate::QuitReason::SessionEnd, step_quit(&mut state));
+        }
+        assert!(exited);
+        assert_eq!(take_session(), None);
+        assert!(matches!(state, QuitState::Closed { .. }));
+        assert!(hosts[0].as_ref().unwrap().finished());
+        let events = events.borrow();
+        for hook in ["main:on_quit", "main:on_close"] {
+            assert_eq!(events.iter().filter(|s| *s == hook).count(), 1);
+        }
+    }
+    sync_keep_running(false);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn cancelled_session_does_not_escape_a_nested_handler() {
+    use crate::quit::{handling, win32_session::*};
+    sync_keep_running(true);
+    let outer = handling();
+    {
+        let _inner = handling();
+        assert!(defer_session(false));
+    }
+    assert_eq!(take_session(), None);
+    cancel_session();
+    drop(outer);
+    assert_eq!(take_session(), None);
+    sync_keep_running(false);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn session_delivery_preserves_ordinary_proxy_and_drains_keep_running_on_unwind() {
+    use crate::quit::{handling, win32_session::*};
+    for keep in [false, true] {
+        let mem = crate::clipboard::memory();
+        let mut host = TestHost::new("main", true, Rc::new(RefCell::new(Vec::new())), &mem, None);
+        host.keep_running = keep;
+        let hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(host))];
+        super::sync_quit_request_hooks(&hosts);
+        for nested in [false, true] {
+            for unwind in [false, true] {
+                let mut posted = Vec::new();
+                let mut drained = Vec::new();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    guarded(
+                        &mut drained,
+                        |_| {
+                            let _handler = nested.then(handling);
+                            for ending in [false, true] {
+                                dispatch(ending, |v| {
+                                    posted.push(v);
+                                    true
+                                });
+                            }
+                            if unwind {
+                                panic!("intentional handler unwind");
+                            }
+                        },
+                        |out, ending| out.push(ending),
+                    );
+                }));
+                assert_eq!(result.is_err(), unwind);
+                if keep && nested {
+                    assert_eq!(
+                        drained,
+                        [true],
+                        "missing keep-running drain: unwind={unwind}"
+                    );
+                    assert!(posted.is_empty());
+                } else {
+                    assert_eq!(
+                        posted,
+                        [false, true],
+                        "ordinary session proxy delivery changed"
+                    );
+                    assert!(drained.is_empty());
+                }
+                assert_eq!(take_session(), None);
+            }
+        }
+    }
+    super::sync_quit_request_hooks(&[]);
 }

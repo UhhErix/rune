@@ -591,7 +591,7 @@ fn pixels_fit_source_point_matches_emitted_instances_and_cpu_rasterizer() {
                             el().absolute(ORIGIN[0], ORIGIN[1])
                                 .size(ELEM[0], ELEM[1])
                                 .pixels_fit(px, *fit)
-                                .surface_anchor(place.anchor[0], place.anchor[1])
+                                .surface_anchor_fraction(place.anchor[0], place.anchor[1])
                                 .surface_unscaled(place.unscaled)
                                 .image_filter(ImageFilter::Nearest),
                         )
@@ -648,7 +648,7 @@ fn pixels_fit_source_point_matches_emitted_instances_and_cpu_rasterizer() {
             |(px, fit, place, size_pt), _| {
                 el().size(size_pt[0], size_pt[1])
                     .pixels_fit(px, *fit)
-                    .surface_anchor(place.anchor[0], place.anchor[1])
+                    .surface_anchor_fraction(place.anchor[0], place.anchor[1])
                     .surface_unscaled(place.unscaled)
                     .image_filter(ImageFilter::Nearest)
             },
