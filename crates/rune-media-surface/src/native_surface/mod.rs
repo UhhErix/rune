@@ -230,6 +230,9 @@ struct State {
     external_layer: Option<ExternalLayer>,
     #[cfg(target_os = "windows")]
     external_host: Option<ExternalHostCallback>,
+    /// Bumped by every `set_external_host`, so the window hands a new callback its slot again.
+    #[cfg(target_os = "windows")]
+    external_host_gen: u64,
 }
 
 impl Default for State {
@@ -250,6 +253,8 @@ impl Default for State {
             external_layer: None,
             #[cfg(target_os = "windows")]
             external_host: None,
+            #[cfg(target_os = "windows")]
+            external_host_gen: 0,
         }
     }
 }
@@ -417,6 +422,7 @@ impl NativeSurface {
         let (old, wake) = {
             let mut s = self.state();
             let old = std::mem::replace(&mut s.external_host, callback);
+            s.external_host_gen = s.external_host_gen.wrapping_add(1);
             s.revision = next_revision();
             (old, s.waker.clone())
         };
@@ -429,6 +435,14 @@ impl NativeSurface {
     #[cfg(target_os = "windows")]
     pub fn has_external_host(&self) -> bool {
         self.state().external_host.is_some()
+    }
+
+    /// Which `set_external_host` call the current callback came from: a new one needs its
+    /// `ExternalHostEvent` even when the slot and rect are unchanged.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn external_host_generation(&self) -> u64 {
+        self.state().external_host_gen
     }
 
     #[cfg(target_os = "windows")]

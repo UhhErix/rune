@@ -180,6 +180,8 @@ struct ExternalEntry {
     key: usize,
     visual: Option<(IDCompositionVisual, Option<u64>)>,
     last_rect: Option<[i32; 4]>,
+    /// The host callback last sent its slot (`NativeSurface::external_host_generation`).
+    host_gen: Option<u64>,
 }
 
 impl VideoLayers {
@@ -258,7 +260,7 @@ impl VideoLayers {
             let entry = match self.externals.iter().position(|e| e.key == key) {
                 Some(i) => &mut self.externals[i],
                 None => {
-                    self.externals.push(ExternalEntry { key, visual: None, last_rect: None });
+                    self.externals.push(ExternalEntry { key, visual: None, last_rect: None, host_gen: None });
                     self.externals.last_mut().unwrap()
                 }
             };
@@ -278,6 +280,13 @@ impl VideoLayers {
                 out.again |= changed;
                 continue;
             };
+            // A host callback replaced at the same slot and rect (a web view switching profiles)
+            // still needs the slot handed to it.
+            let host_gen = d.surface.external_host_generation();
+            if entry.host_gen != Some(host_gen) {
+                entry.host_gen = Some(host_gen);
+                changed = true;
+            }
             if changed || entry.last_rect != Some(rect) {
                 // SAFETY: COM calls on a visual this window's DirectComposition device made.
                 #[allow(unsafe_code)]

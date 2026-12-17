@@ -12,7 +12,9 @@ impl RuntimeCore {
     /// order with `El::key_layer` or `El::key_layer_up`. Layers inside an `El::inert` subtree or
     /// behind an active modal are inactive.
     #[doc(hidden)] pub fn active_key_layer(&self) -> Option<usize> {
-        let ok = |i: usize| self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i);
+        // A node live through the open modal (`El::modal_live`) is pointer-only: its key layer
+        // stays quiet while the modal is open.
+        let ok = |i: usize| self.allowed(i) && !self.kbd.live_through(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i);
         if let Some(indices) = self.tree.fresh_input_indices() {
             return indices.key_layers.iter().rev().copied().find(|&i| ok(i));
         }
@@ -147,7 +149,7 @@ impl RuntimeCore {
     /// Presses the default button, if one is in reach (and inside `layer_scope`, when set); a
     /// held Return presses it once.
     #[doc(hidden)] pub fn press_default_button_in(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let ok = |i: usize| self.reachable(i) && !self.node_press_disabled(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
+        let ok = |i: usize| self.reachable(i) && !self.kbd.live_through(i) && !self.node_press_disabled(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
         let found = match self.tree.fresh_input_indices() {
             Some(indices) => indices.default_buttons.iter().rev().copied().find(|&i| ok(i)),
             None => (0..self.tree.nodes.len()).rev().find(|&i| {
@@ -172,6 +174,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn escape_surface(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let ok = |i: usize| {
             self.allowed(i)
+                && !self.kbd.live_through(i)
                 && !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
                 && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
