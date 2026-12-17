@@ -221,3 +221,61 @@ fn a_dialog_over_a_menu_makes_the_live_bar_inert_again() {
     );
     assert!(rt.state.open, "the menu stays open under it");
 }
+
+/// A live bar whose node also has a key layer, an Escape handler and a default button, under a
+/// menu that names it live.
+fn keyed_view(s: &App, _: &mut Cx<App>) -> El {
+    let bar = row().key("bar").size(300.0, 40.0).child(
+        el().key("tab")
+            .size(100.0, 40.0)
+            .default_button()
+            .on_press(|s: &mut App| s.log.push("tab"))
+            .key_layer(|s: &mut App, _: &KeyEvent, _| {
+                s.log.push("layer");
+                true
+            })
+            .on_escape(|s: &mut App, _| s.log.push("escape")),
+    );
+    let mut root = col().key("root").size(300.0, 300.0).child(bar);
+    if s.open {
+        root = root.child(
+            col()
+                .key("menu")
+                .absolute(0.0, 100.0)
+                .size(100.0, 100.0)
+                .modal(true, |s: &mut App| {
+                    s.open = false;
+                    s.log.push("dismiss");
+                })
+                .modal_live(["tab"])
+                .child(el().key("item-a").size(100.0, 40.0).focusable(true)),
+        );
+    }
+    root
+}
+
+#[test]
+fn keys_never_reach_a_live_node_while_the_modal_is_open() {
+    let mut rt = Runtime::new(App::default(), keyed_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| s.open = true);
+    rt.frame(0.0);
+    for key in [Key::Text("x".into()), Key::Enter] {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+    }
+    assert!(
+        rt.state.log.is_empty(),
+        "the live node's key layer and default button stay quiet: {:?}",
+        rt.state.log
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, ["dismiss"], "Escape closes the modal, not the live node");
+}
