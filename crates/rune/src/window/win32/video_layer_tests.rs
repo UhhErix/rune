@@ -535,7 +535,7 @@ fn loupe_draw(surface: &NativeSurface, rect: [f32; 4]) -> SurfaceDraw {
     use crate::native_surface::{ImageFilter, SurfacePlace};
 
     SurfaceDraw::new(surface.clone(), rect)
-        .with_place(SurfacePlace { anchor: [Align::Start; 2], unscaled: true })
+        .with_place(SurfacePlace::anchored(Align::Start, Align::Start).with_unscaled(true))
         .with_image_filter(ImageFilter::Nearest)
 }
 

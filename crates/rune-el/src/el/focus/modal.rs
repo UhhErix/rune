@@ -2,7 +2,8 @@
 
 use std::rc::Rc;
 
-use super::ModalSpec;
+use super::{ModalScrim, ModalSpec};
+use crate::color::Color;
 use crate::el::{BackGestureHandler, El, InputKeyFn, PressFn, Tx};
 use crate::states::downcast;
 
@@ -14,6 +15,7 @@ impl El {
             wheel_outside: false,
             secondary_repost: None,
             scope: None,
+            scrim: None,
             dismiss,
         });
         self
@@ -81,6 +83,34 @@ impl El {
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
     pub fn modal_trap(self) -> Self {
         self.set_modal_inner(false, None)
+    }
+    /// Paints a full-window scrim of `color` behind this modal (call after [`El::modal`],
+    /// [`El::modal_tx`] or [`El::modal_trap`]): the room under it stays visible, dimmed, and the
+    /// scrim fades with the modal. It paints where the modal does, ahead of the modal's own paint
+    /// and backdrop blur, so a frosted sheet blurs the dimmed room.
+    ///
+    /// ```
+    /// use rune::{Color, El, col};
+    ///
+    /// struct App { open: bool }
+    /// let _sheet: El = col()
+    ///     .role("dialog")
+    ///     .modal(true, |s: &mut App| s.open = false)
+    ///     .modal_scrim(Color::BLACK.alpha(0.4));
+    /// ```
+    pub fn modal_scrim(mut self, color: Color) -> Self {
+        if let Some(m) = self.modal_mut() {
+            m.scrim = Some(ModalScrim { color, blur: 0.0 });
+        }
+        self
+    }
+    /// Like [`El::modal_scrim`], also blurring the room under the scrim by `sigma` points (as
+    /// [`El::backdrop_blur`] does; skipped under Reduce Transparency).
+    pub fn modal_scrim_blur(mut self, color: Color, sigma: f32) -> Self {
+        if let Some(m) = self.modal_mut() {
+            m.scrim = Some(ModalScrim { color, blur: if sigma.is_finite() { sigma.max(0.0) } else { 0.0 } });
+        }
+        self
     }
     /// Escape closes this open surface, wherever focus is, as a web popover's light dismiss:
     /// `f` runs for an unmodified Escape, once per press, that the focused element's own key

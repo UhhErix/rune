@@ -467,6 +467,7 @@ impl El {
             wheel_outside: false,
             secondary_repost: None,
             scope: None,
+            scrim: None,
             dismiss: Some(dismiss.0),
         });
         self
