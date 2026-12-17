@@ -348,7 +348,13 @@ impl RuntimeCore {
             let defer = !touch && self.host.titlebar.defer_mouse_drag();
             let double_click = self.tree.nodes[ti].window_drag() == crate::el::WindowDrag::Drag;
             self.host.titlebar.press_region(now, x, y, self.double_click_interval, defer, touch, double_click);
-            if !touch && self.kbd.focus.path().is_some() && !self.press_keeps_focus(ti) {
+            // A bare `.window_drag()` region live through the open modal still dismisses the modals
+            // that dismiss on an outside press, then moves the window; a window modal keeps the
+            // keyboard, so the press blurs no field. A region preserving focus on press does too.
+            for path in dismiss {
+                self.frame.queue.push(Action::Dismiss(path));
+            }
+            if !touch && self.kbd.focus.path().is_some() && !self.has_window_modal() && !self.press_keeps_focus(ti) {
                 self.frame.queue.push(Action::Blur);
             }
             return true;
