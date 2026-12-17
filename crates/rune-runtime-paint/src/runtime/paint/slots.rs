@@ -213,3 +213,34 @@ fn push_effect_backdrop_draw(
     let radius = crate::system_material::clamp_radius(radii, rect[2], rect[3]);
     if continuous { -radius } else { radius }
 }
+/// Pushes a modal's full-window scrim (`El::modal_scrim`): a backdrop blur over `vp` (device
+/// pixels) when it asks for one and transparency effects are on, then its colour, both at the
+/// modal's opacity `o`, with no clip.
+#[doc(hidden)] pub fn push_modal_scrim(instances: &mut Vec<Instance>, scrim: crate::el::ModalScrim, vp: [f32; 4], k_px: f32, o: f32, (srgb, reduced_transparency): (bool, bool)) {
+    let rect = [vp[0], vp[1], (vp[2] - vp[0]).max(0.0), (vp[3] - vp[1]).max(0.0)];
+    if rect[2] <= 0.0 || rect[3] <= 0.0 { return; }
+    if scrim.blur > 0.0 && !reduced_transparency {
+        instances.push(Instance {
+            rect,
+            radii: [0.0; 4],
+            fill: [0.0, 0.0, 0.0, o],
+            border: [0.0; 4],
+            params: [scrim.blur * k_px, KIND_BACKDROP_BLUR, 0.0, k_px],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        });
+    }
+    if scrim.color.a > 0.0 {
+        instances.push(Instance {
+            rect,
+            radii: [0.0; 4],
+            fill: crate::runtime::paint::blend::premul(scrim.color, o, srgb),
+            border: [0.0; 4],
+            params: [0.0, crate::render::KIND_RECT, 0.0, o],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        });
+    }
+}

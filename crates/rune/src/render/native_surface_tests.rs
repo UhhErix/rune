@@ -6,7 +6,7 @@ use crate::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSur
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use crate::runtime::{Cx, Env, Runtime};
 
-const TOP_LEFT_1X: SurfacePlace = SurfacePlace { anchor: [Align::Start; 2], unscaled: true };
+const TOP_LEFT_1X: SurfacePlace = SurfacePlace::anchored(Align::Start, Align::Start).with_unscaled(true);
 
 macro_rules! on_each_backend {
     ($wgpu:ident, $metal:ident, $body:ident) => {

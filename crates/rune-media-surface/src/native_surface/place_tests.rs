@@ -3,8 +3,8 @@ use super::place::{Align, SurfacePlace, image_rect};
 use super::*;
 use rune_image::pixels::fit;
 
-const TOP_LEFT: SurfacePlace = SurfacePlace { anchor: [Align::Start; 2], unscaled: false };
-const TOP_LEFT_1X: SurfacePlace = SurfacePlace { anchor: [Align::Start; 2], unscaled: true };
+const TOP_LEFT: SurfacePlace = SurfacePlace::anchored(Align::Start, Align::Start).with_unscaled(false);
+const TOP_LEFT_1X: SurfacePlace = SurfacePlace::anchored(Align::Start, Align::Start).with_unscaled(true);
 fn near(got: [f32; 4], want: [f32; 4], what: &str) {
     assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{what}: {got:?} vs {want:?}");
 }
@@ -36,7 +36,7 @@ fn unscaled_keeps_texels_and_loses_only_the_far_edges() {
     assert_eq!(at([0.0, 0.0, 120.0, 50.0]), [0.0, 0.0, 100.0, 50.0], "grow: gap at the right");
     assert_eq!(at([0.0, 0.0, 80.0, 60.0]), [0.0, 0.0, 100.0, 50.0], "shrink: node clips the right; gap below");
     assert_eq!(image_rect([7.0, 9.0, 120.0, 50.0], STALE, SurfaceFit::Fit, TOP_LEFT_1X), [7.0, 9.0, 100.0, 50.0], "fit is ignored");
-    let end = SurfacePlace { anchor: [Align::End, Align::End], unscaled: true };
+    let end = SurfacePlace::anchored(Align::End, Align::End).with_unscaled(true);
     assert_eq!(image_rect([0.0, 0.0, 80.0, 60.0], STALE, SurfaceFit::Fit, end), [-20.0, 10.0, 100.0, 50.0]);
 }
 

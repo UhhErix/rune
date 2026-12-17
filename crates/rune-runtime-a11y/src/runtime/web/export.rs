@@ -594,7 +594,7 @@ impl WebExportHelpers for RuntimeCore {
             decls.push(("object-fit", Cow::Borrowed(fit)));
             let pos = crate::web_image::css_position(n.vis.cold.surface_place.anchor);
             if pos != "50% 50%" {
-                decls.push(("object-position", Cow::Borrowed(pos)));
+                decls.push(("object-position", pos));
             }
             if n.vis.cold.image_filter == crate::ImageFilter::Nearest {
                 decls.push(("image-rendering", Cow::Borrowed("pixelated")));

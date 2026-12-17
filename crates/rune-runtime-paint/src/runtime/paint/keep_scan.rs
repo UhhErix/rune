@@ -661,6 +661,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
             && !tc.pills.iter().any(crate::text::PillChip::has_image)
     });
     n.input.is_none()
+        && n.handlers.modal.as_ref().is_none_or(|m| m.scrim.is_none())
         && !n.ime_cursor()
         && !n.vis.has_surface()
         && !n.vis_flags.cache()

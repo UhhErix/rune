@@ -90,7 +90,7 @@ pub use direction::Direction;
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 #[doc(hidden)] pub use drop::{DropHoverFn, DropSpec};
 pub use focus::{FocusGroupAxis, FocusGroupMove};
-#[doc(hidden)] pub use focus::{FocusFollows, FocusSpec, ModalSpec, PressFocus};
+#[doc(hidden)] pub use focus::{FocusFollows, FocusSpec, ModalScrim, ModalSpec, PressFocus};
 pub use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers, HandlersMid, HandlersRare, IntersectionObserver, ModifiedPress};
 pub use grid::{GridRow, grid};
 pub use handlers::{

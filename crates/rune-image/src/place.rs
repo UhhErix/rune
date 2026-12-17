@@ -262,26 +262,54 @@ pub enum PixelsWrap {
     Extend,
 }
 
+const fn align_share(a: Align) -> f32 {
+    match a {
+        Align::Start => 0.0,
+        Align::Center => 0.5,
+        Align::End => 1.0,
+    }
+}
+
+fn clamp_share(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 }
+}
+
 /// Anchor and 1:1 scaling options for a surface or `pixels_fit` element, matching
-/// `El::surface_anchor` and `El::surface_unscaled`. The default centres and scales by
-/// [`SurfaceFit`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `El::surface_anchor`, `El::surface_anchor_fraction` and `El::surface_unscaled`. The default
+/// centres and scales by [`SurfaceFit`].
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfacePlace {
-    /// `[horizontal, vertical]` anchor controlling which edge spare space (`Fit`) or cropped
-    /// overflow (`Fill` / oversized `unscaled`) sticks to.
-    pub anchor: [Align; 2],
+    /// How much of the spare (`Fit`) or cropped (`Fill` / oversized `unscaled`) space along each
+    /// axis lies before the image, `[horizontal, vertical]` in `0.0..=1.0` (CSS `object-position`).
+    pub anchor: [f32; 2],
     /// When `true`, draw one texel per device pixel and ignore [`SurfaceFit`].
     pub unscaled: bool,
 }
 
+impl Eq for SurfacePlace {}
+
+impl std::hash::Hash for SurfacePlace {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.anchor.map(f32::to_bits).hash(h);
+        self.unscaled.hash(h);
+    }
+}
+
 impl SurfacePlace {
     /// Centred on both axes and scaled by [`SurfaceFit`] (the default).
-    pub const CENTRED: SurfacePlace = SurfacePlace { anchor: [Align::Center; 2], unscaled: false };
+    pub const CENTRED: SurfacePlace = SurfacePlace { anchor: [0.5, 0.5], unscaled: false };
 
     /// Creates a scaled placement anchored at `(horizontal, vertical)`.
     #[inline]
     pub const fn anchored(horizontal: Align, vertical: Align) -> Self {
-        Self { anchor: [horizontal, vertical], unscaled: false }
+        Self { anchor: [align_share(horizontal), align_share(vertical)], unscaled: false }
+    }
+
+    /// Creates a scaled placement anchored by fraction along each axis, in `0.0..=1.0` (CSS
+    /// `object-position`); non-finite values fall back to `0.5`.
+    #[inline]
+    pub fn fraction(horizontal: f32, vertical: f32) -> Self {
+        Self { anchor: [clamp_share(horizontal), clamp_share(vertical)], unscaled: false }
     }
 
     /// Sets whether the image draws at one texel per device pixel (`El::surface_unscaled`).
@@ -298,11 +326,7 @@ impl Default for SurfacePlace {
 impl SurfacePlace {
     /// How much of the spare (or cropped) space along each axis lies before the image.
     pub fn share(self) -> [f32; 2] {
-        self.anchor.map(|a| match a {
-            Align::Start => 0.0,
-            Align::Center => 0.5,
-            Align::End => 1.0,
-        })
+        [clamp_share(self.anchor[0]), clamp_share(self.anchor[1])]
     }
 }
 

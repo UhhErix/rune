@@ -67,7 +67,7 @@ pub struct WebImageDraw {
     /// when `unscaled` is true.
     pub fit: Option<crate::SurfaceFit>,
     /// Horizontal and vertical anchor (`El::surface_anchor`, CSS `object-position`).
-    pub anchor: [crate::Align; 2],
+    pub anchor: [f32; 2],
     /// Draw at intrinsic size without scaling (`El::surface_unscaled`, CSS `object-fit: none`).
     pub unscaled: bool,
     /// Nearest-neighbour sampling (`El::image_filter(ImageFilter::Nearest)`, CSS `pixelated`).
@@ -143,16 +143,14 @@ impl El {
 }
 
 #[inline]
-#[doc(hidden)] pub fn css_position(anchor: [crate::Align; 2]) -> &'static str {
-    match anchor {
-        [crate::Align::Start, crate::Align::Start] => "0% 0%",
-        [crate::Align::Start, crate::Align::Center] => "0% 50%",
-        [crate::Align::Start, crate::Align::End] => "0% 100%",
-        [crate::Align::Center, crate::Align::Start] => "50% 0%",
-        [crate::Align::Center, crate::Align::Center] => "50% 50%",
-        [crate::Align::Center, crate::Align::End] => "50% 100%",
-        [crate::Align::End, crate::Align::Start] => "100% 0%",
-        [crate::Align::End, crate::Align::Center] => "100% 50%",
-        [crate::Align::End, crate::Align::End] => "100% 100%",
+#[doc(hidden)] pub fn css_position(anchor: [f32; 2]) -> std::borrow::Cow<'static, str> {
+    let pct = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) * 100.0 } else { 50.0 };
+    let fmt = |v: f32| {
+        let r = (v * 100.0).round() / 100.0;
+        if r.fract().abs() < 1e-6 { format!("{}", r as i64) } else { format!("{r}") }
+    };
+    match anchor.map(pct) {
+        [x, y] if x == 50.0 && y == 50.0 => std::borrow::Cow::Borrowed("50% 50%"),
+        [x, y] => std::borrow::Cow::Owned(format!("{}% {}%", fmt(x), fmt(y))),
     }
 }

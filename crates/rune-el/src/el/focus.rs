@@ -203,6 +203,16 @@ impl crate::cold::Empty for FocusSpec {
     pub wheel_outside: bool,
     pub secondary_repost: Option<bool>,
     pub scope: Option<String>,
+    /// [`El::modal_scrim`]: the scrim painted behind it.
+    pub scrim: Option<ModalScrim>,
+}
+
+/// A full-window scrim painted behind a modal (`El::modal_scrim`, `El::modal_scrim_blur`): its
+/// colour, and the blur in points under it (0 for none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub struct ModalScrim {
+    pub color: Color,
+    pub blur: f32,
 }
 
 fn chain_key_bubble<S: 'static>(
