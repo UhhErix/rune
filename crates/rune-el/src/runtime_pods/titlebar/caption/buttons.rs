@@ -11,7 +11,9 @@ use crate::{Color, El};
 use super::super::CaptionState;
 use super::super::{Caption, CaptionButton};
 #[cfg(any(target_os = "windows", feature = "headless", test))]
-use super::size;
+use super::layout;
+#[cfg(any(target_os = "windows", feature = "headless", test))]
+use crate::window::titlebar::{CaptionGlyph, CaptionStyle};
 use super::symbols::symbol_el;
 use super::{BUTTONS_KEY, ROUND_CELL, ROUND_CIRCLE, ROUND_GAP, ROUND_PAD, no_transition};
 
@@ -62,31 +64,33 @@ pub(super) fn buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -
     {
         // Sized in window points at the window's scale, then drawn in the view's points.
         let window = scale / zoom;
-        let (w, h) = size(caption.height, window);
-        let (w, h) = (w / zoom, h / zoom);
+        let lay = layout(caption.height, caption.style, window);
+        let (w, h) = (lay.w / zoom, lay.h / zoom);
+        let (gap, trailing, top) = (lay.gap / zoom, lay.trailing / zoom, lay.top / zoom);
         // Mirrored, the row sits at the top-left with Close first (`Caption::rects`).
         let (left, right) = if caption.mirrored {
-            (Some(0.0), None)
+            (Some(trailing), None)
         } else {
-            (None, Some(0.0))
+            (None, Some(trailing))
         };
         let buttons: Vec<El> = caption
             .buttons()
             .iter()
-            .map(|&button| caption_button(caption, button, symbol, (w, h), (scale, window)))
+            .map(|&button| caption_button(caption, button, symbol, (w, h), (scale, window), zoom))
             .collect();
         let buttons = if caption.mirrored {
             buttons.into_iter().rev().collect()
         } else {
             buttons
         };
-        no_transition(row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(
+        let strip = no_transition(row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(
             left,
-            Some(0.0),
+            Some(top),
             right,
             None,
-        ))
-        .children(buttons)
+        ));
+        let strip = if gap > 0.0 { strip.gap(gap) } else { strip };
+        strip.children(buttons)
     }
     #[cfg(not(any(target_os = "windows", feature = "headless", test)))]
     {
@@ -105,78 +109,85 @@ fn caption_button(
     symbol: Color,
     (w, h): (f32, f32),
     scales: (f32, f32),
+    zoom: f32,
 ) -> El {
+    let style = caption.style;
     let enabled = caption.enabled(button);
+    let glyph = |ink: Color| glyph_el(caption, button, ink, (w, h), scales);
+    if style.hide_glyphs {
+        // The app draws the controls; Rune keeps their hit rects and accessibility buttons.
+        let e = button_el(caption, button).size(w, h);
+        return if enabled { acting(e, button) } else { e };
+    }
     if !enabled {
         let ink = symbol.alpha(symbol.a * DISABLED_ALPHA);
-        return button_el(caption, button)
-            .size(w, h)
-            .child(symbol_el(button, caption.maximized, ink, (w, h), scales).key("symbol"));
+        return button_el(caption, button).size(w, h).child(glyph(ink).key("symbol"));
     }
     let hovered_only = matches!(caption.state, CaptionState::Hovered(b) if b == button);
     let pressed_over =
         matches!(caption.state, CaptionState::Pressed { button: b, over: true } if b == button);
     let pressing = matches!(caption.state, CaptionState::Pressed { button: b, .. } if b == button);
-    let (hover_fill, press_fill) = match button {
-        CaptionButton::Close => (CLOSE_RED, CLOSE_RED.alpha(CLOSE_PRESSED_ALPHA)),
-        _ => (
-            symbol.alpha(symbol.a * HOVER_ALPHA),
-            symbol.alpha(symbol.a * PRESSED_ALPHA),
-        ),
+    let ink = Inks::of(style, button, symbol);
+    let radius = (style.radius > 0.0).then_some(style.radius / zoom);
+    let rounded = |e: El| match radius {
+        Some(r) => e.radius(r),
+        None => e,
     };
-    // Omit hover-wash while pressing (with Transition::none()) so pressing cancels any in-flight
-    // hover-leave fade on frame 0 — even alongside a simultaneous Tx::instant() commit — and never
-    // stacks behind press-wash.
+    // A press leaves the hover wash out, so releasing over the button doesn't flash it.
     let hover_wash = (!pressing).then(|| {
         let hover_motion = if hovered_only {
             crate::Anim::INSTANT
         } else {
             crate::Curve::tween_proportional(HOVER_FADE_SECS, crate::Easing::LINEAR)
         };
-        no_transition(
+        no_transition(rounded(
             el().key("hover-wash")
                 .absolute(0.0, 0.0)
                 .size(w, h)
-                .fill(hover_fill)
+                .fill(ink.hover_fill)
                 .opacity(if hovered_only { 1.0 } else { 0.0 })
                 .opacity_motion(hover_motion),
-        )
+        ))
         .a11y_hidden()
     });
-    let press_wash = el()
-        .key("press-wash")
-        .absolute(0.0, 0.0)
-        .size(w, h)
-        .fill(press_fill)
-        .opacity(if pressed_over { 1.0 } else { 0.0 })
-        .opacity_motion(crate::Anim::INSTANT)
-        .a11y_hidden();
-    let symbol_node = if button == CaptionButton::Close {
-        let active = hovered_only || pressed_over;
-        let symbol_motion = if active {
-            crate::Anim::INSTANT
-        } else {
-            crate::Curve::tween_proportional(CLOSE_SYMBOL_FADE_SECS, crate::Easing::LINEAR)
+    let press_wash = rounded(
+        el().key("press-wash")
+            .absolute(0.0, 0.0)
+            .size(w, h)
+            .fill(ink.press_fill)
+            .opacity(if pressed_over { 1.0 } else { 0.0 })
+            .opacity_motion(crate::Anim::INSTANT),
+    )
+    .a11y_hidden();
+    // One symbol while every state draws it in the rest colour; else a symbol per colour,
+    // cross-faded: in at once, out over `CLOSE_SYMBOL_FADE_SECS`.
+    let symbol_node = if ink.hover == ink.rest && ink.press == ink.rest {
+        glyph(ink.rest).key("symbol")
+    } else {
+        let pressed_own = pressed_over && ink.press != ink.hover;
+        let active = (hovered_only || pressed_over) && !pressed_own;
+        let shown = [!(hovered_only || pressed_over), active, pressed_own];
+        let motion = |on: bool| {
+            if on {
+                crate::Anim::INSTANT
+            } else {
+                crate::Curve::tween_proportional(CLOSE_SYMBOL_FADE_SECS, crate::Easing::LINEAR)
+            }
         };
-        el().key("symbols")
+        let layer = |key: &'static str, color: Color, on: bool| {
+            glyph(color).key(key).opacity(if on { 1.0 } else { 0.0 }).opacity_motion(motion(on))
+        };
+        let mut stack = el().key("symbols")
             .absolute(0.0, 0.0)
             .size(w, h)
             .dissolve()
             .a11y_hidden()
-            .child(
-                symbol_el(button, caption.maximized, symbol, (w, h), scales)
-                    .key("symbol")
-                    .opacity(if active { 0.0 } else { 1.0 })
-                    .opacity_motion(symbol_motion),
-            )
-            .child(
-                symbol_el(button, caption.maximized, Color::WHITE, (w, h), scales)
-                    .key("symbol-active")
-                    .opacity(if active { 1.0 } else { 0.0 })
-                    .opacity_motion(symbol_motion),
-            )
-    } else {
-        symbol_el(button, caption.maximized, symbol, (w, h), scales).key("symbol")
+            .child(layer("symbol", ink.rest, shown[0]))
+            .child(layer("symbol-active", ink.hover, shown[1]));
+        if ink.press != ink.hover {
+            stack = stack.child(layer("symbol-press", ink.press, shown[2]));
+        }
+        stack
     };
     let e = button_el(caption, button)
         .size(w, h)
@@ -184,8 +195,64 @@ fn caption_button(
         .children(hover_wash)
         .child(press_wash)
         .child(symbol_node);
-    // The mouse presses them through the window procedure; assistive technology invokes these.
     acting(e, button)
+}
+
+/// A Windows caption button's fills and symbol colours: the style's where it sets them, else
+/// Windows 11's washes of the symbol colour and its red close button with a white symbol.
+#[cfg(any(target_os = "windows", feature = "headless", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Inks {
+    hover_fill: Color,
+    press_fill: Color,
+    rest: Color,
+    hover: Color,
+    press: Color,
+}
+
+#[cfg(any(target_os = "windows", feature = "headless", test))]
+impl Inks {
+    fn of(style: CaptionStyle, button: CaptionButton, symbol: Color) -> Self {
+        match button {
+            CaptionButton::Close => {
+                let red = style.close_hover_fill.unwrap_or(CLOSE_RED);
+                let hover = style.close_hover_symbol.unwrap_or(Color::WHITE);
+                Inks {
+                    hover_fill: red,
+                    press_fill: style.close_press_fill.unwrap_or(red.alpha(red.a * CLOSE_PRESSED_ALPHA)),
+                    rest: symbol,
+                    hover,
+                    press: style.close_press_symbol.unwrap_or(hover),
+                }
+            }
+            _ => {
+                let hover = style.hover_symbol.unwrap_or(symbol);
+                Inks {
+                    hover_fill: style.hover_fill.unwrap_or(symbol.alpha(symbol.a * HOVER_ALPHA)),
+                    press_fill: style.press_fill.unwrap_or(symbol.alpha(symbol.a * PRESSED_ALPHA)),
+                    rest: symbol,
+                    hover,
+                    press: style.press_symbol.unwrap_or(hover),
+                }
+            }
+        }
+    }
+}
+
+/// A button's symbol in `ink`: the app's own glyph centred in the button
+/// (`CaptionStyle::glyph`), else Windows 11's, laid out on whole device pixels.
+#[cfg(any(target_os = "windows", feature = "headless", test))]
+fn glyph_el(caption: &Caption, button: CaptionButton, ink: Color, (w, h): (f32, f32), scales: (f32, f32)) -> El {
+    let Some(draw) = caption.style.glyph else {
+        return symbol_el(button, caption.maximized, ink, (w, h), scales);
+    };
+    let glyph = match button {
+        CaptionButton::Minimize => CaptionGlyph::Minimize,
+        CaptionButton::Maximize if caption.maximized => CaptionGlyph::Restore,
+        CaptionButton::Maximize => CaptionGlyph::Maximize,
+        CaptionButton::Close => CaptionGlyph::Close,
+    };
+    row().absolute(0.0, 0.0).size(w, h).center().a11y_hidden().child(draw(glyph, ink).a11y_hidden())
 }
 
 /// A Linux frame's buttons: round, in a row at the frame's top-right corner (top-left

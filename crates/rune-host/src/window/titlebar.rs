@@ -33,5 +33,5 @@ use crate::app::Chrome;
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_el::runtime_pods::titlebar::{Buttons, CaptionButton, CaptionState};
 #[doc(hidden)] pub use rune_el::runtime_pods::titlebar::Caption;
-pub use rune_el::window::titlebar::{ChromeInsets, Titlebar};
+pub use rune_el::window::titlebar::{CaptionGlyph, CaptionStyle, ChromeInsets, Titlebar};
 #[doc(hidden)] pub use rune_el::window::titlebar::TitlebarSet;
