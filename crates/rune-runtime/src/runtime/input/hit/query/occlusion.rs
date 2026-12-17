@@ -160,6 +160,13 @@ impl RuntimeCore {
     /// modal, or inside a host-scoped modal's host container outside that modal's own surface.
     #[doc(hidden)] pub fn modal_blocking_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
+        // A node live through the open modals (`El::modal_live`) is reached as if none were
+        // open: hover, cursor and presses go to it, outside every modal's own surface.
+        if scope.live.is_some()
+            && self.top_hit_where(x, y, |_| true).is_some_and(|t| self.kbd.live_through(t))
+        {
+            return None;
+        }
         let len = self.tree.nodes.len();
         let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == len;
         let mut top_allowed: Option<Option<usize>> = None;

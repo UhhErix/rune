@@ -277,7 +277,7 @@ fn clamp_share(v: f32) -> f32 {
 /// Anchor and 1:1 scaling options for a surface or `pixels_fit` element, matching
 /// `El::surface_anchor`, `El::surface_anchor_fraction` and `El::surface_unscaled`. The default
 /// centres and scales by [`SurfaceFit`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct SurfacePlace {
     /// How much of the spare (`Fit`) or cropped (`Fill` / oversized `unscaled`) space along each
     /// axis lies before the image, `[horizontal, vertical]` in `0.0..=1.0` (CSS `object-position`).
@@ -286,11 +286,25 @@ pub struct SurfacePlace {
     pub unscaled: bool,
 }
 
+impl SurfacePlace {
+    /// The anchor as bits, with `-0.0` read as `0.0`: equality and hashing agree on it, and a
+    /// NaN anchor still equals itself.
+    fn anchor_bits(&self) -> [u32; 2] {
+        self.anchor.map(|v| (v + 0.0).to_bits())
+    }
+}
+
+impl PartialEq for SurfacePlace {
+    fn eq(&self, other: &Self) -> bool {
+        self.anchor_bits() == other.anchor_bits() && self.unscaled == other.unscaled
+    }
+}
+
 impl Eq for SurfacePlace {}
 
 impl std::hash::Hash for SurfacePlace {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        self.anchor.map(f32::to_bits).hash(h);
+        self.anchor_bits().hash(h);
         self.unscaled.hash(h);
     }
 }

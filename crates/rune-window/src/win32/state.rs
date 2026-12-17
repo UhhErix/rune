@@ -662,7 +662,15 @@ impl WindowFlags {
                 }
             }
             let mut swp = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
-            if !new.contains(Self::VISIBLE)
+            // A held window (Rune's `WindowOptions::held`) never activates on a style change,
+            // as in the full-screen switch: the host sets this property for the hold only.
+            let held = !rune_win32::Win32::UI::WindowsAndMessaging::GetPropA(
+                window,
+                b"Rune.Held.NoActivate\0".as_ptr(),
+            )
+            .is_null();
+            if held
+                || !new.contains(Self::VISIBLE)
                 || !new.intersects(
                     Self::MARKER_EXCLUSIVE_FULLSCREEN | Self::MARKER_BORDERLESS_FULLSCREEN,
                 )

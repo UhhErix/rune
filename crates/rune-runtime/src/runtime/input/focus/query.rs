@@ -390,6 +390,9 @@ impl RuntimeCore {
         self.locally_focusable(&self.tree.nodes[i])
             && self.reachable(i)
             && !ancestor_disabled(&self.tree.nodes, i)
+            // Live through an open modal (`El::modal_live`) is pointer-only: focus, Tab and
+            // directional moves stay inside the modal.
+            && !self.kbd.live_through(i)
     }
 
     /// Whether `i` can take focus once any modal covering it closes (same as [`Self::can_focus`]

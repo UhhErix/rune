@@ -262,28 +262,20 @@ impl VideoLayers {
                     self.externals.last_mut().unwrap()
                 }
             };
-            let mut changed = false;
-            match d.surface.external_layer() {
-                Some(layer) if entry.visual.as_ref().is_none_or(|(_, id)| *id != Some(layer.id)) => {
-                    if let Some((old, _)) = entry.visual.take() {
-                        h.remove(&old);
-                    }
-                    if let Ok(v) = h.add_under(layer.handle) {
-                        entry.visual = Some((v, Some(layer.id)));
-                        changed = true;
-                    }
-                }
-                Some(_) => {}
-                None if entry.visual.is_none() => {
-                    if let Ok(v) = h.add_under_empty() {
-                        entry.visual = Some((v, None));
-                        changed = true;
-                    }
-                }
-                None => {}
-            }
+            let mut changed = refresh_external_visual(
+                &mut entry.visual,
+                d.surface.external_layer().map(|layer| (layer.id, layer.handle)),
+                |handle| match handle {
+                    Some(handle) => h.add_under(handle),
+                    None => h.add_under_empty(),
+                },
+                |old| h.remove(old),
+            );
             let Some((visual, _)) = &entry.visual else {
+                // A retired slot is committed and retried once; a visual that keeps failing to
+                // be made must not keep an otherwise idle window drawing.
                 dirty |= changed;
+                out.again |= changed;
                 continue;
             };
             if changed || entry.last_rect != Some(rect) {
@@ -516,6 +508,7 @@ impl VideoLayers {
     /// active video layer).
     #[doc(hidden)] pub fn wants_premultiplied(&self) -> bool {
         self.pending_alpha == Some(true)
+            || self.external_wanted
             || self.entries.iter().any(|e| !matches!(e.phase, Phase::Drawn))
     }
 
@@ -615,6 +608,28 @@ impl VideoLayers {
 /// makes a new one at every pause, seek and move, and Windows often gives the new handle the
 /// closed one's value. A visual kept for that value shows the closed surface, and the pictures
 /// the decoder presents on the new one never reach the screen.
+/// Keeps an external surface's visual in step with what it shows: the app's DirectComposition
+/// layer `(id, handle)`, or (`None`) an empty slot its host fills. Any other kind or layer
+/// retires the old visual first, so a host never shows the layer it replaced. Returns whether the
+/// tree changed and needs a commit: a failed replacement still removed the old visual.
+#[doc(hidden)] pub fn refresh_external_visual<V>(
+    kept: &mut Option<(V, Option<u64>)>,
+    layer: Option<(u64, usize)>,
+    make: impl FnOnce(Option<usize>) -> Result<V, String>,
+    remove: impl FnOnce(&V),
+) -> bool {
+    let id = layer.map(|(id, _)| id);
+    if kept.as_ref().is_some_and(|(_, current)| *current == id) {
+        return false;
+    }
+    let retired = kept.is_some();
+    if let Some((old, _)) = kept.take() {
+        remove(&old);
+    }
+    *kept = make(layer.map(|(_, handle)| handle)).ok().map(|visual| (visual, id));
+    retired || kept.is_some()
+}
+
 #[doc(hidden)] pub fn visual_for<V>(kept: &mut Option<(V, u64)>, surface: LayerSurface, make: impl FnOnce(usize) -> Result<V, String>, remove: impl FnOnce(&V)) -> Result<&V, String> {
     if kept.as_ref().is_none_or(|(_, shown)| *shown != surface.id) {
         if let Some((old, _)) = kept.take() {
