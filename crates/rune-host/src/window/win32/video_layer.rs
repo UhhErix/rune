@@ -13,13 +13,13 @@
 //! region the UI presents, which costs nothing while it's still but 12-15% of an integrated GPU
 //! while it animates (`proof\video-win\layer`).
 
-use crate::native_surface::{NativeSurface, SurfaceDraw, place};
+use crate::native_surface::{ExternalHostEvent, NativeSurface, SurfaceDraw, place};
 use crate::platform::win32::dcomp_handover::Handover;
 use crate::time::Instant;
 use crate::video::{LayerStatus, LayerSurface};
 use std::sync::Arc;
 use std::time::Duration;
-use rune_gpu::win_com::IDCompositionVisual;
+use rune_gpu::win_com::{DxWrapper, IDCompositionVisual};
 
 /// How long no layer shows before the UI's swap chain goes back to opaque.
 #[doc(hidden)] pub const OPAQUE_AFTER: Duration = Duration::from_secs(2);
@@ -167,6 +167,19 @@ use rune_gpu::win_com::IDCompositionVisual;
     #[doc(hidden)] pub hold: bool,
     /// Latched when switching the swap chain to premultiplied failed, preventing retry loops.
     #[doc(hidden)] pub alpha_refused: bool,
+    /// External surfaces' visuals under the UI (`NativeSurface::set_external_layer` /
+    /// `set_external_host`).
+    externals: Vec<ExternalEntry>,
+    /// Some external surface was drawn last frame: the swap chain composites premultiplied.
+    external_wanted: bool,
+}
+
+/// An external surface's visual under the UI: the visual and the `ExternalLayer::id` it shows
+/// (`None` for a host's empty visual), and the rect it was last placed at.
+struct ExternalEntry {
+    key: usize,
+    visual: Option<(IDCompositionVisual, Option<u64>)>,
+    last_rect: Option<[i32; 4]>,
 }
 
 impl VideoLayers {
@@ -181,11 +194,8 @@ impl VideoLayers {
         fixed_alpha: bool,
     ) -> Frame {
         let Some(hooks) = crate::render::runtime_hooks::video_layer() else {
-            debug_assert!(
-                draws.is_empty() && self.entries.is_empty(),
-                "video draws or layers present without video hook registered"
-            );
             let mut out = Frame::default();
+            self.externals_frame(draws, handover, premultiplied && punch_ready, &mut out);
             self.finish_frame(
                 false,
                 premultiplied,
@@ -195,6 +205,8 @@ impl VideoLayers {
             );
             return out;
         };
+        let mut ext = Frame::default();
+        self.externals_frame(draws, handover, premultiplied && punch_ready, &mut ext);
         let env = FrameEnv {
             handed: handover.map(|_| crate::time::now()),
             premultiplied,
@@ -202,7 +214,7 @@ impl VideoLayers {
             fixed_alpha,
             enabled: enabled(),
         };
-        self.frame_with(
+        let mut out = self.frame_with(
             draws,
             instances,
             env,
@@ -215,7 +227,101 @@ impl VideoLayers {
                     h.commit().ok();
                 }
             },
-        )
+        );
+        out.again |= ext.again;
+        out.punched.extend(ext.punched);
+        out
+    }
+
+    /// Places each drawn external surface's visual under the UI at its rect: the app's
+    /// DirectComposition surface (`ExternalLayer`), or an empty visual its host fills
+    /// (`ExternalHostEvent`, sent whenever the visual or its rect changes), clipped to the rect.
+    /// Punched once the UI composites premultiplied (`punch`); until then, or without a
+    /// DirectComposition target, the frame asks for another. Visuals no longer drawn leave.
+    fn externals_frame(&mut self, draws: &[SurfaceDraw], handover: Option<&Handover>, punch: bool, out: &mut Frame) {
+        let mut kept: Vec<usize> = Vec::new();
+        let mut dirty = false;
+        for d in draws {
+            if d.surface.external_layer().is_none() && !d.surface.has_external_host() {
+                continue;
+            }
+            let key = d.surface.key();
+            if kept.contains(&key) {
+                continue;
+            }
+            kept.push(key);
+            let Some(h) = handover else {
+                out.again = true;
+                continue;
+            };
+            let rect = [d.rect[0].round() as i32, d.rect[1].round() as i32, d.rect[2].round().max(1.0) as i32, d.rect[3].round().max(1.0) as i32];
+            let entry = match self.externals.iter().position(|e| e.key == key) {
+                Some(i) => &mut self.externals[i],
+                None => {
+                    self.externals.push(ExternalEntry { key, visual: None, last_rect: None });
+                    self.externals.last_mut().unwrap()
+                }
+            };
+            let mut changed = false;
+            match d.surface.external_layer() {
+                Some(layer) if entry.visual.as_ref().is_none_or(|(_, id)| *id != Some(layer.id)) => {
+                    if let Some((old, _)) = entry.visual.take() {
+                        h.remove(&old);
+                    }
+                    if let Ok(v) = h.add_under(layer.handle) {
+                        entry.visual = Some((v, Some(layer.id)));
+                        changed = true;
+                    }
+                }
+                Some(_) => {}
+                None if entry.visual.is_none() => {
+                    if let Ok(v) = h.add_under_empty() {
+                        entry.visual = Some((v, None));
+                        changed = true;
+                    }
+                }
+                None => {}
+            }
+            let Some((visual, _)) = &entry.visual else {
+                dirty |= changed;
+                continue;
+            };
+            if changed || entry.last_rect != Some(rect) {
+                // SAFETY: COM calls on a visual this window's DirectComposition device made.
+                #[allow(unsafe_code)]
+                unsafe {
+                    visual.SetOffsetX2(rect[0] as f32).ok();
+                    visual.SetOffsetY2(rect[1] as f32).ok();
+                }
+                h.clip_rect(visual, rect[2] as f32, rect[3] as f32).ok();
+                entry.last_rect = Some(rect);
+                changed = true;
+                d.surface.notify_external_host(ExternalHostEvent {
+                    hwnd: h.hwnd(),
+                    dcomp_device: h.device_raw() as usize,
+                    slot_visual: visual.as_raw() as usize,
+                    rect,
+                });
+            }
+            if punch { out.punched.push(key) } else { out.again = true }
+            dirty |= changed;
+        }
+        let before = self.externals.len();
+        self.externals.retain(|e| {
+            let drawn = kept.contains(&e.key);
+            if !drawn
+                && let (Some(h), Some((v, _))) = (handover, &e.visual)
+            {
+                h.remove(v);
+            }
+            drawn
+        });
+        self.external_wanted = !kept.is_empty();
+        if (dirty || self.externals.len() != before)
+            && let Some(h) = handover
+        {
+            h.commit().ok();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -360,7 +466,7 @@ impl VideoLayers {
             self.opaque = Opaque::Idle;
             return;
         }
-        self.follow_alpha(wanted || self.hold, premultiplied, handed);
+        self.follow_alpha(wanted || self.hold || self.external_wanted, premultiplied, handed);
         out.again |= self.pending_alpha.is_some();
     }
 
@@ -392,6 +498,12 @@ impl VideoLayers {
         for e in self.entries.drain(..) {
             release(handover, &e);
         }
+        for e in self.externals.drain(..) {
+            if let (Some(h), Some((v, _))) = (handover, &e.visual) {
+                h.remove(v);
+            }
+        }
+        self.external_wanted = false;
         if let Some(h) = handover {
             h.commit().ok();
         }

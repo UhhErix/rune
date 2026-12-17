@@ -26,6 +26,8 @@ fn next_generation() -> u64 {
 }
 
 #[doc(hidden)] pub struct Handover {
+    /// The window this target composes (`ExternalHostEvent::hwnd`).
+    hwnd: isize,
     /// The UI's visual, which the wgpu surface goes on.
     visual: IDCompositionVisual,
     /// The target's root: no content of its own; the UI's visual and, under it, any clip's layer.
@@ -67,6 +69,7 @@ impl Handover {
             root.AddVisual(&visual, true, None).map_err(|e| com_err("AddVisual", e))?;
             target.SetRoot(Some(&root)).map_err(|e| com_err("SetRoot", e))?;
             Ok(Handover {
+                hwnd,
                 device,
                 target,
                 root,
@@ -113,6 +116,9 @@ impl Handover {
             Ok(())
         }
     }
+
+    /// The window this target composes (`ExternalHostEvent::hwnd`).
+    #[doc(hidden)] pub fn hwnd(&self) -> isize { self.hwnd }
 
     /// The visual a wgpu surface goes on (`SurfaceTargetUnsafe::CompositionVisual`).
     #[doc(hidden)] pub fn visual(&self) -> *mut std::ffi::c_void { self.visual.as_raw() }
@@ -186,6 +192,31 @@ impl Handover {
         // SAFETY: COM call on our live root and reference visuals from this device.
         unsafe { self.root.AddVisual(visual, false, Some(reference)) }
             .map_err(|e| com_err("AddVisual", e))
+    }
+
+    /// An empty visual under the UI's, for an external host to fill
+    /// (`NativeSurface::set_external_host`), uncommitted.
+    #[doc(hidden)] pub fn add_under_empty(&self) -> Result<IDCompositionVisual, String> {
+        // SAFETY: COM calls on our device and visuals.
+        unsafe {
+            let visual = self.device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
+            self.root.AddVisual(&visual, false, Some(&self.visual)).map_err(|e| com_err("AddVisual", e))?;
+            Ok(visual)
+        }
+    }
+
+    /// Hard-clips an under-visual to `(0, 0, width, height)` in its local coordinates, so an
+    /// external host's content stays inside its surface's rect, uncommitted.
+    #[doc(hidden)] pub fn clip_rect(&self, visual: &IDCompositionVisual, width: f32, height: f32) -> Result<(), String> {
+        // SAFETY: COM calls on our device and a visual it made.
+        unsafe {
+            let clip = self.device.CreateRectangleClip().map_err(|e| com_err("CreateRectangleClip", e))?;
+            clip.SetLeft2(0.0).map_err(|e| com_err("SetLeft2", e))?;
+            clip.SetTop2(0.0).map_err(|e| com_err("SetTop2", e))?;
+            clip.SetRight2(width.max(1.0)).map_err(|e| com_err("SetRight2", e))?;
+            clip.SetBottom2(height.max(1.0)).map_err(|e| com_err("SetBottom2", e))?;
+            visual.SetClip(&clip).map_err(|e| com_err("SetClip", e))
+        }
     }
 
     /// Takes a visual `add_under` made out of the tree, uncommitted.

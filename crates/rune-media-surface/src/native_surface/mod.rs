@@ -187,6 +187,31 @@ pub struct FrameTiming {
 
 pub type FrameObserver = Arc<dyn Fn(FrameTiming) + Send + Sync>;
 
+/// An app's own DirectComposition surface shown under the UI at this surface's rect
+/// ([`NativeSurface::set_external_layer`]): `handle` is the composition surface handle, `id`
+/// tells one content from the next.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalLayer {
+    pub id: u64,
+    pub handle: usize,
+}
+
+/// Where an external host draws ([`NativeSurface::set_external_host`]): the window, its
+/// DirectComposition device, the empty visual under the UI kept for it, and its rect in device
+/// pixels `[x, y, w, h]`. Sent whenever the visual or its rect changes.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalHostEvent {
+    pub hwnd: isize,
+    pub dcomp_device: usize,
+    pub slot_visual: usize,
+    pub rect: [i32; 4],
+}
+
+#[cfg(target_os = "windows")]
+pub type ExternalHostCallback = Arc<dyn Fn(ExternalHostEvent) + Send + Sync>;
+
 struct State {
     latest: Option<Arc<Frame>>,
     /// Owned incremental delta bound to `latest` under the mailbox lock (zero global registry).
@@ -201,6 +226,10 @@ struct State {
     mirrored: bool,
     /// The player feeding this surface, pulled once per frame that draws it.
     video: Option<Arc<dyn SurfaceVideoSource>>,
+    #[cfg(target_os = "windows")]
+    external_layer: Option<ExternalLayer>,
+    #[cfg(target_os = "windows")]
+    external_host: Option<ExternalHostCallback>,
 }
 
 impl Default for State {
@@ -217,6 +246,10 @@ impl Default for State {
             error: None,
             mirrored: false,
             video: None,
+            #[cfg(target_os = "windows")]
+            external_layer: None,
+            #[cfg(target_os = "windows")]
+            external_host: None,
         }
     }
 }
@@ -336,6 +369,75 @@ impl NativeSurface {
 
     pub fn is_mirrored(&self) -> bool {
         self.state().mirrored
+    }
+
+    /// Fills this surface with an opaque black `width` x `height` frame, so the UI draws it as an
+    /// opaque rect until an external layer under it takes over (`set_external_layer`,
+    /// `set_external_host`).
+    #[cfg(target_os = "windows")]
+    pub fn seed_opaque_mask(&self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+        for chunk in px.chunks_exact_mut(4) {
+            chunk[3] = 255;
+        }
+        drop(self.push_bytes(
+            ByteFrame { width: w, height: h, format: Format::Bgra, color: ColorInfo::default(), planes: [px, Vec::new()] },
+            1,
+        ));
+    }
+
+    /// Shows an app's own DirectComposition surface under the UI at this surface's rect (Windows).
+    #[cfg(target_os = "windows")]
+    pub fn set_external_layer(&self, layer: Option<ExternalLayer>) {
+        let wake = {
+            let mut s = self.state();
+            if s.external_layer == layer {
+                return;
+            }
+            s.external_layer = layer;
+            s.revision = next_revision();
+            s.waker.clone()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn external_layer(&self) -> Option<ExternalLayer> {
+        self.state().external_layer
+    }
+
+    /// Keeps an empty DirectComposition visual under the UI at this surface's rect for an
+    /// external host to fill, telling `callback` where it is whenever that changes (Windows).
+    #[cfg(target_os = "windows")]
+    pub fn set_external_host(&self, callback: Option<ExternalHostCallback>) {
+        let (old, wake) = {
+            let mut s = self.state();
+            let old = std::mem::replace(&mut s.external_host, callback);
+            s.revision = next_revision();
+            (old, s.waker.clone())
+        };
+        drop(old);
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn has_external_host(&self) -> bool {
+        self.state().external_host.is_some()
+    }
+
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn notify_external_host(&self, event: ExternalHostEvent) {
+        let cb = self.state().external_host.clone();
+        if let Some(cb) = cb {
+            cb(event);
+        }
     }
 
     pub fn push_bytes(&self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
