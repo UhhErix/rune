@@ -28,6 +28,7 @@ pub use hit::LargeContentItem;
 #[doc(hidden)] pub mod keys;
 #[doc(hidden)] pub mod long_press;
 #[doc(hidden)] pub mod modal_focus;
+#[doc(hidden)] pub mod modal_live;
 #[doc(hidden)] pub mod modifier_keys;
 #[doc(hidden)] pub mod paste;
 #[doc(hidden)] pub mod physical;

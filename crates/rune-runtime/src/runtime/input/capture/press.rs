@@ -93,6 +93,9 @@ impl Hit {
     /// Runtime-clock deadline until which a touch press inside a scrollable viewport defers its
     /// visual pressed state (`TOUCH_PRESS_DELAY`) while waiting to see whether the finger pans.
     #[doc(hidden)] pub press_visual_due: Option<f64>,
+    /// The open modals a press on a node live through them (`El::modal_live`) dismisses,
+    /// innermost first, when its release delivers it: a press that delivers on down dismissed then.
+    #[doc(hidden)] pub dismiss: Vec<String>,
 }
 
 impl std::fmt::Debug for Held {
@@ -117,6 +120,7 @@ impl std::fmt::Debug for Held {
             .field("activation", &self.activation)
             .field("vel", &self.vel)
             .field("press_visual_due", &self.press_visual_due)
+            .field("dismiss", &self.dismiss)
             .finish()
     }
 }
@@ -124,7 +128,7 @@ impl std::fmt::Debug for Held {
 impl Held {
     /// A press that just went down at `at`, inside its element and still.
     #[doc(hidden)] pub fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
-        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, modified_press: None, claim: Default::default(), activation: None, vel: super::super::pointer::velocity::DragVelocity::new(down_at, down_at, false), press_visual_due: None }
+        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, modified_press: None, claim: Default::default(), activation: None, vel: super::super::pointer::velocity::DragVelocity::new(down_at, down_at, false), press_visual_due: None, dismiss: Vec::new() }
     }
     #[doc(hidden)] pub fn inside(&self) -> bool { self.hit.inside() && !self.left }
     /// Held inside its element and ready to show visual pressed feedback (not waiting out a

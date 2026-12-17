@@ -167,6 +167,22 @@ impl focus_machine::KeyboardState {
     #[doc(hidden)] pub fn allowed(&self, nodes: &[Node], i: usize) -> bool {
         nodes.get(i).is_some_and(|n| !n.inert()) && self.modal_member(i)
     }
+
+    /// Node `i` is live through the open modal (`El::modal_live`): the pointer reaches it, but
+    /// it stays outside the modal for Tab, focus and assistive technology.
+    #[inline]
+    #[doc(hidden)] pub fn live_through(&self, i: usize) -> bool {
+        self.modal_scope
+            .as_ref()
+            .and_then(|m| m.live.as_deref())
+            .is_some_and(|live| live.get(i).copied().unwrap_or(false))
+    }
+
+    /// The open modals that dismiss on an outside press, innermost first.
+    #[inline]
+    #[doc(hidden)] pub fn outside_modals(&self) -> &[usize] {
+        self.modal_scope.as_ref().map_or(&[], |m| m.outside.as_slice())
+    }
 }
 
 impl RuntimeCore {

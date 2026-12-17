@@ -55,6 +55,9 @@ impl RuntimeCore {
     /// `(x, y)`. Mouse presses run this on down; touch presses defer it until tap-up so panning
     /// a scroll view keeps any focused field and soft keyboard open.
     #[doc(hidden)] pub fn apply_press_focus(&mut self, ti: usize, x: f32, y: f32, on_link: bool) {
+        // A node live through the open modal (`El::modal_live`) takes the press, but no focus:
+        // focus stays inside the modal, and nothing blurs.
+        if self.kbd.live_through(ti) { return; }
         let n = &self.tree.nodes[ti];
         // Clicking a link leaves focus where it is (a composer keeps typing). Selectable text
         // off its links isn't a control: the press blurs, as a click on plain content does.
@@ -329,6 +332,15 @@ impl RuntimeCore {
         }
         let link = self.link_at(ti, x, y).filter(|_| !self.edit.selectable.phase.dragging());
         let on_link = link.is_some();
+        // A press on a node live through the open modal (`El::modal_live`) dismisses the open
+        // modals that dismiss on an outside press, innermost first, and then goes on to the node
+        // in the same frame: on down for a press delivered on down, else at release.
+        let live = self.kbd.live_through(ti);
+        let dismiss: Vec<String> = if live {
+            self.kbd.outside_modals().iter().map(|&i| self.tree.nodes[i].path.to_string()).collect()
+        } else {
+            Vec::new()
+        };
         if self.bare_drag_region(ti) {
             let _ = self.disarm_space_for_pointer(None);
             self.pointer.clear_press_clicks();
@@ -356,7 +368,7 @@ impl RuntimeCore {
                 && first.touch == touch
                 && press_run::follows(first.at, first.point, now, (x, y), self.double_click_interval, touch)
         });
-        if let Some(ji) = self.textbox_input(ti) {
+        if let Some(ji) = self.textbox_input(ti).filter(|_| !live) {
             if touch {
                 self.input_touch_down(ji, (x, y), now, second, link.filter(|_| ji == ti));
             } else {
@@ -381,11 +393,23 @@ impl RuntimeCore {
         let drag_handler = (drag_out.is_none() && app_drag_threshold.is_none()).then(|| n.handlers.on_drag.clone()).flatten();
         let has_drag = drag_handler.is_some();
         let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
+        // A press delivered on down dismisses first, ahead of its drag and its press; one
+        // delivered at release keeps its dismissals for `release`.
+        let held_dismiss = if on_down {
+            for path in dismiss {
+                self.frame.queue.push(Action::Dismiss(path));
+            }
+            Vec::new()
+        } else {
+            dismiss
+        };
+        let n = &self.tree.nodes[ti];
         let click_slop = n.handlers.click_slop.filter(|_| !touch);
         let on_down_point = on_down.then(|| self.pointer_event(ti, x, y).with_touch(false));
         let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(touch));
         held.click_slop = click_slop;
         held.touch = touch;
+        held.dismiss = held_dismiss;
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
         if has_drag {
@@ -602,9 +626,17 @@ impl RuntimeCore {
             && h.modified_press.is_none()
             && self.live_index(&h.path).is_some_and(|i| self.tree.nodes[i].handlers.on_double_press.is_some()))
             .then(|| capture::FirstClick { path: h.path.clone(), at: h.down_at, point: h.at, touch: h.touch });
-        let Some(held) = self.pointer.press.release(first) else { return false };
+        let Some(mut held) = self.pointer.press.release(first) else { return false };
         self.sync_pressing_observer(false);
         let (inside, double) = (held.inside(), held.hit.second());
+        // A press on a live node (`El::modal_live`) dismisses the open modals before it delivers
+        // anything, in this frame's queue; a scroll that took the press dismisses nothing.
+        let dismiss = std::mem::take(&mut held.dismiss);
+        if held.hit != capture::Hit::Cancelled {
+            for modal in dismiss {
+                self.frame.queue.push(Action::Dismiss(modal));
+            }
+        }
         let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, modified_press, activation, vel, .. } = *held;
         if moved { self.pointer.clear_press_clicks(); }
         let press_clicks = if held.touch {

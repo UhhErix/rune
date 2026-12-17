@@ -5,7 +5,7 @@ use super::*;
 impl RuntimeCore {
     #[doc(hidden)] pub fn tab_order(&self) -> Vec<usize> {
         let mut all: Vec<_> = (0..self.tree.nodes.len())
-            .filter(|&i| self.tree.nodes[i].focus.order >= 0 && self.can_focus(i))
+            .filter(|&i| self.tree.nodes[i].focus.order >= 0 && self.can_focus(i) && !self.kbd.live_through(i))
             .collect();
         if all
             .iter()

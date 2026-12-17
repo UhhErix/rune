@@ -284,7 +284,8 @@ impl<'a> SemanticView<'a> {
 
     #[inline(always)]
     #[doc(hidden)] pub fn allowed(self, i: usize) -> bool {
-        self.core.allowed(i)
+        // A node live through an open modal (`El::modal_live`) is the pointer's only.
+        self.core.allowed(i) && !self.core.kbd.live_through(i)
     }
 
     #[inline(always)]
