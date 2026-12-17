@@ -235,6 +235,8 @@ mod anchor_fit_tests;
 #[cfg(test)]
 mod anchored_grow_tests;
 #[cfg(test)]
+mod modal_live_tests;
+#[cfg(test)]
 mod any_handlers_tests;
 #[cfg(test)]
 mod aspect_fit_tests;

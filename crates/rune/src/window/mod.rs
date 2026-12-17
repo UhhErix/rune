@@ -584,6 +584,9 @@ pub mod file_drop {
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
 #[path = "held_tests.rs"]
 mod held_tests;
+#[cfg(all(test, windows))]
+#[path = "external_visual_tests.rs"]
+mod external_visual_tests;
 #[cfg(test)]
 #[doc(hidden)]
 #[path = "."]
