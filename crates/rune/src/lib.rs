@@ -881,6 +881,8 @@ pub use rune_media_surface::{
     NativeSurface, RationalTime, SampleAspect, StridedByteFrameView, VideoFrame, VideoFrameBuilder,
     WeakVideoFrame, native_surface,
 };
+#[cfg(target_os = "windows")]
+pub use rune_media_surface::{ExternalHostCallback, ExternalHostEvent, ExternalLayer};
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "media")]
 pub use rune_media_av::{

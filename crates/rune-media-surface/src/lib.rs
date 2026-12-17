@@ -33,6 +33,8 @@ pub use frame::StridedByteFrameView;
 pub use frame::VideoFrame;
 pub use frame::VideoFrameBuilder;
 pub use frame::WeakVideoFrame;
+#[cfg(target_os = "windows")]
+pub use native_surface::{ExternalHostCallback, ExternalHostEvent, ExternalLayer};
 pub use native_surface::NativeSurface;
 pub use native_surface::NativeSurfaceId;
 pub use native_surface::SampledSurfaceFrame;
