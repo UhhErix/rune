@@ -159,35 +159,35 @@ fn caption_button(
             .opacity_motion(crate::Anim::INSTANT),
     )
     .a11y_hidden();
-    // One symbol while every state draws it in the rest colour; else a symbol per colour,
-    // cross-faded: in at once, out over `CLOSE_SYMBOL_FADE_SECS`.
-    let symbol_node = if ink.hover == ink.rest && ink.press == ink.rest {
+    // One symbol while every state draws it in the rest colour (minimize and maximize by
+    // default); else a symbol per colour, cross-faded as Close's always is: in at once as the
+    // pointer comes, out over `CLOSE_SYMBOL_FADE_SECS` as it leaves.
+    let active = hovered_only || pressed_over;
+    let single = button != CaptionButton::Close && ink.hover == ink.rest && ink.press == ink.rest;
+    let symbol_node = if single {
         glyph(ink.rest).key("symbol")
     } else {
         let pressed_own = pressed_over && ink.press != ink.hover;
-        let active = (hovered_only || pressed_over) && !pressed_own;
-        let shown = [!(hovered_only || pressed_over), active, pressed_own];
-        let motion = |on: bool| {
-            if on {
-                crate::Anim::INSTANT
-            } else {
-                crate::Curve::tween_proportional(CLOSE_SYMBOL_FADE_SECS, crate::Easing::LINEAR)
-            }
+        let motion = if active {
+            crate::Anim::INSTANT
+        } else {
+            crate::Curve::tween_proportional(CLOSE_SYMBOL_FADE_SECS, crate::Easing::LINEAR)
         };
         let layer = |key: &'static str, color: Color, on: bool| {
-            glyph(color).key(key).opacity(if on { 1.0 } else { 0.0 }).opacity_motion(motion(on))
+            glyph(color).key(key).opacity(if on { 1.0 } else { 0.0 }).opacity_motion(motion)
         };
-        let mut stack = el().key("symbols")
+        let stack = el().key("symbols")
             .absolute(0.0, 0.0)
             .size(w, h)
             .dissolve()
             .a11y_hidden()
-            .child(layer("symbol", ink.rest, shown[0]))
-            .child(layer("symbol-active", ink.hover, shown[1]));
+            .child(layer("symbol", ink.rest, !active))
+            .child(layer("symbol-active", ink.hover, active && !pressed_own));
         if ink.press != ink.hover {
-            stack = stack.child(layer("symbol-press", ink.press, shown[2]));
+            stack.child(layer("symbol-press", ink.press, pressed_own))
+        } else {
+            stack
         }
-        stack
     };
     let e = button_el(caption, button)
         .size(w, h)
