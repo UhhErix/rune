@@ -1,6 +1,6 @@
 //! `El::modal_live`: nodes a modal names stay live for the pointer while focus, keys and assistive
 //! technology stay inside the modal (ported from the Exo fork's tests).
-use crate::{Cursor, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el, row};
+use crate::{Cursor, Cx, El, Env, Key, KeyEvent, Mods, OverlayTarget, Runtime, col, el, row};
 
 /// A bar with a live `tab` and an ordinary `plain` beside it, a menu under it (with two focusable
 /// items) that names `tab` as live, a submenu over the menu that names it too, and a dialog that names
@@ -325,4 +325,59 @@ fn a_press_on_a_live_window_drag_region_dismisses_the_menu() {
     click(&mut rt, (200.0, 20.0));
     assert!(!rt.state.open, "pressing the live drag region closes the menu");
     assert_eq!(rt.state.log, ["dismiss"]);
+}
+
+const POPOVERS: OverlayTarget = OverlayTarget::new("popovers");
+
+/// A bar trigger that owns a portaled menu naming it live, with its own key handler.
+fn portal_view(s: &App, _: &mut Cx<App>) -> El {
+    let mut trigger = el().key("tab").size(100.0, 40.0).on_key(|s: &mut App, _: &KeyEvent, _| {
+        s.log.push("owner-key");
+        true
+    });
+    if s.open {
+        trigger = trigger.portal(
+            POPOVERS,
+            col()
+                .key("menu")
+                .absolute(0.0, 100.0)
+                .size(100.0, 100.0)
+                .modal(true, |s: &mut App| {
+                    s.open = false;
+                    s.log.push("dismiss");
+                })
+                .modal_live(["tab"])
+                .child(el().key("item-a").size(100.0, 40.0).focusable(true)),
+        );
+    }
+    col()
+        .key("root")
+        .size(300.0, 300.0)
+        .child(row().key("bar").size(300.0, 40.0).child(trigger))
+        .child(
+            el().key("popover-host")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .overlay_target(POPOVERS),
+        )
+}
+
+#[test]
+fn keys_in_a_portaled_menu_never_climb_to_its_live_owner() {
+    let mut rt = Runtime::new(App::default(), portal_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, _| s.open = true);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("item-a", false));
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("item-a"));
+    rt.key(KeyEvent {
+        key: Key::Text("x".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.state.log.is_empty(),
+        "the live trigger that owns the menu takes none of its keys: {:?}",
+        rt.state.log
+    );
 }
