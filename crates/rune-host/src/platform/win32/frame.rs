@@ -38,7 +38,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::*;
 use winit::platform::windows::{Win32ChromeHook, Win32Next, WindowExtWindows};
 
 use crate::runtime::{DragHit, DragHitKind, drag_hit_at};
-use crate::titlebar::{Caption, CaptionButton, CaptionState};
+use crate::titlebar::{Caption, CaptionButton, CaptionState, CaptionStyle, Titlebar};
 
 #[doc(hidden)] pub mod menu;
 #[doc(hidden)] pub mod procedure;
@@ -56,6 +56,8 @@ use procedure::handle_message;
     #[doc(hidden)] pub height: Cell<f32>,
     /// Whether Rune draws and hit-tests the caption buttons (`Titlebar::controls`).
     #[doc(hidden)] pub controls: Cell<bool>,
+    /// How the caption buttons are sized and drawn (`Titlebar::caption_style`).
+    #[doc(hidden)] pub style: Cell<CaptionStyle>,
     #[doc(hidden)] pub caption: Cell<CaptionState>,
     /// Windows' rect for the new scale while `WM_DPICHANGED` runs: winit's own `SetWindowPos`
     /// lands on it (`WM_WINDOWPOSCHANGING`), so the window moves and resizes once.
@@ -105,11 +107,12 @@ impl CaptionDoubleClickGuard {
 
 impl CustomFrame {
     /// Takes the title bar off `window`, keeping its client size.
-    #[doc(hidden)] pub fn install(window: &winit::window::Window, height: f32, controls: bool) -> Option<Self> {
+    #[doc(hidden)] pub fn install(window: &winit::window::Window, titlebar: Titlebar) -> Option<Self> {
         let hwnd = super::hwnd(window)?;
         let state = Rc::new(State {
-            height: Cell::new(height),
-            controls: Cell::new(controls),
+            height: Cell::new(titlebar.height()),
+            controls: Cell::new(titlebar.has_controls()),
+            style: Cell::new(titlebar.caption()),
             caption: Cell::new(CaptionState::Idle),
             dpi_rect: Cell::new(None),
             drag_hits: RefCell::new(Vec::new()),
@@ -136,13 +139,21 @@ impl CustomFrame {
     #[doc(hidden)] pub fn caption(&self, window: &winit::window::Window) -> Caption {
         match super::hwnd(window) {
             Some(hwnd) => self.state.caption(hwnd),
-            None => Caption { hidden: !self.state.controls.get(), ..Caption::new(self.state.height.get()) },
+            None => Caption {
+                hidden: !self.state.controls.get(),
+                ..Caption::with_style(self.state.height.get(), self.state.style.get())
+            },
         }
     }
 
     /// A new titlebar height (`Cx::titlebar_height`): the buttons and the band they hit-test.
     #[doc(hidden)] pub fn set_height(&self, height: f32) {
         self.state.height.set(height);
+    }
+
+    /// A new caption button style (`Titlebar::caption_style`): what they draw and hit-test.
+    #[doc(hidden)] pub fn set_style(&self, style: CaptionStyle) {
+        self.state.style.set(style);
     }
 
     /// Whether Rune draws and hit-tests the caption buttons (`Titlebar::controls`).
@@ -324,6 +335,7 @@ impl State {
         let (zoomed, style) = unsafe { (IsZoomed(hwnd) != 0, GetWindowLongPtrW(hwnd, GWL_STYLE) as u32) };
         Caption {
             height: self.height.get(),
+            style: self.style.get(),
             state: self.caption.get(),
             maximized: zoomed,
             minimizable: style & WS_MINIMIZEBOX != 0,

@@ -16,6 +16,7 @@ use crate::el::{el, row, text};
 use crate::{Color, El, ResizeEdge};
 
 use super::{Caption, linux};
+use crate::window::titlebar::CaptionStyle;
 
 pub use buttons::{acting, button_el};
 #[cfg(any(
@@ -84,6 +85,40 @@ pub fn system_bar_height(height: f32, window_scale: f32, zoom: f32) -> f32 {
 }
 
 /// A button's width and height in points at `scale`, each a whole number of pixels.
+/// A Windows caption button's geometry in window points, each part whole device pixels: its
+/// size, the gap between buttons, and its insets from the trailing and top edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Layout {
+    pub w: f32,
+    pub h: f32,
+    pub gap: f32,
+    pub trailing: f32,
+    pub top: f32,
+}
+
+/// The buttons' [`Layout`] for a band `height` points tall at `scale` as `style` sets it; the
+/// default is Windows': 46 points wide, the band's height, flush with the edge.
+pub(super) fn layout(height: f32, style: CaptionStyle, scale: f32) -> Layout {
+    let snap = |pt: f32| (pt * scale).round().max(1.0) / scale;
+    let snap_zero = |pt: f32| if pt > 0.0 { (pt * scale).round() / scale } else { 0.0 };
+    let band = snap(height.max(1.0));
+    let h = style.button_height.map_or(band, |bh| snap(bh.max(1.0)));
+    let top = match style.top_inset {
+        Some(t) => snap_zero(t),
+        // A shorter button sits in the band's middle.
+        None if style.button_height.is_some() => snap_zero(((band - h) / 2.0).max(0.0)),
+        None => 0.0,
+    };
+    Layout {
+        w: snap(style.button_width.max(1.0)),
+        h,
+        gap: snap_zero(style.gap),
+        trailing: snap_zero(style.trailing_inset),
+        top,
+    }
+}
+
+#[allow(dead_code)]
 pub(super) fn size(height: f32, scale: f32) -> (f32, f32) {
     let snap = |pt: f32| (pt * scale).round().max(1.0) / scale;
     (snap(Titlebar::CAPTION_BUTTON_WIDTH), snap(height))

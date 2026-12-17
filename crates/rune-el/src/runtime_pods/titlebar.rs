@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::window::titlebar::TitlebarSet;
+use crate::window::titlebar::{CaptionStyle, TitlebarSet};
 
 pub mod caption;
 pub mod linux;
@@ -70,6 +70,8 @@ pub enum CaptionState {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Caption {
     pub height: f32,
+    /// How the Windows caption buttons are sized and drawn (`Titlebar::caption_style`).
+    pub style: CaptionStyle,
     pub state: CaptionState,
     pub maximized: bool,
     /// The window has a minimize box (`WS_MINIMIZEBOX`); without one, the button is dimmed.
@@ -103,8 +105,14 @@ pub struct Caption {
 
 impl Caption {
     pub fn new(height: f32) -> Self {
+        Self::with_style(height, CaptionStyle::new())
+    }
+
+    /// Windows' caption buttons for a band `height` points tall, as `style` sizes and draws them.
+    pub fn with_style(height: f32, style: CaptionStyle) -> Self {
         Self {
             height,
+            style,
             state: CaptionState::Idle,
             maximized: false,
             minimizable: true,
@@ -129,9 +137,12 @@ impl Caption {
             .or(set.titlebar.map(|t| t.height()))
             .unwrap_or(self.height);
         let hidden = self.hidden || set.titlebar.is_some_and(|t| !t.has_controls());
+        // And in the style this run sets (`Cx::set_titlebar`), for the same reason.
+        let style = set.titlebar.map_or(self.style, |t| t.caption());
         Self {
             height,
             hidden,
+            style,
             ..self
         }
     }
@@ -215,23 +226,14 @@ impl Caption {
         width: f32,
         scale: f32,
     ) -> impl Iterator<Item = (CaptionButton, [f32; 4])> + use<> {
-        let (w, h) = caption::size(self.height, scale);
+        let lay = caption::layout(self.height, self.style, scale);
         let buttons = self.buttons();
         let (n, mirrored) = (buttons.len(), self.mirrored);
+        // Inset from the trailing edge (the leading one mirrored, Close leftmost).
         (0..n).map(move |i| {
-            (
-                buttons[i],
-                [
-                    if mirrored {
-                        w * (n - 1 - i) as f32
-                    } else {
-                        width - w * (n - i) as f32
-                    },
-                    0.0,
-                    w,
-                    h,
-                ],
-            )
+            let from_edge = lay.trailing + (n - 1 - i) as f32 * (lay.w + lay.gap);
+            let x = if mirrored { from_edge } else { width - from_edge - lay.w };
+            (buttons[i], [x, lay.top, lay.w, lay.h])
         })
     }
 
@@ -250,6 +252,10 @@ impl Caption {
         if self.layout.is_some() {
             return caption::round_width(n, scale);
         }
-        caption::size(self.height, scale).0 * n as f32
+        if n == 0 {
+            return 0.0;
+        }
+        let lay = caption::layout(self.height, self.style, scale);
+        lay.trailing + lay.w * n as f32 + lay.gap * (n - 1) as f32
     }
 }

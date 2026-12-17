@@ -245,6 +245,7 @@ fn custom_frame(w: &Win) -> bool {
         w.native.frame.as_ref().map(|f| {
             if let Some(t) = titlebar {
                 f.set_height(t.height());
+                f.set_style(t.caption());
                 f.set_controls(t.has_controls());
             }
             f.caption(&w.window)

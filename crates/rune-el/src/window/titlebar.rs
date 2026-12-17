@@ -1,4 +1,198 @@
-use crate::Chrome;
+use crate::{Chrome, Color, El};
+
+/// Which glyph a Windows caption button draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptionGlyph {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Visual and layout styling for the Windows caption buttons drawn over a custom
+/// [`Titlebar`] (`Titlebar::caption_style`).
+///
+/// Any field left unset keeps Windows 11's defaults: 46 pt wide, full titlebar height, square
+/// corners, 10 px one-device-pixel symbols, translucent washes on hover and press, and Windows'
+/// red on close. Hit-testing (`HTMINBUTTON`, `HTMAXBUTTON` for Snap Layouts, `HTCLOSE`),
+/// accessibility invoke actions, right-to-left mirroring and zoom invariance all follow the
+/// configured geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptionStyle {
+    #[doc(hidden)] pub button_width: f32,
+    #[doc(hidden)] pub button_height: Option<f32>,
+    #[doc(hidden)] pub gap: f32,
+    #[doc(hidden)] pub trailing_inset: f32,
+    #[doc(hidden)] pub top_inset: Option<f32>,
+    #[doc(hidden)] pub radius: f32,
+    #[doc(hidden)] pub hover_fill: Option<Color>,
+    #[doc(hidden)] pub press_fill: Option<Color>,
+    #[doc(hidden)] pub hover_symbol: Option<Color>,
+    #[doc(hidden)] pub press_symbol: Option<Color>,
+    #[doc(hidden)] pub close_hover_fill: Option<Color>,
+    #[doc(hidden)] pub close_press_fill: Option<Color>,
+    #[doc(hidden)] pub close_hover_symbol: Option<Color>,
+    #[doc(hidden)] pub close_press_symbol: Option<Color>,
+    #[doc(hidden)] pub glyph: Option<fn(CaptionGlyph, Color) -> El>,
+    #[doc(hidden)] pub hide_glyphs: bool,
+}
+
+impl CaptionStyle {
+    /// Windows 11's default caption button geometry and styling.
+    pub const fn new() -> Self {
+        Self {
+            button_width: Titlebar::CAPTION_BUTTON_WIDTH,
+            button_height: None,
+            gap: 0.0,
+            trailing_inset: 0.0,
+            top_inset: None,
+            radius: 0.0,
+            hover_fill: None,
+            press_fill: None,
+            hover_symbol: None,
+            press_symbol: None,
+            close_hover_fill: None,
+            close_press_fill: None,
+            close_hover_symbol: None,
+            close_press_symbol: None,
+            glyph: None,
+            hide_glyphs: false,
+        }
+    }
+
+    /// Width of each caption button in window points. Defaults to [`Titlebar::CAPTION_BUTTON_WIDTH`] (46).
+    pub const fn button_width(mut self, points: f32) -> Self {
+        self.button_width = points;
+        self
+    }
+
+    /// Height of each caption button in window points. When unset, buttons fill the titlebar band.
+    pub const fn button_height(mut self, points: f32) -> Self {
+        self.button_height = Some(points);
+        self
+    }
+
+    /// Horizontal gap between adjacent caption buttons in window points. Defaults to 0.
+    pub const fn gap(mut self, points: f32) -> Self {
+        self.gap = points;
+        self
+    }
+
+    /// Inset from the window's trailing edge (leading edge in RTL) in window points. Defaults to 0.
+    pub const fn trailing_inset(mut self, points: f32) -> Self {
+        self.trailing_inset = points;
+        self
+    }
+
+    /// Inset from the window's top edge in window points. When unset and [`Self::button_height`]
+    /// is set, buttons are centred vertically inside the titlebar band; otherwise 0.
+    pub const fn top_inset(mut self, points: f32) -> Self {
+        self.top_inset = Some(points);
+        self
+    }
+
+    /// Corner radius of each caption button's hover and press fill in window points. Defaults to 0.
+    pub const fn radius(mut self, points: f32) -> Self {
+        self.radius = points;
+        self
+    }
+
+    /// Background fill for minimize and maximize/restore while hovered.
+    pub const fn hover_fill(mut self, color: Color) -> Self {
+        self.hover_fill = Some(color);
+        self
+    }
+
+    /// Background fill for minimize and maximize/restore while pressed.
+    pub const fn press_fill(mut self, color: Color) -> Self {
+        self.press_fill = Some(color);
+        self
+    }
+
+    /// Symbol colour for minimize and maximize/restore while hovered.
+    pub const fn hover_symbol(mut self, color: Color) -> Self {
+        self.hover_symbol = Some(color);
+        self
+    }
+
+    /// Symbol colour for minimize and maximize/restore while pressed. Falls back to
+    /// [`Self::hover_symbol`] when unset.
+    pub const fn press_symbol(mut self, color: Color) -> Self {
+        self.press_symbol = Some(color);
+        self
+    }
+
+    /// Background fill for the close button while hovered. Defaults to Windows' red.
+    pub const fn close_hover_fill(mut self, color: Color) -> Self {
+        self.close_hover_fill = Some(color);
+        self
+    }
+
+    /// Background fill for the close button while pressed.
+    pub const fn close_press_fill(mut self, color: Color) -> Self {
+        self.close_press_fill = Some(color);
+        self
+    }
+
+    /// Symbol colour for the close button while hovered. Defaults to white.
+    pub const fn close_hover_symbol(mut self, color: Color) -> Self {
+        self.close_hover_symbol = Some(color);
+        self
+    }
+
+    /// Symbol colour for the close button while pressed. Falls back to [`Self::close_hover_symbol`].
+    pub const fn close_press_symbol(mut self, color: Color) -> Self {
+        self.close_press_symbol = Some(color);
+        self
+    }
+
+    /// App-drawn glyph builder, centred inside each caption button in place of Rune's default
+    /// Windows 11 10 px symbols. Receives the resolved symbol colour for the button's current
+    /// rest, hover, press or disabled state.
+    pub const fn glyph(mut self, draw: fn(CaptionGlyph, Color) -> El) -> Self {
+        self.glyph = Some(draw);
+        self
+    }
+
+    /// When `true`, Rune skips painting caption button fills and glyphs while keeping the
+    /// non-client hit-test rectangles (`HTMINBUTTON`, `HTMAXBUTTON`, `HTCLOSE`) and accessibility
+    /// buttons, so the app can draw its own controls underneath.
+    pub const fn hide_glyphs(mut self, hide: bool) -> Self {
+        self.hide_glyphs = hide;
+        self
+    }
+}
+
+impl Default for CaptionStyle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for CaptionStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.button_width == other.button_width
+            && self.button_height == other.button_height
+            && self.gap == other.gap
+            && self.trailing_inset == other.trailing_inset
+            && self.top_inset == other.top_inset
+            && self.radius == other.radius
+            && self.hover_fill == other.hover_fill
+            && self.press_fill == other.press_fill
+            && self.hover_symbol == other.hover_symbol
+            && self.press_symbol == other.press_symbol
+            && self.close_hover_fill == other.close_hover_fill
+            && self.close_press_fill == other.close_press_fill
+            && self.close_hover_symbol == other.close_hover_symbol
+            && self.close_press_symbol == other.close_press_symbol
+            && match (self.glyph, other.glyph) {
+                (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.hide_glyphs == other.hide_glyphs
+    }
+}
 
 /// The app draws its own titlebar across the top of the window, `height` points tall
 /// (`App::titlebar`, `WindowSpec::titlebar`). Plain data, the same on every platform:
@@ -34,6 +228,7 @@ pub struct Titlebar {
     traffic_lights: Option<(f32, f32)>,
     controls: bool,
     own_frame: bool,
+    caption: CaptionStyle,
 }
 
 impl Titlebar {
@@ -41,7 +236,7 @@ impl Titlebar {
     pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
 
     pub const fn new(height: f32) -> Self {
-        Self { height, traffic_lights: None, controls: true, own_frame: false }
+        Self { height, traffic_lights: None, controls: true, own_frame: false, caption: CaptionStyle::new() }
     }
 
     /// macOS: the close button's top-left, in points from the window's top-left, for this
@@ -64,6 +259,18 @@ impl Titlebar {
     pub const fn controls(mut self, shown: bool) -> Self {
         self.controls = shown;
         self
+    }
+
+    /// Windows: the caption buttons' size, insets, corner radius, hover and press fills and
+    /// glyphs (or none). Ignored elsewhere.
+    pub const fn caption_style(mut self, style: CaptionStyle) -> Self {
+        self.caption = style;
+        self
+    }
+
+    /// The caption button style [`Self::caption_style`] set, or Windows 11's.
+    pub fn caption(&self) -> CaptionStyle {
+        self.caption
     }
 
     pub fn height(&self) -> f32 {

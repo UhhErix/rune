@@ -1000,7 +1000,7 @@ pub use theme::Theme;
 #[cfg(feature = "full-runtime")]
 pub use time::LocalTime;
 #[cfg(feature = "full-runtime")]
-pub use titlebar::{ChromeInsets, Titlebar};
+pub use titlebar::{CaptionGlyph, CaptionStyle, ChromeInsets, Titlebar};
 #[cfg(feature = "full-runtime")]
 pub use tok::{Family, OpticalSize, TextStyle};
 #[cfg(feature = "full-runtime")]

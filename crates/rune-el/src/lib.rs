@@ -327,6 +327,6 @@ pub use window::backdrop::WindowBackdrop;
 pub use window::color_scheme::ColorScheme;
 pub use window::resize::{ResizeAnchor, ResizeEdge};
 pub use window::system_chrome::{Orientations, ScreenEdges, StatusBarStyle, SystemChrome};
-pub use window::titlebar::{ChromeInsets, Titlebar};
+pub use window::titlebar::{CaptionGlyph, CaptionStyle, ChromeInsets, Titlebar};
 pub use window::wide_color::{WideColorBlend, WideColorDepth};
 pub use window::wm_state::{DecorationMode, TiledEdges, WindowActions, WindowManagerState};
