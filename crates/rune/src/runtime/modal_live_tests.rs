@@ -234,7 +234,15 @@ fn keyed_view(s: &App, _: &mut Cx<App>) -> El {
                 s.log.push("layer");
                 true
             })
-            .on_escape(|s: &mut App, _| s.log.push("escape")),
+            .on_escape(|s: &mut App, _| s.log.push("escape"))
+            .on_menu_shortcut(|s: &mut App, _: &KeyEvent, _| {
+                s.log.push("shortcut");
+                true
+            })
+            .on_menu_bar_key(|s: &mut App, _: &KeyEvent, _| {
+                s.log.push("menu-bar");
+                true
+            }),
     );
     let mut root = col().key("root").size(300.0, 300.0).child(bar);
     if s.open {
@@ -260,16 +268,23 @@ fn keys_never_reach_a_live_node_while_the_modal_is_open() {
     rt.frame(0.0);
     rt.update(|s, _| s.open = true);
     rt.frame(0.0);
-    for key in [Key::Text("x".into()), Key::Enter] {
-        rt.key(KeyEvent {
-            key,
-            mods: Mods::default(),
-        });
+    let ctrl = Mods {
+        cmd: true,
+        ctrl: true,
+        ..Mods::default()
+    };
+    for (key, mods) in [
+        (Key::Text("x".into()), Mods::default()),
+        (Key::Enter, Mods::default()),
+        (Key::Text("s".into()), ctrl),
+        (Key::Function(10), Mods::default()),
+    ] {
+        rt.key(KeyEvent { key, mods });
         rt.frame(0.0);
     }
     assert!(
         rt.state.log.is_empty(),
-        "the live node's key layer and default button stay quiet: {:?}",
+        "the live node's key layer, default button, menu shortcut and menu-bar key stay quiet: {:?}",
         rt.state.log
     );
     rt.key(KeyEvent {

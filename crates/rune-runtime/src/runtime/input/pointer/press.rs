@@ -300,7 +300,9 @@ impl RuntimeCore {
             self.pointer.clear_press_clicks();
             let now = self.input_clock();
             self.host.titlebar.press_empty(now, x, y, self.double_click_interval, touch);
-            if !touch && self.kbd.focus.path().is_some() && !self.armed_marker_in_focused_caret_host() {
+            // A press on bare `.hit()` content live through the open modal blurs no field while a
+            // window modal is open: the modal keeps the keyboard it trapped.
+            if !touch && self.kbd.focus.path().is_some() && !self.armed_marker_in_focused_caret_host() && !self.has_window_modal() {
                 self.frame.queue.push(Action::Blur);
             }
             if !touch {
@@ -312,6 +314,12 @@ impl RuntimeCore {
         let pending = self.pointer.press.take_first();
         if self.node_disabled(ti) {
             if !self.node_press_disabled(ti) && self.tree.nodes[ti].handlers.on_press.is_some() {
+                // A live (`El::modal_live`) control still dismisses the open outside-press modals.
+                if self.kbd.live_through(ti) {
+                    for i in self.kbd.outside_modals().to_vec() {
+                        self.frame.queue.push(Action::Dismiss(self.tree.nodes[i].path.to_string()));
+                    }
+                }
                 return self.begin_aria_disabled_press(ti, x, y, prev_pos, touch, activation);
             }
             let _ = self.disarm_space_for_pointer(None);

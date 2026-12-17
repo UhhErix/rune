@@ -250,7 +250,8 @@ impl RuntimeCore {
                 .handlers
                 .get()
                 .is_some_and(|h| h.menu_bar_key.is_some());
-            if !has || !self.allowed(i) || self.subtree_exiting(i) || self.subtree_unmounted(i) {
+            // A node live through the open modal (`El::modal_live`) is pointer-only.
+            if !has || !self.allowed(i) || self.kbd.live_through(i) || self.subtree_exiting(i) || self.subtree_unmounted(i) {
                 continue;
             }
             if self.focus_inside_layer(i) {
@@ -298,7 +299,8 @@ impl RuntimeCore {
             let has = self.tree.nodes[i].handlers.get().is_some_and(|h| {
                 if fallback { h.menu_shortcut_fallback.is_some() } else { h.menu_shortcut.is_some() }
             });
-            if !has || !self.allowed(i) || self.subtree_exiting(i) || self.subtree_unmounted(i) {
+            // A node live through the open modal (`El::modal_live`) is pointer-only.
+            if !has || !self.allowed(i) || self.kbd.live_through(i) || self.subtree_exiting(i) || self.subtree_unmounted(i) {
                 continue;
             }
             if self.focus_inside_layer(i) {
