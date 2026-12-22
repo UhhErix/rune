@@ -4,7 +4,7 @@
 //! breakpoint differs. Identical rules share a class.
 
 use std::borrow::Cow;
-use rune_core::fx::{FxHashMap, FxHashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use super::ExportNode;
@@ -215,8 +215,7 @@ fn lcs_matches<'a>(
         return Vec::new();
     }
     // Store indices in descending order so one incoming node can never chain onto itself in `tails`.
-    let mut by_path: FxHashMap<&'a str, Vec<usize>> =
-        FxHashMap::with_capacity_and_hasher(merged.len(), Default::default());
+    let mut by_path: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(merged.len());
     for (i, m) in merged.iter().enumerate().rev() {
         if m.found[k].is_none() {
             by_path.entry(m.rep.path.as_str()).or_default().push(i);
@@ -303,7 +302,7 @@ fn flatten_merged<'a>(roots: Vec<MergedNode<'a>>) -> Vec<FlatNode<'a>> {
     out
 }
 
-fn emit_attrs<'a>(node: &FlatNode<'a>, seen_ids: Option<&mut FxHashSet<String>>) -> Cow<'a, str> {
+fn emit_attrs<'a>(node: &FlatNode<'a>, seen_ids: Option<&mut HashSet<String>>) -> Cow<'a, str> {
     let mut attrs = Cow::Borrowed(node.rep.attrs.as_ref());
     if let Some(seen) = seen_ids {
         let dup_id = find_attr(&attrs, "id").is_some_and(|id| !seen.insert(id.to_owned()));
@@ -433,6 +432,41 @@ fn escaped_css_len(s: &str) -> usize {
     len
 }
 
+const DECL_MAP_THRESHOLD: usize = 8;
+
+/// Formats `props` for one node at one breakpoint into `out`, preserving last-wins semantics when
+/// `decls` repeats a property and falling back to [`initial`]. Reuses a SipHash map only when both
+/// lists exceed [`DECL_MAP_THRESHOLD`] so small nodes allocate nothing.
+fn write_node_decls<'a>(
+    out: &mut String,
+    tag: &'static str,
+    props: &[&'static str],
+    decls: &'a [(&'static str, Cow<'static, str>)],
+    decl_map: &mut HashMap<&'static str, &'a str>,
+) {
+    out.clear();
+    let use_map = decls.len() > DECL_MAP_THRESHOLD && props.len() > DECL_MAP_THRESHOLD;
+    if use_map {
+        decl_map.clear();
+        for entry in decls {
+            decl_map.insert(entry.0, entry.1.as_ref());
+        }
+    }
+    for (idx, &p) in props.iter().enumerate() {
+        if idx > 0 {
+            out.push(';');
+        }
+        let found: Option<&'a str> = if use_map {
+            decl_map.get(p).copied()
+        } else {
+            decls.iter().rev().find(|entry| entry.0 == p).map(|entry| entry.1.as_ref())
+        };
+        out.push_str(p);
+        out.push(':');
+        out.push_str(found.unwrap_or_else(|| initial(tag, p)));
+    }
+}
+
 /// Same as [`page`], plus the total number of elements emitted in the merged HTML body.
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, String, usize) {
@@ -475,10 +509,15 @@ fn escaped_css_len(s: &str) -> usize {
         return Err(min_css_bytes);
     }
 
-    // Per range: declaration text to class name.
-    let mut classes: Vec<FxHashMap<String, String>> = vec![FxHashMap::default(); width_count];
-    let mut node_classes: Vec<Vec<String>> = Vec::with_capacity(count);
+    // Per range: declaration text to interned class ID in `class_names`.
+    let mut classes: Vec<HashMap<String, u32>> = vec![HashMap::new(); width_count];
+    let mut class_names: Vec<String> = Vec::new();
+    // Flat CSR table of assigned class IDs per merged node (`node_class_offs.len() == count + 1`).
+    let mut node_class_offs: Vec<usize> = Vec::with_capacity(count + 1);
+    node_class_offs.push(0);
+    let mut node_class_ids: Vec<u32> = Vec::with_capacity(count);
     let mut props: Vec<&'static str> = Vec::new();
+    let mut decl_map: HashMap<&'static str, &str> = HashMap::new();
     let mut decl_buf = String::new();
     let mut last_buf = String::new();
     for node in &flat {
@@ -493,34 +532,19 @@ fn escaped_css_len(s: &str) -> usize {
         if node.found.iter().any(Option::is_none) && !props.contains(&"display") {
             props.push("display");
         }
-        let mut mine = Vec::new();
         let mut has_last = false;
-        for (k, n) in node.found.iter().enumerate() {
+        for (k, n) in node.found.iter().copied().enumerate() {
             let text_str: &str = match n {
                 None => "display:none",
                 Some(n) => {
-                    decl_buf.clear();
-                    for (idx, p) in props.iter().enumerate() {
-                        if idx > 0 {
-                            decl_buf.push(';');
-                        }
-                        let v = n
-                            .decls
-                            .iter()
-                            .rev()
-                            .find(|(q, _)| q == p)
-                            .map_or_else(|| initial(node.rep.tag, p), |(_, v)| v.as_ref());
-                        decl_buf.push_str(p);
-                        decl_buf.push(':');
-                        decl_buf.push_str(v);
-                    }
+                    write_node_decls(&mut decl_buf, node.rep.tag, &props, &n.decls, &mut decl_map);
                     decl_buf.as_str()
                 }
             };
             // Only the base width writes a rule that sets nothing.
             if (!has_last || last_buf.as_str() != text_str) && !(k == 0 && text_str.is_empty()) {
-                let name = if let Some(existing) = classes[k].get(text_str) {
-                    existing.clone()
+                let id = if let Some(&existing) = classes[k].get(text_str) {
+                    existing
                 } else {
                     let name = class_name(k, classes[k].len());
                     if let Some(limit) = max_bytes {
@@ -534,37 +558,42 @@ fn escaped_css_len(s: &str) -> usize {
                             return Err(min_css_bytes);
                         }
                     }
-                    classes[k].insert(text_str.to_owned(), name.clone());
-                    name
+                    let id = u32::try_from(class_names.len())
+                        .expect("exported CSS class count exceeds u32::MAX");
+                    class_names.push(name);
+                    classes[k].insert(text_str.to_owned(), id);
+                    id
                 };
-                mine.push(name);
+                node_class_ids.push(id);
             }
             last_buf.clear();
             last_buf.push_str(text_str);
             has_last = true;
         }
-        node_classes.push(mine);
+        node_class_offs.push(node_class_ids.len());
     }
 
     let mut writer = BoundedWriter::new(base_bytes, max_bytes);
     let mut css = String::new();
     writer.push_str(&mut css, BASE_CSS)?;
+    let mut sorted: Vec<(&str, u32)> = Vec::new();
     for (k, rules) in classes.iter().enumerate() {
         if rules.is_empty() {
             continue;
         }
-        let mut sorted: Vec<(&String, &String)> = rules.iter().collect();
-        rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| {
-            (a.1.len(), a.1) < (b.1.len(), b.1)
-        });
+        // Class IDs grow monotonically with creation order, matching `(name.len(), name)` within
+        // each breakpoint range.
+        sorted.clear();
+        sorted.extend(rules.iter().map(|(decls, &id)| (decls.as_str(), id)));
+        rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| a.1 < b.1);
         if k > 0 {
             decl_buf.clear();
             write!(decl_buf, "@media (min-width:{}px){{", widths[k].0).ok();
             writer.push_str(&mut css, &decl_buf)?;
         }
-        for (decls, name) in sorted {
+        for &(decls, id) in &sorted {
             writer.push(&mut css, '.')?;
-            writer.push_str(&mut css, name)?;
+            writer.push_str(&mut css, &class_names[id as usize])?;
             writer.push(&mut css, '{')?;
             writer.push_css_str(&mut css, decls, escape_css)?;
             writer.push(&mut css, '}')?;
@@ -576,9 +605,10 @@ fn escaped_css_len(s: &str) -> usize {
 
     let mut body = String::new();
     let mut open: Vec<&'static str> = Vec::new();
-    let mut seen_ids: Option<FxHashSet<String>> = (width_count > 1).then(FxHashSet::default);
+    let mut seen_ids: Option<HashSet<String>> = (width_count > 1).then(HashSet::new);
     let mut scroll_emitted = false;
-    for (node, cls) in flat.iter().zip(&node_classes) {
+    for (node_idx, node) in flat.iter().enumerate() {
+        let cls = &node_class_ids[node_class_offs[node_idx]..node_class_offs[node_idx + 1]];
         while open.len() > node.depth
             && let Some(tag) = open.pop()
         {
@@ -604,11 +634,11 @@ fn escaped_css_len(s: &str) -> usize {
                 writer.push(&mut body, 't')?;
                 sep = true;
             }
-            for c in cls {
+            for &id in cls {
                 if sep {
                     writer.push(&mut body, ' ')?;
                 }
-                writer.push_str(&mut body, c)?;
+                writer.push_str(&mut body, &class_names[id as usize])?;
                 sep = true;
             }
             writer.push(&mut body, '"')?;

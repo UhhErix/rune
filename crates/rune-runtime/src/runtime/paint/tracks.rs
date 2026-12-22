@@ -309,12 +309,12 @@ impl LiveColors {
         if self.shadow && let Some(c) = old.vis.shadows.first().map(|s| s.color)
             && new.vis.shadows.first().is_some_and(|s| s.color != c)
         {
-            new.vis.cold_mut().shadows[0].color = c;
+            new.vis.cold_mut().shadows.make_mut()[0].color = c;
         }
         for k in 0..2 {
             if self.gradient[k] && let Some(c) = old.vis.gradient.as_deref().map(|g| g[k])
                 && new.vis.gradient.as_deref().is_some_and(|g| g[k] != c)
-                && let Some(g) = new.vis.cold_mut().gradient.as_deref_mut()
+                && let Some(g) = new.vis.cold_mut().gradient.as_mut().map(std::rc::Rc::make_mut)
             {
                 g[k] = c;
             }
@@ -565,8 +565,9 @@ impl LiveColors {
         return false;
     }
     let plain_cold = |nd: &Node| {
-        nd.cold.get().is_none_or(|c| {
-            c.transition.is_none()
+        !nd.has_inline_cold()
+            && nd.cold.get().is_none_or(|c| {
+                c.transition.is_none()
                 && c.rare.get().is_none_or(|r| {
                     r.matched.is_none()
                         && r.matched_motion.is_none()
@@ -579,7 +580,7 @@ impl LiveColors {
                         && r.frame_motion.is_none()
                         && r.opacity_motion.is_none()
                 })
-        })
+            })
     };
     new_geom.local(nodes, i) == old_geom.local(&tree.nodes, o_idx)
         && n.hidden() == o.hidden()

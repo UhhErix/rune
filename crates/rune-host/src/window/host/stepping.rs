@@ -485,8 +485,6 @@ impl Host {
     }
 
     #[doc(hidden)] pub fn apply_placement(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
         let (Some(request), Some(w)) = (&self.placement, &self.win) else { return };
         if is_wayland(event_loop) { return; }
         #[cfg(target_os = "macos")]
@@ -612,7 +610,6 @@ impl Host {
     /// surface size changed.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn sync_surface_size(&mut self) -> bool {
-        self.revoke_metal_pose_lease();
         let Some(w) = self.win.as_mut() else { return false };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let size = w.window.inner_size();
@@ -677,6 +674,8 @@ impl Host {
     #[doc(hidden)] pub fn land_frame(&mut self) {
         let moving = FrameMove::take_moving(&mut self.frame_move);
         #[cfg(target_os = "macos")]
+        let did_land = moving.is_some();
+        #[cfg(target_os = "macos")]
         let landed = if let Some(w) = &mut self.win {
             w.present_with_transaction(false);
             w.set_live_resize(false);
@@ -698,6 +697,9 @@ impl Host {
                 self.app.rt_mut().push_frame_landed(crate::FrameLanded { frame, superseded: false });
             }
             self.sync_origin();
+            if did_land {
+                self.sync_surface_size();
+            }
         }
         #[cfg(not(target_os = "macos"))]
         let _ = moving;

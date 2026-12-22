@@ -2,6 +2,14 @@
 
 use super::*;
 
+#[inline]
+fn valid_no_wrap_range(text: &str, len: usize, r: std::ops::Range<usize>) -> Option<(u32, u32)> {
+    let start = r.start.min(len);
+    let end = r.end.min(len);
+    (start < end && text.is_char_boundary(start) && text.is_char_boundary(end))
+        .then_some((start as u32, end as u32))
+}
+
 fn for_each_valid_no_wrap_range(
     text: &str,
     ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
@@ -10,10 +18,8 @@ fn for_each_valid_no_wrap_range(
     let len = text.len().min(u32::MAX as usize);
     let mut added = false;
     for r in ranges {
-        let start = r.start.min(len);
-        let end = r.end.min(len);
-        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
-            push((start as u32, end as u32));
+        if let Some(range) = valid_no_wrap_range(text, len, r) {
+            push(range);
             added = true;
         }
     }
@@ -77,6 +83,7 @@ impl El {
         /// ```
         [fn(e)] nowrap / set_nowrap() => {
             if let Some(t) = &mut e.text {
+                if t.truncate || t.truncate_fade { TextSpec::ensure_unsealed_isolates(t); }
                 t.wrap = false;
                 t.set_wrap_anywhere(false);
             }
@@ -240,13 +247,25 @@ impl El {
             }
             return self;
         }
-        if let Some(t) = &mut self.text {
+        self.unseal_text_isolates();
+        let Some(len) = self.text.as_deref().map(|t| t.content.len().min(u32::MAX as usize)) else {
+            return self;
+        };
+        let mut iter = ranges.into_iter();
+        let first = self
+            .text
+            .as_deref()
+            .and_then(|t| iter.find_map(|r| valid_no_wrap_range(&t.content, len, r)));
+        if let Some(first) = first
+            && let Some(t) = &mut self.text
+        {
             let t: &mut TextSpec = t;
-            let cold = &mut t.cold;
-            if for_each_valid_no_wrap_range(&t.content, ranges, |r| cold.no_wrap_ranges.push(r)) {
-                merge_no_wrap_ranges(&mut cold.no_wrap_ranges);
-                t.clear_shape();
-            }
+            let content: &str = &t.content;
+            let dst = &mut t.cold.no_wrap_ranges;
+            dst.push(first);
+            dst.extend(iter.filter_map(|r| valid_no_wrap_range(content, len, r)));
+            merge_no_wrap_ranges(dst);
+            t.clear_shape();
         }
         self
     }
@@ -315,6 +334,7 @@ impl El {
         self.text.as_ref().is_some_and(|t| t.wrap)
     }
 
+    #[inline]
     fn set_elide(&mut self, elide: Elide) {
         // A field's caret and selection index its own text, which a cut would break.
         if self.cold.input.is_some() {
@@ -329,24 +349,22 @@ impl El {
     }
 
     /// One unwrapped line that shrinks with its parent; `cut` sets how an overflow is cut.
+    #[inline]
     fn one_line(mut self, cut: impl FnOnce(&mut TextSpec)) -> Self {
         self.set_one_line(cut);
         self
     }
 
+    #[inline]
     fn set_one_line(&mut self, cut: impl FnOnce(&mut TextSpec)) {
-        if let Some(t) = &mut self.text {
+        if let Some(t) = self.text.as_mut() {
+            TextSpec::ensure_unsealed_isolates(t);
             t.wrap = false;
             t.set_wrap_anywhere(false);
             t.max_lines = 0;
             cut(t);
         }
-        if self.style.flex_shrink() == 0.0 {
-            self.style.set_flex_shrink(1.0);
-        }
-        if self.style.min_size().width.is_auto() {
-            self.style.set_min_width(length(0.0));
-        }
+        self.style.ensure_shrink_and_min_w_zero();
     }
 
     /// Wrapped text that stops after `lines` lines, "…" ending the last when more would follow,
@@ -517,6 +535,7 @@ fn reveal_duration(seconds: f32) -> f32 {
     }
 }
 
+#[inline]
 fn clear_middle_truncate_cold(t: &mut TextSpec) {
     if t.cold.get().is_some_and(|c| c.middle_truncate.is_some() || c.middle_truncate_options.is_some()) {
         t.cold.middle_truncate = None;

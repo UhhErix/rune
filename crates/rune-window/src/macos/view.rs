@@ -26,11 +26,11 @@ use rune_objc::{
 
 use super::DEVICE_ID;
 use super::app::RuneApplicationDelegate;
-use super::cursor::{default_cursor, invisible_cursor};
+use super::cursor::default_cursor;
 use super::gestures::{
-    CursorRectKind, PHASE_BEGAN, PHASE_CANCELLED, PHASE_CHANGED, PHASE_ENDED, PHASE_MAY_BEGIN,
-    PHASE_NONE, PHASE_STATIONARY, cursor_rect_action, cursor_rect_inset_flags, gesture_phase,
-    mouse_moved_tracking_options, physical_position_key, scroll_wheel_phase, swipe_button,
+    PHASE_BEGAN, PHASE_CANCELLED, PHASE_CHANGED, PHASE_ENDED, PHASE_MAY_BEGIN, PHASE_NONE,
+    PHASE_STATIONARY, gesture_phase, mouse_moved_tracking_options, physical_position_key,
+    scroll_wheel_phase, swipe_button,
 };
 use super::hooks::{
     ActiveDirectKeyDown, KeyMetadataQueue, has_standard_menu_handler,
@@ -47,7 +47,7 @@ use super::objc::{
 use super::view_ime::{LazyInputContext, MacosIme};
 use super::window::RuneWindow;
 use crate::dpi::{LogicalPosition, LogicalSize};
-use crate::event::{DeviceEvent, ElementState, Modifiers, MouseScrollDelta, WindowEvent};
+use crate::event::{DeviceEvent, ElementState, Modifiers, MouseScrollDelta, MouseScrollSource, WindowEvent};
 use crate::platform::macos::{
     MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
 };
@@ -753,40 +753,6 @@ impl RuneView {
         }
     }
 
-    fn handle_reset_cursor_rects(&self) {
-        let bounds = self.bounds();
-        let cursor_state = self.ivars().cursor_state.borrow();
-        let is_default_arrow = cursor_state.visible
-            && cursor_state.cursor.is_equal(Some(default_cursor().as_any_object()));
-        let (inset_edges, inset_top) = if cursor_state.visible && !is_default_arrow {
-            NSView::window(self)
-                .map_or((false, false), |w| cursor_rect_inset_flags(w.style_mask()))
-        } else {
-            (false, false)
-        };
-        match cursor_rect_action(
-            cursor_state.visible,
-            is_default_arrow,
-            bounds,
-            inset_edges,
-            inset_top,
-        ) {
-            None => {}
-            Some((CursorRectKind::Invisible, rect)) => {
-                let cursor = invisible_cursor();
-                // SAFETY: `self` and `cursor` are live main-thread AppKit objects.
-                unsafe { let (): () = msg_send![self, addCursorRect: rect, cursor: cursor.as_ptr()]; }
-            }
-            Some((CursorRectKind::Custom, rect)) => {
-                // SAFETY: `self` and `cursor_state.cursor` are live main-thread AppKit objects.
-                unsafe {
-                    let (): () =
-                        msg_send![self, addCursorRect: rect, cursor: cursor_state.cursor.as_ptr()];
-                }
-            }
-        }
-    }
-
     fn handle_cancel_operation(&self) {
         // SAFETY: AppKit invokes `cancelOperation:` on the main thread.
         let app = unsafe { NSApplication::shared_application() };
@@ -813,7 +779,7 @@ impl RuneView {
         if self.ivars().app_delegate.allows_device_events() {
             self.ivars().app_delegate.maybe_queue_device_event(DeviceEvent::MouseWheel { delta });
         }
-        self.queue_event(WindowEvent::MouseWheel { device_id: DEVICE_ID, delta, phase });
+        self.queue_event(WindowEvent::MouseWheel { device_id: DEVICE_ID, delta, phase, source: MouseScrollSource::Unknown });
     }
 
     fn handle_swipe(&self, event: &NSEvent) {

@@ -15,7 +15,7 @@ use super::key_index::Relations;
 use super::roles::{self, RoleCtx};
 use super::text;
 use super::tree::{self, Walk, WalkFlags, element_id, mix, rect};
-use crate::el::{A11yMore, Checked};
+use crate::el::Checked;
 use crate::runtime::Node;
 use crate::runtime::semantic::SemanticView;
 use crate::{AutoComplete, Current, HasPopup, Orientation};
@@ -60,7 +60,7 @@ use crate::{AutoComplete, Current, HasPopup, Orientation};
     if view.node_is_secure(i) {
         return None;
     }
-    let n = view.nodes().get(i)?;
+    let n = view.get_node(i)?;
     let input = n.input.as_deref();
     let text_spec = n.text_spec().filter(|_| input.is_none());
     let resolved_role = role(view, i);
@@ -127,7 +127,7 @@ use crate::{AutoComplete, Current, HasPopup, Orientation};
 
 /// Node `i`'s role in the tree, or `None` when it joins its parent.
 #[doc(hidden)] pub fn role(view: SemanticView<'_>, i: usize) -> Option<Role> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let text_spec = n.text_spec().filter(|_| n.input.is_none());
     let has_text = text_spec.is_some_and(|t| !text::spoken_text(t).trim().is_empty() || t.redacted);
     role_with_text(view, i, has_text, None)
@@ -158,7 +158,7 @@ fn role_with_text(
     has_text: bool,
     can_focus_override: Option<bool>,
 ) -> Option<Role> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let handlers = n.handlers.get();
     let input = n.input.as_deref();
     // A group that takes its own keys and no press (a game's surface: arrows, Space) is
@@ -198,7 +198,7 @@ fn role_with_text(
 /// or `None` when unset, empty/whitespace-only, or the element has no valid accessible role
 /// (WAI-ARIA 1.2 `aria-roledescription`).
 #[doc(hidden)] pub fn role_description<'a>(view: SemanticView<'a>, i: usize) -> Option<&'a str> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let desc = n.a11y.more.as_deref()?.role_description.as_deref()?;
     if desc.trim().is_empty() {
         return None;
@@ -210,7 +210,7 @@ fn role_with_text(
     let has_role = if n.role() == "group" {
         n.explicit_group() || !matches!(resolved, Role::Group | Role::ScrollView)
     } else {
-        n.input.is_some() || roles::spec(n.role()).is_some()
+        n.input.is_some() || roles::index(n.role()).is_some()
     };
     has_role.then_some(desc)
 }
@@ -225,37 +225,37 @@ fn role_with_text(
 /// children and [`content_prints`]), paired with a narrower `text_sub_print` covering only the
 /// inputs read by [`text::text_nodes`] (`0` when `i` has no reusable non-`lines_box` sub-nodes).
 #[doc(hidden)] pub fn print_with_sub(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &Walk, rels: &Relations<'_>) -> (u64, u64) {
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     let mut h = rune_core::fx::FxHasher::default();
     (resolved_role as u8, n.role(), &n.key, &n.label, &n.help, n.help_cut, view.node_help_text(i)).hash(&mut h);
     (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.node_press_disabled(i),
         view.has_image_menu(i), n.a11y.live, n.explicit_group()).hash(&mut h);
-    if let Some(m) = n.a11y.more.as_deref()
-        && *m != A11yMore::default()
+    if let Some(idx) = n.a11y.more.as_ref().and_then(crate::el::A11yMoreBox::index) {
+        idx.hash(&mut h);
+    }
+    if let Some(m) = n.a11y.more.as_ref().and_then(crate::el::A11yMoreBox::full)
+        && !m.is_non_index_empty()
     {
-        (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.sorted,
-            m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
-        (m.row_span, m.column_span).hash(&mut h);
+        (&m.description, &m.value, &m.shortcut, m.flags, m.sorted).hash(&mut h);
         (&m.role_description, m.has_popup, m.orientation, m.auto_complete, m.current, m.list_start).hash(&mut h);
         [m.labelled_by.as_deref(), m.described_by.as_deref()].map(|k| k.and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j))).hash(&mut h);
         (m.proxy.clip, m.proxy.scroll_y.map(|v| v.map(f64::to_bits)), m.proxy.selected,
             m.proxy.actions, m.proxy.text_actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.flags.has(WalkFlags::DELEGATED_A11Y)).hash(&mut h);
         if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
-        [m.controls.as_deref(), m.owns.as_deref()].map(|k| k.and_then(|k| rels.related_target(view, i, k)).map(|j| nodes[j].id.0)).hash(&mut h);
+        [m.controls.as_deref(), m.owns.as_deref()].map(|k| k.and_then(|k| rels.related_target(view, i, k)).map(|j| view.node(j).id.0)).hash(&mut h);
         m.labelled_by
             .as_deref()
             .and_then(|k| rels.keyed(view, i, k))
             .filter(|&j| in_tree(view, j) && !view.node_is_secure(j))
-            .map(|j| nodes[j].id.0)
+            .map(|j| view.node(j).id.0)
             .hash(&mut h);
     }
     if n.owns_portal() && !n.is_secure() {
         for j in rels.portal_owned(view, i) {
-            nodes[j].id.0.hash(&mut h);
+            view.node(j).id.0.hash(&mut h);
         }
     }
-    rels.active_descendant(view, i).map(|j| nodes[j].id.0).hash(&mut h);
+    rels.active_descendant(view, i).map(|j| view.node(j).id.0).hash(&mut h);
     n.text_cut(view.geom(), view.scale()).hash(&mut h);
     let secure = n.is_secure();
     let node_secure = secure || view.node_is_secure(i);
@@ -400,7 +400,7 @@ fn role_with_text(
     h: &mut rune_core::fx::FxHasher,
     text_content_hash: &mut u64,
 ) {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let e = &input.edit;
     if !secure {
         if !has_long_key || e.preedit().is_some() {
@@ -446,7 +446,7 @@ fn role_with_text(
 /// Signature of a live region's spoken content and politeness (`Polite` or `Assertive`),
 /// independent of layout geometry. `None` when the element is not an active live root.
 #[doc(hidden)] pub fn live_sig(view: SemanticView<'_>, i: usize, content_print: u64, rels: &Relations<'_>) -> Option<u64> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let live = n.a11y.live.or_else(|| roles::default_live(n.role()))?;
     if live == crate::LiveRegion::Off { return None; }
     let mut h = rune_core::fx::FxHasher::default();
@@ -478,20 +478,18 @@ fn role_with_text(
 /// own text or label, and its descendants', folded bottom-up. Zero for nodes whose role
 /// doesn't read it.
 #[doc(hidden)] pub fn content_prints(view: SemanticView<'_>) -> Vec<u64> {
-    let nodes = view.nodes();
-    let mut sub = vec![0u64; nodes.len()];
-    for j in (0..nodes.len()).rev() {
-        let n = &nodes[j];
+    let mut sub = vec![0u64; view.nodes().len()];
+    super::for_each_rev_preorder_all(view, |j| {
+        let n = view.node(j);
         sub[j] = mix(sub[j], tree::own_content_print(n));
         if let Some(p) = n.parent() { sub[p] = mix(sub[p], sub[j]); }
-    }
+    });
     sub
 }
 
 /// Node `i` as an AccessKit node of `resolved_role`, without its children.
 #[doc(hidden)] pub fn build_node(view: SemanticView<'_>, i: usize, resolved_role: Role, w: &Walk, rels: &Relations<'_>) -> AkNode {
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     let handlers = n.handlers.get();
     let input = n.input.as_deref();
     let secure = n.is_secure();
@@ -569,10 +567,10 @@ fn role_with_text(
             .and_then(|k| rels.keyed(view, i, k))
             .filter(|&j| in_tree(view, j) && !view.node_is_secure(j))
         {
-            node.set_labelled_by(vec![element_id(nodes[j].id)]);
+            node.set_labelled_by(vec![element_id(view.node(j).id)]);
         }
         if let Some(j) = m.controls.as_deref().and_then(|k| rels.related_target(view, i, k)) {
-            node.set_controls(vec![element_id(nodes[j].id)]);
+            node.set_controls(vec![element_id(view.node(j).id)]);
         }
         if let Some(v) = m.value.as_deref() { node.set_value(v); }
         if let Some(r) = m.range {
@@ -581,22 +579,24 @@ fn role_with_text(
             node.set_max_numeric_value(r.max);
             if let Some(step) = r.step { node.set_numeric_value_step(step); }
         }
-        if let Some(keys) = m.shortcut.as_deref() { node.set_keyboard_shortcut(keys); }
-        if let Some((pos, _)) = m.set { node.set_position_in_set(pos.saturating_sub(1)); }
-        if let Some(rows) = m.row_count { node.set_row_count(rows as usize); }
-        if let Some(cols) = m.column_count { node.set_column_count(cols as usize); }
-        if let Some(r) = m.row_index { node.set_row_index((r as usize).saturating_sub(1)); }
-        if let Some(c) = m.column_index { node.set_column_index((c as usize).saturating_sub(1)); }
-        if let Some(r) = m.row_span { node.set_row_span(r.get() as usize); }
-        if let Some(c) = m.column_span { node.set_column_span(c.get() as usize); }
+        if let Some(keys) = m.shortcut.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            node.set_keyboard_shortcut(keys);
+        }
+        if let Some((pos, _)) = n.a11y.set() { node.set_position_in_set(pos.saturating_sub(1)); }
+        if let Some(rows) = n.a11y.row_count() { node.set_row_count(rows as usize); }
+        if let Some(cols) = n.a11y.column_count() { node.set_column_count(cols as usize); }
+        if let Some(r) = n.a11y.row_index() { node.set_row_index((r as usize).saturating_sub(1)); }
+        if let Some(c) = n.a11y.column_index() { node.set_column_index((c as usize).saturating_sub(1)); }
+        if let Some(r) = n.a11y.row_span() { node.set_row_span(r.get() as usize); }
+        if let Some(c) = n.a11y.column_span() { node.set_column_span(c.get() as usize); }
     }
     let mut owns = Vec::new();
     if let Some(j) = more.and_then(|m| m.owns.as_deref()).and_then(|k| rels.related_target(view, i, k)) {
-        owns.push(element_id(nodes[j].id));
+        owns.push(element_id(view.node(j).id));
     }
     if n.owns_portal() && !secure {
         for j in rels.portal_owned(view, i) {
-            let id = element_id(nodes[j].id);
+            let id = element_id(view.node(j).id);
             if !owns.contains(&id) { owns.push(id); }
         }
     }
@@ -678,7 +678,7 @@ fn role_with_text(
     {
         node.set_bounds(bounds);
     }
-    if let Some(j) = rels.active_descendant(view, i) { node.set_active_descendant(element_id(nodes[j].id)); }
+    if let Some(j) = rels.active_descendant(view, i) { node.set_active_descendant(element_id(view.node(j).id)); }
     if let Some(input) = input {
         if !input.single_line && !secure { node.set_multiline(); }
         text::input_props(view, i, input, &mut node);

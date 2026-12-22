@@ -376,31 +376,68 @@ struct Entry {
 
 const SHARED_SPAN_CACHE_BYTES: usize = 1 << 20;
 
-enum CachedThemedSpans {
+/// Cached themed spans for a settled source prefix: compact 24-byte [`rune::ColorSpan`]s when no
+/// emitted token configures a font weight in `theme`, or full 92-byte [`rune::Span`]s otherwise.
+#[derive(Clone)]
+pub(crate) enum ThemedSpans {
     Full(Rc<[rune::Span]>),
     Color(Rc<[rune::ColorSpan]>),
+}
+
+/// Verified append-only identity for a contiguous verbatim code slice inside a streaming source,
+/// letting the streaming lexer skip full-prefix hashing across monotonic appends.
+#[cfg_attr(not(all(feature = "syntax", any(feature = "markdown", test))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedSyntaxStream {
+    pub(crate) source_id: u64,
+    pub(crate) epoch: u64,
+    pub(crate) src_start: u32,
+    pub(crate) flags: u8,
+}
+
+#[derive(Clone)]
+enum CachedThemedSpans {
+    Full { spans: Rc<[rune::Span]>, weighted: bool },
+    Color(Rc<[rune::ColorSpan]>),
+    Both { color: Rc<[rune::ColorSpan]>, full: Rc<[rune::Span]> },
 }
 
 struct ThemedSpanEntry {
     id: u64,
     lang: Option<Box<str>>,
     theme_hash: u64,
+    theme: SyntaxTheme,
     offset: usize,
     src: Rc<SharedSource>,
     spans: CachedThemedSpans,
 }
 
+/// Clears settled highlight and shared themed-span caches (including current-commit entries) and
+/// releases idle lexer buffers once every runtime on this thread is at rest. Callers retain their
+/// own `Rc` clones of rendered spans (such as `Rc<[ColorSpan]>` inside memoized `Built` trees).
 pub(crate) fn rest_syntax_cache() {
-    CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
-    SHARED_SPAN_CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
-    }).ok();
+    CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.rest_clear();
+            }
+        })
+        .ok();
+    SHARED_SPAN_CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.rest_clear();
+            }
+        })
+        .ok();
     #[cfg(feature = "syntax")]
-    LEXERS.try_with(|l| {
-        if let Ok(mut l) = l.try_borrow_mut() { l.rest(); }
-    }).ok();
+    LEXERS
+        .try_with(|l| {
+            if let Ok(mut l) = l.try_borrow_mut() {
+                l.rest();
+            }
+        })
+        .ok();
 }
 
 /// Soft-trims syntax caches on this thread: sweeps stale entries from the settled highlight cache
@@ -474,6 +511,11 @@ pub(crate) fn shared_span_cache_stats() -> (usize, usize, usize) {
 }
 
 #[cfg(all(test, feature = "syntax"))]
+pub(crate) fn reset_stream_prefix_hash_calls() -> usize {
+    stream::PREFIX_HASH_CALLS.with(|c| c.replace(0))
+}
+
+#[cfg(all(test, feature = "syntax"))]
 pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
     let code = coloured_prefix(code);
     let cache_id = cache_id_with_web_gen(0u64);
@@ -514,6 +556,7 @@ pub(crate) fn shared_span_cached_src(
                     && e.lang.as_deref() == lang
                     && e.theme_hash == theme_hash
                     && e.offset == offset
+                    && e.theme == *theme
                     && e.src.as_str() == code
             })
             .map(|e| Rc::clone(&e.src))
@@ -522,5 +565,7 @@ pub(crate) fn shared_span_cached_src(
 
 #[cfg(test)]
 mod certified_tests;
+#[cfg(test)]
+mod rest_tests;
 #[cfg(test)]
 mod tests;

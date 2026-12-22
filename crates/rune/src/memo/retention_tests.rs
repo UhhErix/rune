@@ -662,6 +662,15 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
     );
 
     let plain_text = measure_cold(|| text("hello world"));
+    let inline_text = measure_cold(|| text("hello world").uncopied(0..1));
+    let min_inline_delta = (std::mem::size_of::<crate::el::TextCold>()
+        + std::mem::size_of::<crate::el::TextRare>()) as u64;
+    let max_inline_delta = min_inline_delta + std::mem::size_of::<crate::el::TextExtra>() as u64;
+    assert!(
+        inline_text - plain_text >= min_inline_delta && inline_text - plain_text < max_inline_delta,
+        "uncopied inline text must stay in TextRare without allocating TextExtra ({min_inline_delta} <= {} < {max_inline_delta})",
+        inline_text - plain_text,
+    );
     let rich_text = measure_cold(|| {
         let mut t = text("hello world");
         for _ in 0..32u32 {
@@ -672,11 +681,39 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
     });
     let min_rich_delta = (std::mem::size_of::<crate::el::TextCold>()
         + std::mem::size_of::<crate::el::TextRare>()
+        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<crate::el::TextExtra>()
         + 32 * (std::mem::size_of::<crate::text::TextHighlight>() + std::mem::size_of::<crate::LineFill>())) as u64;
     assert!(
         rich_text - plain_text >= min_rich_delta,
-        "TextRare highlights + line_fills vec capacity must count ({} >= {min_rich_delta})",
+        "TextRare + TextExtra highlights + line_fills vec capacity must count ({} >= {min_rich_delta})",
         rich_text - plain_text,
+    );
+
+    let hot_visual = measure_cold(|| {
+        el().hover_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+            .offset(1.0, 2.0)
+    });
+    let min_hot_vis_delta = (std::mem::size_of::<crate::el::visuals::slot::VisualExtra>()
+        + std::mem::size_of::<crate::el::VisualCold>()
+        + 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<crate::el::VisualRare>()) as u64;
+    assert_eq!(
+        hot_visual - plain_el,
+        min_hot_vis_delta,
+        "hover_motion + offset must stay in VisualRare without allocating VisualRareExtra",
+    );
+    let extra_visual = measure_cold(|| {
+        el().hover_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+            .outline(1.0, 2.0, crate::Color::WHITE)
+    });
+    let expected_extra_vis_delta = min_hot_vis_delta
+        + (2 * std::mem::size_of::<usize>()
+            + std::mem::size_of::<crate::el::VisualRareExtra>()) as u64;
+    assert_eq!(
+        extra_visual - plain_el,
+        expected_extra_vis_delta,
+        "outline must account for VisualRare + VisualRareExtra",
     );
 
     let with_virtual_rows = measure_cold(|| {

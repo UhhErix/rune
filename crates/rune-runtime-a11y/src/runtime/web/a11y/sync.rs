@@ -3,7 +3,7 @@
 
 mod events;
 
-use rune_json::Value;
+use rune_json::{JsonError, JsonWriter};
 
 use super::{A11yMirror, FrameStamp, RuntimeCore, schedule};
 #[allow(unused_imports)]
@@ -94,17 +94,16 @@ impl WebA11ySyncCoreExt for RuntimeCore {
         if self.host.page.is_none() {
             return Vec::new();
         }
-        self.tree
-            .nodes
-            .iter()
-            .filter(|n| n.scroll_axes == crate::el::ScrollAxes::X)
-            .filter_map(|n| {
-                self.scroll
-                    .scrolls
-                    .get(&n.id)
-                    .map(|st| (n.path.to_string(), st.x.offset as f32, n.flow() == crate::el::Flow::Rtl))
-            })
-            .collect()
+        let mut out = Vec::new();
+        super::helpers::core_for_each_preorder_all(self, |i| {
+            let n = self.tree.node(i);
+            if n.scroll_axes == crate::el::ScrollAxes::X
+                && let Some(st) = self.scroll.scrolls.get(&n.id)
+            {
+                out.push((n.path.to_string(), st.x.offset as f32, n.flow() == crate::el::Flow::Rtl));
+            }
+        });
+        out
     }
 
     fn has_any_spatial_loop(&self) -> bool {
@@ -180,6 +179,8 @@ impl WebA11ySyncCoreExt for RuntimeCore {
         let moving = self.web_a11y_spatial_moving(mirror);
         let needs_sync = self.web_a11y_needs_sync_with_live(mirror, sd, pd, lsd, moving);
         if !needs_sync && patch_is_current(mirror) {
+            mirror.patch_json.clear();
+            trim_json_buf(&mut mirror.patch_json, 0);
             return None;
         }
         let root_dir = self.web_a11y_root_dir();
@@ -198,7 +199,9 @@ impl WebA11ySyncCoreExt for RuntimeCore {
             .then(|| self.a11y_modal_mask())
             .flatten()
             .map(|mask| collect_modal_masked_paths(self, &mask));
-        let patch = mirror.patch.diff_cached_with_mask(
+        mirror.patch_json.clear();
+        let changed = mirror.patch.write_diff_cached_with_mask(
+            &mut mirror.patch_json,
             &mirror.tree_cache,
             root_dir,
             lang_str.as_deref(),
@@ -206,8 +209,13 @@ impl WebA11ySyncCoreExt for RuntimeCore {
             masked_paths.as_ref(),
         );
         mirror.tree_cache.release_oversized_prev();
-        let patch = patch?;
-        mirror.patch_json = patch.to_string();
+        if !changed {
+            mirror.patch_json.clear();
+            trim_json_buf(&mut mirror.patch_json, 0);
+            return None;
+        }
+        let patch_len = mirror.patch_json.len();
+        trim_json_buf(&mut mirror.patch_json, patch_len);
         Some(&mirror.patch_json)
     }
 
@@ -240,22 +248,33 @@ impl WebA11ySyncCoreExt for RuntimeCore {
             }
             return None;
         }
-        let values: Vec<Value> = mirror
-            .tree_cache
-            .items()
-            .iter()
-            .map(|ci| Value::Object(super::patch::item_json_fields(&ci.item, ci.parent)))
-            .collect();
+        let changed = {
+            let scratch = mirror.patch.json_scratch_mut();
+            scratch.clear();
+            let hint = mirror.json.len();
+            if scratch.capacity() < hint {
+                scratch.reserve(hint);
+            }
+            write_items_json(scratch, mirror.tree_cache.items()).expect("valid a11y mirror json");
+            let changed = mirror.json.len() != scratch.len()
+                || mirror.json.as_bytes() != scratch.as_bytes();
+            if changed {
+                std::mem::swap(&mut mirror.json, scratch);
+            }
+            scratch.clear();
+            let json_len = mirror.json.len();
+            trim_json_buf(scratch, json_len);
+            trim_json_buf(&mut mirror.json, json_len);
+            changed
+        };
         mirror.snapshot_build_id = Some(cur_id);
         mirror.json_content_id = Some(content_id);
         if mirror.patch.synced_build_id().is_none_or(|id| id == cur_id) {
             mirror.tree_cache.release_oversized_prev();
         }
-        let next = Value::Array(values).to_string();
-        if mirror.json == next {
+        if !changed {
             return None;
         }
-        mirror.json = next;
         Some(&mirror.json)
     }
 }
@@ -308,8 +327,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
     fn refresh_mirror_caches(&self, mirror: &mut A11yMirror) {
         let stamp = self.tree_cache_stamp();
         if mirror.positioned_nodes_stamp != Some(stamp) {
-            let nodes = &self.tree.nodes;
-            let n_nodes = nodes.len();
+            let n_nodes = self.tree.nodes.len();
             let has_loops = !self.motion.loops_is_empty();
             let prev_gen = mirror.positioned_nodes_stamp.map(|(_, g, _)| g);
             let spans = mirror.tree_cache.scratch_node_spans_mut();
@@ -326,7 +344,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
                 let (mut new_pos, mut new_loop, mut new_live, mut new_lr) =
                     (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 let scan_one = |i: usize, np: &mut Vec<usize>, nl: &mut Vec<usize>, nls: &mut Vec<usize>, nlr: &mut Vec<usize>| {
-                    let n = &nodes[i];
+                    let n = self.tree.node(i);
                     if !n.is_secure() && n.text_spec().and_then(crate::el::TextSpec::positioned).is_some() {
                         np.push(i);
                     }
@@ -351,7 +369,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
                     }
                     copy_reused_indices(&old_pos, os, os + len, ns, &mut new_pos, |_| true);
                     if has_loops {
-                        copy_reused_indices(&old_loop, os, os + len, ns, &mut new_loop, |ni| self.motion.has_loop(nodes[ni].id));
+                        copy_reused_indices(&old_loop, os, os + len, ns, &mut new_loop, |ni| self.motion.has_loop(self.tree.node(ni).id));
                     }
                     copy_reused_indices(&old_live, os, os + len, ns, &mut new_live, |_| true);
                     copy_reused_indices(&old_lr, os, os + len, ns, &mut new_lr, |_| true);
@@ -370,7 +388,8 @@ impl WebA11ySyncHelpers for RuntimeCore {
                 mirror.loop_nodes.clear();
                 mirror.live_spatial_nodes.clear();
                 mirror.live_region_nodes.clear();
-                for (i, n) in nodes.iter().enumerate() {
+                super::helpers::core_for_each_preorder_all(self, |i| {
+                    let n = self.tree.node(i);
                     if !n.is_secure() && n.text_spec().and_then(crate::el::TextSpec::positioned).is_some() {
                         mirror.positioned_nodes.push(i);
                     }
@@ -383,7 +402,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
                     if events::is_active_live_region(n) {
                         mirror.live_region_nodes.push(i);
                     }
-                }
+                });
                 #[cfg(any(test, feature = "test-helpers"))] { scanned = n_nodes; }
             }
             mirror.positioned_nodes_stamp = Some(stamp);
@@ -433,17 +452,18 @@ impl WebA11ySyncHelpers for RuntimeCore {
             }
             let mut digest = 0u64;
             for &i in &mirror.live_spatial_nodes {
-                let Some(n) = self.tree.nodes.get(i) else { continue };
+                let Some(n) = self.tree.get_node(i) else { continue };
                 digest = digest.rotate_left(7) ^ self.live_spatial_entry_hash(i, n);
             }
             return digest;
         }
         let mut digest = 0u64;
-        for (i, n) in self.tree.nodes.iter().enumerate() {
+        super::helpers::core_for_each_preorder_all(self, |i| {
+            let n = self.tree.node(i);
             if n.has_live_geometry() {
                 digest = digest.rotate_left(7) ^ self.live_spatial_entry_hash(i, n);
             }
-        }
+        });
         digest
     }
 
@@ -466,7 +486,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
             }
             let mut digest = 0u64;
             for &i in &mirror.positioned_nodes {
-                let Some(n) = self.tree.nodes.get(i) else { continue };
+                let Some(n) = self.tree.get_node(i) else { continue };
                 if n.is_secure() {
                     continue;
                 }
@@ -477,14 +497,15 @@ impl WebA11ySyncHelpers for RuntimeCore {
             return digest;
         }
         let mut digest = 0u64;
-        for (i, n) in self.tree.nodes.iter().enumerate() {
+        super::helpers::core_for_each_preorder_all(self, |i| {
+            let n = self.tree.node(i);
             if n.is_secure() {
-                continue;
+                return;
             }
             if let Some(pt) = n.text_spec().and_then(crate::el::TextSpec::positioned) {
                 digest = digest.rotate_left(7) ^ self.positioned_entry_hash(i, n, pt.id());
             }
-        }
+        });
         digest
     }
 
@@ -616,14 +637,13 @@ fn collect_modal_masked_paths<'a>(
     core: &'a RuntimeCore,
     mask: &crate::runtime::semantic::hooks::A11yModalMask,
 ) -> crate::runtime::HashSet<&'a str> {
-    let nodes = &core.tree.nodes;
-    let n_len = nodes.len();
+    let n_len = core.tree.nodes.len();
     let mut status = vec![0u8; n_len];
     let mut chain = Vec::new();
     let mut out = crate::runtime::HashSet::default();
-    for i in 0..n_len {
+    super::helpers::core_for_each_preorder_all(core, |i| {
         if i >= mask.included.len() || mask.included[i] || mask.outer_modal[i] {
-            continue;
+            return;
         }
         let mut cur = i;
         chain.clear();
@@ -631,7 +651,7 @@ fn collect_modal_masked_paths<'a>(
             if status[cur] != 0 {
                 break status[cur];
             }
-            let n = &nodes[cur];
+            let n = core.tree.node(cur);
             if n.is_moved_stub() || !core.scene.contains(n.id) || core.node_prunes_a11y_subtree(cur, n) {
                 status[cur] = 2;
                 break 2;
@@ -646,13 +666,38 @@ fn collect_modal_masked_paths<'a>(
             status[idx] = resolved;
         }
         if resolved == 1 {
-            let path = nodes[i].path.as_str();
+            let path = core.tree.node(i).path.as_str();
             if !path.is_empty() {
                 out.insert(path);
             }
         }
-    }
+    });
     out
+}
+
+/// Minimum warmed capacity retained on `patch_json` and snapshot scratch buffers; larger buffers
+/// shrink back with 2x hysteresis once writes drop so initial full-tree spikes do not pin memory.
+const JSON_RETAIN_CAP: usize = 16 * 1024;
+
+#[inline]
+fn trim_json_buf(buf: &mut String, live_len: usize) {
+    let target = live_len.max(JSON_RETAIN_CAP);
+    if buf.capacity() > target.saturating_mul(2) {
+        buf.shrink_to(target);
+    }
+}
+
+fn write_items_json(
+    out: &mut String,
+    items: &[super::tree::cache::CachedItem],
+) -> Result<(), JsonError> {
+    let mut w = JsonWriter::compact(out);
+    w.begin_array()?;
+    for ci in items {
+        super::patch::write_item_json(&mut w, &ci.item, ci.parent)?;
+    }
+    w.end_array()?;
+    w.finish()
 }
 
 #[inline]

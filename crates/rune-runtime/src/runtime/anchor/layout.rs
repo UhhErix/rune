@@ -4,9 +4,9 @@
 #[doc(hidden)] pub use deferred::PlaceScratch;
 
 use super::{
-    Align, Anchor, CompactStyle, HashMap, LayoutEngine, MRect, Measurement, Node, NodeId,
+    Align, Anchor, CompactStyle, HashMap, HashSet, LayoutEngine, MRect, Measurement, Node, NodeId,
     ScrollState, Side, Virtuals, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index,
-    clean_viewport_bounds, in_subtree, inherited_zoom, rect_all_finite, sanitize_zoom, sticky,
+    clean_viewport_bounds, inherited_zoom, rect_all_finite, sanitize_zoom, sticky,
     types, zoomed_gap, zoomed_rect,
 };
 use crate::el::{Flow, Pin};
@@ -36,11 +36,37 @@ fn node_text_clean_for_skip(n: &Node, text_epoch: u64, scale_bits: u32) -> bool 
     if n.deferred_offscreen() { return true; }
     let Some(tn) = n.cold.text_ref() else { return true };
     let spec = &tn.spec;
-    let Some(layout) = tn.layout.as_ref() else { return false };
-    !matches!(layout, crate::text::TextLayout::Paragraphs(p) if p.waiting())
+    let layout_ok = tn.layout.as_ref().map_or(n.layout_released(), |l| !matches!(l, crate::text::TextLayout::Paragraphs(p) if p.waiting()));
+    layout_ok
         && tn.epoch == text_epoch && !n.is_secure() && !n.in_secure()
         && n.input.is_none() && !spec.redacted && spec.cold.live.is_none()
         && spec.cold.advance_in.is_none() && spec.shape().is_some_and(|(sb, _)| sb == scale_bits)
+}
+
+#[inline(always)]
+fn can_copy_reused_interior(
+    old: &Node,
+    n: &Node,
+    parent_ok: bool,
+    deferred_now: bool,
+) -> Option<bool> {
+    let extra = n.cold.extra();
+    let ok = n.id != NodeId(0)
+        && deferred_now == old.deferred_offscreen()
+        && n.id == old.id
+        && n.taffy == old.taffy
+        && n.flow() != Flow::Rtl
+        && parent_ok
+        && extra.is_none_or(|e| {
+            e.text
+                .as_ref()
+                .is_none_or(|tn| !crate::runtime::commit::text_layout::needs_inline_placement(&tn.spec))
+                && e.cold
+                    .get()
+                    .and_then(|c| c.rare.get())
+                    .is_none_or(|r| r.above.is_none() && r.span_y_of.is_none())
+        });
+    ok.then(|| extra.is_some_and(|e| e.text.is_some()))
 }
 
 #[inline]
@@ -340,17 +366,68 @@ impl Measurement<'_> {
         self.place_with_reused_inner(taffy, nodes, reused, Some((text_epoch, scale_bits)), false, &mut PlaceScratch::default())
     }
 
+    #[cfg(debug_assertions)]
+    fn debug_assert_reused_interior(
+        &self,
+        taffy: &LayoutEngine,
+        nodes: &[Node],
+        ni: usize,
+        deferred_now: bool,
+    ) {
+        if deferred_now {
+            let p = nodes[ni].parent().unwrap();
+            let [px, py] = self.next_origins[p];
+            let cg = self.curr_geom(taffy);
+            debug_assert!(rect_bits_eq(cg.local(nodes, ni), MRect::new(0.0, 0.0, 0.0, 0.0)));
+            debug_assert_eq!(
+                cg.target(nodes, ni).map(f32::to_bits),
+                [px, py, px, py].map(f32::to_bits)
+            );
+            debug_assert_eq!(cg.inset(&nodes[ni]).map(f32::to_bits), [0.0f32; 4].map(f32::to_bits));
+        } else {
+            let expected = taffy.box_layout(nodes[ni].taffy);
+            let cg = self.curr_geom(taffy);
+            debug_assert!(
+                rect_bits_eq(
+                    cg.local(nodes, ni),
+                    MRect::new(expected.x, expected.y, expected.w, expected.h)
+                ),
+                "reused span interior local mismatch at node {ni}"
+            );
+            let p = nodes[ni].parent().unwrap();
+            let [ex, ey] = [self.next_origins[p][0] + expected.x, self.next_origins[p][1] + expected.y];
+            debug_assert_eq!(
+                cg.target(nodes, ni).map(f32::to_bits),
+                [ex, ey, ex + expected.w, ey + expected.h].map(f32::to_bits),
+                "reused span interior target mismatch at node {ni}"
+            );
+            debug_assert_eq!(
+                cg.inset(&nodes[ni]).map(f32::to_bits),
+                expected.inset.map(f32::to_bits),
+                "reused span interior inset mismatch at node {ni}"
+            );
+        }
+    }
+
     fn place_with_reused_inner(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], reused: &[ReusedSpan], text_check: Option<(u64, u32)>, preserve_index: bool, scratch: &mut PlaceScratch) -> PlaceSummary {
         let reuse_index = self.resolve_reuse_index(nodes, reused, preserve_index);
         if text_check.is_none() { self.node_index.clear_solve_meta(); }
         if !reuse_index { self.node_index.rebuild(nodes.len()); }
         self.next_overrides.clear();
         self.next_origins.clear();
-        self.next_origins.resize(nodes.len(), [0.0; 2]);
+        self.next_origins.reserve(nodes.len());
+        let boxes_clean = !reused.is_empty() && boxes_clean_since_apply(taffy);
+        let any_written = !boxes_clean || taffy.has_any_box_written();
         scratch.clear();
         let PlaceScratch { clean_text_spans, deferred, span_y, moved_roots } = scratch;
+        let mut deferred_roots = HashSet::default();
         let (mut above_count, mut has_above_fit, mut span_idx, mut i) = (0usize, false, 0usize, 0usize);
+        let mut unplaced_root: Option<usize> = None;
         while i < nodes.len() {
+            debug_assert_eq!(self.next_origins.len(), i);
+            if let Some(root) = unplaced_root && !nodes[i].parent().is_some_and(|p| p >= root) {
+                unplaced_root = None;
+            }
             let id = if nodes[i].id != NodeId(0) {
                 debug_assert_eq!(self.path_ids.get(nodes[i].path.as_str()).copied(), Some(nodes[i].id));
                 nodes[i].id
@@ -364,7 +441,8 @@ impl Measurement<'_> {
             if nodes[i].deferred_offscreen() {
                 has_above_fit |= nodes[i].above.as_ref().is_some_and(|a| a.fit);
                 types::set_zero_geom(&mut self.next_overrides, &mut nodes[i]);
-                self.next_origins[i] = nodes[i].parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
+                let origin = nodes[i].parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
+                self.next_origins.push(origin);
                 i += 1;
                 continue;
             }
@@ -381,87 +459,41 @@ impl Measurement<'_> {
             types::set_placed_geom(&mut self.next_overrides, &mut nodes[i], rtl_parent);
             let [px, py] = nodes[i].parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
             let (x, y) = (px + l.x, py + l.y);
+            let mut origin = [x, y];
             let mut deferred_anchor = false;
             if let Some(a) = &nodes[i].above {
                 above_count += 1;
                 has_above_fit |= a.fit;
-                if a.rect.is_some() {
-                    if let Some(target) = a.explicit_target() {
-                        let b = boundary_index(nodes, i);
-                        if b.is_none_or(|b| b < i) && deferred.is_empty() {
-                            let inset_win = self.anchor_window_bounds(false);
-                            let win = if a.backdrop { clean_viewport_bounds(self.viewport) } else { inset_win };
-                            let bounds = anchor_bounds_zoomed(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, b, self.viewport, win);
-                            if !rect_all_finite(target) || !rect_all_finite(bounds) || !l.w.is_finite() || !l.h.is_finite() {
-                                clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
-                            } else {
-                                let clean_a;
-                                let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
-                                if let Some((ax, ay, side, align)) = anchor_position_finite(a_base, target, (l.w, l.h), bounds) {
-                                    store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i], (ax, ay), (px, py), (l.w, l.h), (side, align));
-                                } else {
-                                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
-                                }
-                            }
-                        } else {
-                            deferred.push((i, None, b));
-                            deferred_anchor = true;
-                        }
-                    } else {
-                        // Never leave an invalid explicit-rect overlay at (0, 0) of the window.
-                        clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
-                    }
-                } else if let Some(j) = anchor_index(nodes, i, a) {
+                let target = if a.rect.is_some() {
+                    a.explicit_target().map(|_| None)
+                } else {
+                    anchor_index(nodes, i, a).map(Some)
+                };
+                if let Some(j) = target {
                     let b = boundary_index(nodes, i);
-                    if j < i && b.is_none_or(|b| b < i) && deferred.is_empty() {
-                        // Anchors inside scroll viewports sit where they are scrolled (and stuck) to.
-                        let inset_win = self.anchor_window_bounds(false);
-                        let win = if a.backdrop { clean_viewport_bounds(self.viewport) } else { inset_win };
-                        let target = sticky::anchored_target(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, j, self.viewport, inset_win);
-                        let bounds = anchor_bounds(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, b, self.viewport, win);
-                        if !rect_all_finite(target) || !rect_all_finite(bounds) || !l.w.is_finite() || !l.h.is_finite() {
-                            clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
-                        } else {
-                            let clean_a;
-                            let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
-                            if let Some((ax, ay, mut side, mut align)) = anchor_position_finite(a_base, target, (l.w, l.h), bounds) {
-                                let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
-                                if (k - 1.0).abs() > 1e-5 {
-                                    let zt = zoomed_rect(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
-                                    let zb = anchor_bounds_zoomed(nodes, self.curr_geom(taffy), self.scrolls, self.virtuals, b, self.viewport, win);
-                                    if rect_all_finite(zt) && rect_all_finite(zb) {
-                                        let za = zoomed_gap(a, k);
-                                        let (zw, zh) = (l.w * k, l.h * k);
-                                        let scaled = (
-                                            if zw.is_finite() { zw.max(0.0) } else { 0.0 },
-                                            if zh.is_finite() { zh.max(0.0) } else { 0.0 },
-                                        );
-                                        (_, _, side, align) = anchor_position(&za, zt, scaled, zb);
-                                    }
-                                }
-                                store_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i], (ax, ay), (px, py), (l.w, l.h), (side, align));
-                            } else {
-                                clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
-                            }
-                        }
+                    let ready = unplaced_root.is_none()
+                        && j.is_none_or(|j| j < i)
+                        && b.is_none_or(|b| b < i)
+                        && !deferred::has_deferred_dep(nodes, &deferred_roots, i, j, b);
+                    if ready {
+                        origin = self.place_ready_anchor(taffy, nodes, (i, j, b), [px, py], (l.w, l.h));
                     } else {
-                        deferred.push((i, Some(j), b));
+                        deferred.push((i, j, b));
+                        deferred_roots.insert(i);
                         deferred_anchor = true;
                     }
                 } else {
-                    // Never leave an unresolved anchored overlay at (0, 0) of the window.
-                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut self.next_origins[i]);
+                    // Never leave an unresolved or invalid explicit-rect overlay at (0, 0) of the window.
+                    clear_resolved_anchor(&mut nodes[i], taffy, &mut self.next_overrides, &mut origin);
                 }
             }
-            if nodes[i].above.is_none() {
-                self.next_origins[i] = [x, y];
-            } else if deferred_anchor {
-                if rect_all_finite([x, y, x + l.w, y + l.h]) {
-                    self.next_origins[i] = [x, y];
-                } else {
-                    types::set_zero_target(&mut nodes[i], &mut self.next_origins[i]);
+            if deferred_anchor {
+                unplaced_root.get_or_insert(i);
+                if !rect_all_finite([x, y, x + l.w, y + l.h]) {
+                    types::set_zero_target(&mut nodes[i], &mut origin);
                 }
             }
+            self.next_origins.push(origin);
             if nodes[i].cold.get().is_some_and(|c| c.span_y_of.is_some()) {
                 span_y.push(i);
             }
@@ -477,9 +509,9 @@ impl Measurement<'_> {
                 && span.len > 1
                 && span.old_start + span.len <= self.nodes.len()
                 && span.new_start + span.len <= nodes.len()
-                && deferred.is_empty()
+                && unplaced_root.is_none()
                 && span_y.is_empty()
-                && boxes_clean_since_apply(taffy)
+                && boxes_clean
                 && nodes[i].above.is_none()
                 && nodes[i].flow() != Flow::Rtl
                 && l.w > 0.0
@@ -509,80 +541,88 @@ impl Measurement<'_> {
                 let root_text_clean = track_text.is_some_and(|(te, sb)| node_text_clean_for_skip(&nodes[span_root], te, sb));
                 let mut interior_text_clean = track_text.is_some();
                 let mut k = 1usize;
-                while k < span.len {
-                    let (ni, oi) = (span_root + k, span.old_start + k);
-                    let (old, n) = (&self.nodes[oi], &nodes[ni]);
-                    let is_sibling = sibling_parent_ok && n.parent() == span_parent && old.parent() == r_old_parent;
-                    let parent_ok = n.parent().is_some_and(|p| p >= span_root && p < ni) || is_sibling;
-                    let deferred_now = n.deferred_offscreen();
-                    let extra = n.cold.extra();
-                    let can_copy = n.id != NodeId(0) && deferred_now == old.deferred_offscreen()
-                        && n.id == old.id && n.taffy == old.taffy && n.flow() != Flow::Rtl && parent_ok
-                        && extra.is_none_or(|e| {
-                            e.text.as_ref().is_none_or(|tn| !crate::runtime::commit::text_layout::needs_inline_placement(&tn.spec))
-                                && e.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.above.is_none() && r.span_y_of.is_none())
-                        });
-                    if !can_copy { break; }
-                    let has_text = extra.is_some_and(|e| e.text.is_some());
-                    if !deferred_now && is_box_written(taffy, n.taffy) {
-                        if !is_sibling { break; }
-                        let sl = taffy.box_layout(n.taffy);
-                        let p = span_parent.expect("is_sibling implies Some(span_parent)");
-                        let [px, py] = self.next_origins[p];
-                        let target = [px + sl.x, py + sl.y, px + sl.x + sl.w, py + sl.y + sl.h];
-                        let old_g = self.prev_geom(taffy);
-                        if !rect_bits_eq(MRect::new(sl.x, sl.y, sl.w, sl.h), old_g.local(self.nodes, oi))
-                            || target.map(f32::to_bits) != old_g.target(self.nodes, oi).map(f32::to_bits)
-                            || sl.inset.map(f32::to_bits) != old_g.inset(old).map(f32::to_bits)
-                        {
+                let bulk_copy = reuse_index
+                    && self.prev_overrides.is_empty()
+                    && !any_written
+                    && span.moved
+                    && span.old_start + span.len <= self.prev_origins.len();
+                let mut bulk_stopped_at_deferred = false;
+                if bulk_copy {
+                    while k < span.len {
+                        let (ni, oi) = (span_root + k, span.old_start + k);
+                        let (old, n) = (&self.nodes[oi], &nodes[ni]);
+                        let is_sibling = sibling_parent_ok && n.parent() == span_parent && old.parent() == r_old_parent;
+                        let parent_ok = n.parent().is_some_and(|p| p >= span_root && p < ni) || is_sibling;
+                        if n.deferred_offscreen() {
+                            bulk_stopped_at_deferred = true;
                             break;
                         }
+                        let Some(has_text) = can_copy_reused_interior(old, n, parent_ok, false) else {
+                            break;
+                        };
+                        if has_text && interior_text_clean && let Some((te, sb)) = track_text && !node_text_clean_for_skip(n, te, sb) {
+                            interior_text_clean = false;
+                        }
+                        debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(n.id));
+                        debug_assert!(!self.next_overrides.contains_key(&n.id));
+                        let old_gf = old.geom_flags;
+                        if n.geom_flags != old_gf {
+                            nodes[ni].geom_flags = old_gf;
+                        }
+                        k += 1;
                     }
-                    if !deferred_now && has_text && interior_text_clean && let Some((te, sb)) = track_text && !node_text_clean_for_skip(n, te, sb) {
-                        interior_text_clean = false;
+                    if k > 1 {
+                        self.next_origins.extend_from_slice(&self.prev_origins[span.old_start + 1..span.old_start + k]);
+                        #[cfg(debug_assertions)]
+                        for kk in 1..k {
+                            self.debug_assert_reused_interior(taffy, nodes, span_root + kk, false);
+                        }
                     }
-                    let id = n.id;
-                    debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
-                    if deferred_now {
-                        let origin = n.parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
-                        types::set_zero_geom(&mut self.next_overrides, &mut nodes[ni]);
-                        self.next_origins[ni] = origin;
-                    } else {
-                        types::copy_geom_from(&mut self.next_overrides, self.prev_overrides, &mut nodes[ni], old);
-                        self.next_origins[ni] = self.prev_origins[oi];
+                }
+                if !bulk_copy || bulk_stopped_at_deferred {
+                    while k < span.len {
+                        let (ni, oi) = (span_root + k, span.old_start + k);
+                        let (old, n) = (&self.nodes[oi], &nodes[ni]);
+                        let is_sibling = sibling_parent_ok && n.parent() == span_parent && old.parent() == r_old_parent;
+                        let parent_ok = n.parent().is_some_and(|p| p >= span_root && p < ni) || is_sibling;
+                        let deferred_now = n.deferred_offscreen();
+                        let Some(has_text) = can_copy_reused_interior(old, n, parent_ok, deferred_now) else {
+                            break;
+                        };
+                        if any_written && !deferred_now && is_box_written(taffy, n.taffy) {
+                            if !is_sibling { break; }
+                            let sl = taffy.box_layout(n.taffy);
+                            let p = span_parent.expect("is_sibling implies Some(span_parent)");
+                            let [px, py] = self.next_origins[p];
+                            let target = [px + sl.x, py + sl.y, px + sl.x + sl.w, py + sl.y + sl.h];
+                            let old_g = self.prev_geom(taffy);
+                            if !rect_bits_eq(MRect::new(sl.x, sl.y, sl.w, sl.h), old_g.local(self.nodes, oi))
+                                || target.map(f32::to_bits) != old_g.target(self.nodes, oi).map(f32::to_bits)
+                                || sl.inset.map(f32::to_bits) != old_g.inset(old).map(f32::to_bits)
+                            {
+                                break;
+                            }
+                        }
+                        if !deferred_now && has_text && interior_text_clean && let Some((te, sb)) = track_text && !node_text_clean_for_skip(n, te, sb) {
+                            interior_text_clean = false;
+                        }
+                        let id = n.id;
+                        debug_assert_eq!(self.path_ids.get(n.path.as_str()).copied(), Some(id));
+                        if deferred_now {
+                            let origin = n.parent().map_or([0.0, 0.0], |p| self.next_origins[p]);
+                            types::set_zero_geom(&mut self.next_overrides, &mut nodes[ni]);
+                            self.next_origins.push(origin);
+                        } else {
+                            types::copy_geom_from(&mut self.next_overrides, self.prev_overrides, &mut nodes[ni], old);
+                            self.next_origins.push(self.prev_origins[oi]);
+                        }
+                        if !reuse_index {
+                            self.node_index.insert(id, ni);
+                        }
+                        #[cfg(debug_assertions)]
+                        self.debug_assert_reused_interior(taffy, nodes, ni, deferred_now);
+                        k += 1;
                     }
-                    if !reuse_index {
-                        self.node_index.insert(id, ni);
-                    }
-                    #[cfg(debug_assertions)]
-                    if deferred_now {
-                        let p = nodes[ni].parent().unwrap();
-                        let [px, py] = self.next_origins[p];
-                        let cg = self.curr_geom(taffy);
-                        debug_assert!(rect_bits_eq(cg.local(nodes, ni), MRect::new(0.0, 0.0, 0.0, 0.0)));
-                        debug_assert_eq!(cg.target(nodes, ni).map(f32::to_bits), [px, py, px, py].map(f32::to_bits));
-                        debug_assert_eq!(cg.inset(&nodes[ni]).map(f32::to_bits), [0.0f32; 4].map(f32::to_bits));
-                    } else {
-                        let expected = taffy.box_layout(nodes[ni].taffy);
-                        let cg = self.curr_geom(taffy);
-                        debug_assert!(
-                            rect_bits_eq(cg.local(nodes, ni), MRect::new(expected.x, expected.y, expected.w, expected.h)),
-                            "reused span interior local mismatch at node {ni}"
-                        );
-                        let p = nodes[ni].parent().unwrap();
-                        let [ex, ey] = [self.next_origins[p][0] + expected.x, self.next_origins[p][1] + expected.y];
-                        debug_assert_eq!(
-                            cg.target(nodes, ni).map(f32::to_bits),
-                            [ex, ey, ex + expected.w, ey + expected.h].map(f32::to_bits),
-                            "reused span interior target mismatch at node {ni}"
-                        );
-                        debug_assert_eq!(
-                            cg.inset(&nodes[ni]).map(f32::to_bits),
-                            expected.inset.map(f32::to_bits),
-                            "reused span interior inset mismatch at node {ni}"
-                        );
-                    }
-                    k += 1;
                 }
                 if interior_text_clean && k > 1 {
                     let start = if root_text_clean { span_root } else { span_root + 1 };
@@ -600,7 +640,7 @@ impl Measurement<'_> {
                 && i + 1 < span.new_start + span.len
                 && span.old_start + span.len <= self.nodes.len()
                 && span.new_start + span.len <= nodes.len()
-                && deferred.is_empty()
+                && unplaced_root.is_none()
                 && span_y.is_empty()
                 && nodes[i].above.is_none()
                 && nodes[i].flow() != Flow::Rtl
@@ -619,7 +659,7 @@ impl Measurement<'_> {
                 }
             {
                 let k = self.copy_deferred_span_children(
-                    nodes,
+                    taffy, nodes,
                     span,
                     i,
                     reuse_index,
@@ -634,8 +674,10 @@ impl Measurement<'_> {
             }
             i += 1;
         }
+        debug_assert_eq!(self.next_origins.len(), nodes.len());
         if !deferred.is_empty() {
-            self.place_deferred(taffy, nodes, deferred);
+            let mut deferred_next = Vec::new();
+            self.place_deferred_with(taffy, nodes, deferred, &mut deferred_next, &mut deferred_roots, &mut |_| {});
         }
         let has_span_y = !span_y.is_empty();
         if has_span_y {
@@ -646,6 +688,7 @@ impl Measurement<'_> {
                 self.re_resolve_moved_overlays(taffy, nodes, moved_roots);
             }
         }
+        debug_assert_eq!(self.next_origins.len(), nodes.len());
         PlaceSummary {
             has_above_fit,
             has_span_y,
@@ -731,45 +774,6 @@ impl Measurement<'_> {
             self.re_resolve_moved_overlays(taffy, nodes, &moved_roots);
         }
         Some(placed)
-    }
-
-    fn apply_span_y(&mut self, taffy: &LayoutEngine, nodes: &mut [Node], i: usize, moved_roots: &mut Vec<usize>) {
-        let Some(parent) = nodes[i].parent() else { return };
-        let Some(key) = nodes[i].cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
-        let mut found = None;
-        let mut j = parent + 1;
-        while j < nodes.len() && nodes[j].parent().is_some_and(|p| p >= parent) {
-            if j != i && !in_subtree(nodes, j, i) && nodes[j].key.as_deref() == Some(key) {
-                found = Some(j);
-                break;
-            }
-            j += 1;
-        }
-        let Some(j) = found else { return };
-        let py = self.next_origins[parent][1];
-        let [_, y0, _, y1] = self.curr_geom(taffy).target(nodes, j);
-        if !py.is_finite() || !y0.is_finite() || !y1.is_finite() {
-            return;
-        }
-        let h = (y1 - y0).max(0.0);
-        let ly = y0 - py;
-        let ny1 = y0 + h;
-        if !h.is_finite() || !ly.is_finite() || !ny1.is_finite() {
-            return;
-        }
-        let [_, prev_y0, _, prev_y1] = self.curr_geom(taffy).target(nodes, i);
-        let (prev_y0_bits, prev_y1_bits) = (prev_y0.to_bits(), prev_y1.to_bits());
-        let cur = types::NodeGeom::with_overrides(taffy, &self.next_overrides).local(nodes, i);
-        types::set_local_override(&mut self.next_overrides, &mut nodes[i], MRect::new(cur.x, ly, cur.w, h));
-        self.next_origins[i][1] = y0;
-        let y0_changed = y0.to_bits() != prev_y0_bits;
-        let y1_changed = ny1.to_bits() != prev_y1_bits;
-        if y0_changed {
-            propagate_placed_subtree_with(nodes, taffy, &mut self.next_overrides, &mut self.next_origins, i, &mut |cleared| moved_roots.push(cleared));
-        }
-        if y0_changed || y1_changed {
-            moved_roots.push(i);
-        }
     }
 
     #[cfg(any(test, feature = "test-helpers"))]

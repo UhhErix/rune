@@ -45,6 +45,9 @@ const _: () = {
     }
 };
 
+/// Inline capacity for eligible ancestors and matched `on_pointer_move` hit indices.
+const INLINE_POINTER_MOVE_HITS: usize = 8;
+
 impl RuntimeCore {
     #[doc(hidden)] pub fn pointer_move(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         self.observe_pointer_move(x, y, |rt| rt.move_pointer(app, x, y, true, true));
@@ -60,26 +63,26 @@ impl RuntimeCore {
         {
             return;
         }
-        let mut single: Option<usize> = None;
-        let mut count = 0usize;
+        let mut ancs = rune_core::SmallVec::<(u64, usize), INLINE_POINTER_MOVE_HITS>::new();
         for i in focus::ancestor_indices(&self.tree.nodes, Some(top)) {
-            if self.tree.node(i)
+            let node = self.tree.node(i);
+            if node
                 .handlers
                 .get()
                 .is_some_and(|h| h.on_pointer_move.is_some())
                 && self.allowed(i)
             {
-                single = Some(i);
-                count += 1;
+                ancs.push((node.id.0, i));
             }
         }
-        if count == 0 {
+        let eligible = ancs.as_slice();
+        if eligible.is_empty() {
             return;
         }
         // When `top` is the sole eligible ancestor and has no per-link multi-hit rects, `top_hit`
         // already confirmed its single hit entry contains `(x, y)`.
-        if count == 1
-            && single == Some(top)
+        if let &[(_, i)] = eligible
+            && i == top
             && self.tree.node(top)
                 .text()
                 .is_none_or(|t| t.cold.links.is_empty())
@@ -91,16 +94,13 @@ impl RuntimeCore {
             ));
             return;
         }
-        let mut matched = Vec::with_capacity(count);
+        let mut matched =
+            rune_core::SmallVec::<usize, INLINE_POINTER_MOVE_HITS>::with_capacity(eligible.len());
+        // Match against pre-filtered eligible ancestors before `hit_contains` so non-ancestor hits
+        // skip containment, `node_index`, `allowed`, `handlers`, and `node_holds`.
         self.for_each_hit_at(x, y, |id, rect| {
-            if self.hit_contains(id, rect, x, y)
-                && let Some(&i) = self.tree.node_index.get(&id)
-                && self.allowed(i)
-                && self.tree.node(i)
-                    .handlers
-                    .get()
-                    .is_some_and(|h| h.on_pointer_move.is_some())
-                && self.node_holds(i, top)
+            if let Some(&(_, i)) = eligible.iter().find(|&&(aid, _)| aid == id.0)
+                && self.hit_contains(id, rect, x, y)
             {
                 matched.push(i);
             }
@@ -144,7 +144,6 @@ impl RuntimeCore {
         if self.pointer_position_locked() {
             return None;
         }
-        self.sync_presented_scroll_chrome_for_input();
         let was_left = self.pointer.left();
         let moved = self.pointer.pos != Some((x, y));
         if moved || was_left || self.pointer.is_touch_input() {
@@ -158,16 +157,12 @@ impl RuntimeCore {
         if in_vp && was_left {
             self.pointer.set_left(false);
         }
-        // Retained hit testing depends on `present_event_time_s()` and presenter frames
-        // independently of `commit_gen`, so never reuse a cached hit while retained layers
-        // are active.
-        let retained_active = self.paint.has_active_retained_layers();
         let known_top = if emit_move {
             let top = self.top_hit(x, y);
             if let Some(t) = top {
                 self.queue_pointer_move_hits(x, y, t);
             }
-            (!retained_active).then_some(top)
+            Some(top)
         } else {
             None
         };
@@ -260,16 +255,10 @@ impl RuntimeCore {
         if claimed {
             self.pointer.scroll_drag.clear_pending();
             self.pointer.long_press.disarm_mouse();
-            let claim_top = (!self.paint.has_active_retained_layers())
-                .then_some(known_top)
-                .flatten();
-            self.refresh_hover_with_top(x, y, claim_top);
+            self.refresh_hover_with_top(x, y, known_top);
         } else if drag_move && self.step_mouse_scroll_drag_move(x, y) {
             self.pointer.long_press.disarm_mouse();
-            let claim_top = (!self.paint.has_active_retained_layers())
-                .then_some(known_top)
-                .flatten();
-            self.refresh_hover_with_top(x, y, claim_top);
+            self.refresh_hover_with_top(x, y, known_top);
             return known_hover_top;
         }
         let runtime_now = self.input_clock();
@@ -434,7 +423,11 @@ impl RuntimeCore {
             .pointer
             .press_held()
             .is_some_and(|h| h.link.is_some() && !h.moved && h.inside());
-        let prev_sel = self.selection_drag_snapshot();
+        // `revision` bumps on every drag endpoint or `far.path` change; `dragging` also catches
+        // `Dragging` <-> `Placed` transitions (such as `drop_press`) that keep identical endpoints
+        // without bumping `revision`, avoiding `selection_drag_snapshot`'s `far.path` clones.
+        let prev_sel_dragging = self.edit.selectable.phase.dragging();
+        let prev_sel_rev = self.edit.selectable.revision;
         let check_drop_caret = self.edit.text_drag.is_engaged();
         let prev_drop_caret = if check_drop_caret {
             self.edit.text_drag.drop_caret().cloned()
@@ -445,6 +438,7 @@ impl RuntimeCore {
         let prev_drag_edge = self.scroll.drag_edge.running();
         let prev_autoscroll = self.pointer.autoscroll_armed();
         let known_hover_top = self.observe_pointer_move(x, y, |rt| rt.move_pointer_inner(app, x, y, true, true));
+        let sel_dragging = self.edit.selectable.phase.dragging();
         if (!was_dirty && self.commit.dirty)
             || self.frame.queue.len() != queued
             || self.pointer.press_inside() != capture_inside
@@ -456,7 +450,8 @@ impl RuntimeCore {
                 .press_held()
                 .is_some_and(|h| h.link.is_some() && !h.moved && h.inside())
                 != prev_link_pressed
-            || self.selection_drag_snapshot() != prev_sel
+            || sel_dragging != prev_sel_dragging
+            || (sel_dragging && self.edit.selectable.revision != prev_sel_rev)
             || (check_drop_caret && self.edit.text_drag.drop_caret() != prev_drop_caret.as_ref())
             || (!prev_edge && self.edit.selectable.edge.running())
             || (!prev_drag_edge && self.scroll.drag_edge.running())
@@ -469,8 +464,7 @@ impl RuntimeCore {
         }
         let known_top = if !self.pointer.hovers() || self.pointer.pos.is_none() {
             Some(None)
-        } else if !self.paint.has_active_retained_layers()
-            && self.pointer.pos == Some((x, y))
+        } else if self.pointer.pos == Some((x, y))
             && self.commit.commit_gen() == prev_commit_gen
         {
             known_hover_top

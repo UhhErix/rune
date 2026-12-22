@@ -12,10 +12,7 @@ use super::types::{CompositingMode, RetainedLayerId, sanitize_scale};
 mod clip;
 mod shifts;
 
-pub use clip::{
-    clip_faded_instance_to_outer_rect, intersect_instance_clip, normalize_outer_clip,
-    normalize_outer_clip_checked,
-};
+pub use clip::{clip_faded_instance_to_outer_rect, intersect_instance_clip, normalize_outer_clip};
 pub use shifts::{CompositeShift, CompositeShifts};
 
 /// Computes the exact device-pixel translation `(dx_px, dy_px)` for `sample` relative to its
@@ -109,7 +106,6 @@ fn sample_bounds_px(sample: &LayerSample, s: f32) -> [f32; 4] {
 fn push_transformed_instances(
     src: &[Instance],
     src_marks: Option<&[u32]>,
-    stationary_spans: &[[u32; 2]],
     dx_px: f32,
     dy_px: f32,
     outer_clip_px: [f32; 4],
@@ -129,11 +125,7 @@ fn push_transformed_instances(
         let mut inst = raw;
         let kind = inst.kind();
         let mark = src_marks.and_then(|s| s.get(idx).copied()).unwrap_or(0);
-        let is_stationary = !stationary_spans.is_empty() && {
-            let u = idx as u32;
-            stationary_spans.iter().any(|&[s, e]| (s..e).contains(&u))
-        };
-        if translate && !is_stationary && !matches!(kind, Some(Kind::LayerEnd)) {
+        if translate && !matches!(kind, Some(Kind::LayerEnd)) {
             inst.translate(dx_px, dy_px);
         }
         if inner_depth == 0 {
@@ -208,112 +200,19 @@ pub fn append_sampled_layer_instances(
     let src_marks = content.marks.as_deref().map(Vec::as_slice);
     let root_mark = src_marks.and_then(|m| m.first().copied()).unwrap_or(0);
     let bounds_px = sample_bounds_px(sample, s);
-    let stationary_spans = content.stationary_spans();
-    let fade_extra = usize::from(content.fade_count());
     let emit_body = |scoped_bounds: Option<[f32; 4]>,
                      out: &mut Vec<Instance>,
-                     mut out_marks: Option<&mut Vec<u32>>| {
-        if let Some(sf) = content.scroll_fade {
-            let inset = if sf.top_inset_px.is_finite() && sf.top_inset_px > 0.0 {
-                sf.top_inset_px.round()
-            } else {
-                0.0
-            };
-            let rows_top = (outer_clip_px[1] + inset).min(outer_clip_px[3]);
-            let rows_clip_px = [outer_clip_px[0], rows_top, outer_clip_px[2], outer_clip_px[3]];
-            let fade_quads = sf.evaluate(sample.scroll_offset.y, rows_clip_px);
-            let push_fade = |out: &mut Vec<Instance>, out_marks: &mut Option<&mut Vec<u32>>| {
-                out.extend_from_slice(&fade_quads);
-                if let Some(m) = out_marks.as_deref_mut() {
-                    m.push(root_mark);
-                    m.push(root_mark);
-                }
-            };
-            if stationary_spans.is_empty() {
-                push_transformed_instances(
-                    &content.instances,
-                    src_marks,
-                    &[],
-                    dx_px,
-                    dy_px,
-                    rows_clip_px,
-                    scoped_bounds,
-                    out,
-                    out_marks.as_deref_mut(),
-                );
-                push_fade(out, &mut out_marks);
-            } else {
-                let len = content.instances.len();
-                let slice_marks = |a: usize, b: usize| {
-                    src_marks.map(|m| &m[a.min(m.len())..b.min(m.len())])
-                };
-                // 1. Non-clamped scrolling retained spans clipped to `rows_clip_px`.
-                let mut cursor = 0usize;
-                for &[ss, se] in stationary_spans {
-                    let s_idx = (ss as usize).min(len);
-                    let e_idx = (se as usize).min(len);
-                    if cursor < s_idx {
-                        push_transformed_instances(
-                            &content.instances[cursor..s_idx],
-                            slice_marks(cursor, s_idx),
-                            &[],
-                            dx_px,
-                            dy_px,
-                            rows_clip_px,
-                            scoped_bounds,
-                            out,
-                            out_marks.as_deref_mut(),
-                        );
-                    }
-                    cursor = cursor.max(e_idx);
-                }
-                if cursor < len {
-                    push_transformed_instances(
-                        &content.instances[cursor..len],
-                        slice_marks(cursor, len),
-                        &[],
-                        dx_px,
-                        dy_px,
-                        rows_clip_px,
-                        scoped_bounds,
-                        out,
-                        out_marks.as_deref_mut(),
-                    );
-                }
-                // 2. Stationary `scroll_fade` scrims fading ONLY scrolling rows.
-                push_fade(out, &mut out_marks);
-                // 3. Clamped sticky header stationary spans clipped to `outer_clip_px` (unfaded).
-                for &[ss, se] in stationary_spans {
-                    let s_idx = (ss as usize).min(len);
-                    let e_idx = (se as usize).min(len);
-                    if s_idx < e_idx {
-                        push_transformed_instances(
-                            &content.instances[s_idx..e_idx],
-                            slice_marks(s_idx, e_idx),
-                            &[],
-                            0.0,
-                            0.0,
-                            outer_clip_px,
-                            scoped_bounds,
-                            out,
-                            out_marks.as_deref_mut(),
-                        );
-                    }
-                }
-            }
-        } else {
-            push_transformed_instances(
-                &content.instances,
-                src_marks,
-                stationary_spans,
-                dx_px,
-                dy_px,
-                outer_clip_px,
-                scoped_bounds,
-                out,
-                out_marks,
-            );
-        }
+                     out_marks: Option<&mut Vec<u32>>| {
+        push_transformed_instances(
+            &content.instances,
+            src_marks,
+            dx_px,
+            dy_px,
+            outer_clip_px,
+            scoped_bounds,
+            out,
+            out_marks,
+        );
     };
 
     match sample.compositing {
@@ -335,10 +234,10 @@ pub fn append_sampled_layer_instances(
                     clip_curve: ClipCurve::Circular,
                 },
             );
-            out.reserve(content.instances.len() + 2 + fade_extra);
+            out.reserve(content.instances.len() + 2);
             out.push(begin);
             if let Some(marks) = out_marks.as_deref_mut() {
-                marks.reserve(content.instances.len() + 2 + fade_extra);
+                marks.reserve(content.instances.len() + 2);
                 marks.push(root_mark);
             }
             // Preserve full authored child opacity (`sample.child_opacity_scale() == 1.0`).
@@ -416,25 +315,41 @@ pub(crate) fn splice_presented_overlay_hits_with_scratch(
     content_index: &mut FxHashMap<RetainedLayerId, usize>,
 ) {
     out_overlay_hits.clear();
-    let has_any = contents.iter().any(|c| !c.overlay_local_rects.is_empty());
-    if !has_any || frame.layers.is_empty() {
+    if contents.is_empty() || frame.layers.is_empty() {
         out_overlay_hits.extend_from_slice(base_overlay_hits);
         return;
     }
     let base_len = base_overlay_hits.len();
     plan.clear();
     let mut index_built = false;
+    let mut extra_hits = 0usize;
+    let (mut prev_slot, mut needs_sort) = (0usize, false);
     for (sample_idx, sample) in frame.layers.iter().enumerate() {
+        if !sample.is_visible() {
+            continue;
+        }
         if let Some(content_idx) =
             resolve_content_index(contents, sample_idx, sample.id, content_index, &mut index_built)
         {
             let content = &contents[content_idx];
-            if sample.is_visible() && !content.overlay_local_rects.is_empty() {
-                plan.push((content.overlay_slot.min(base_len), sample_idx, content_idx));
+            if !content.overlay_local_rects.is_empty() {
+                let slot = content.overlay_slot.min(base_len);
+                // `sample_idx` increases strictly, so `slot >= prev_slot` is already sorted.
+                needs_sort |= !plan.is_empty() && slot < prev_slot;
+                prev_slot = slot;
+                plan.push((slot, sample_idx, content_idx));
+                extra_hits = extra_hits.saturating_add(content.overlay_local_rects.len());
             }
         }
     }
-    rune_core::sort::small_sort_unstable_by(plan, |a, b| (a.0, a.1) < (b.0, b.1));
+    if plan.is_empty() {
+        out_overlay_hits.extend_from_slice(base_overlay_hits);
+        return;
+    }
+    if needs_sort {
+        rune_core::sort::small_sort_unstable_by(plan, |a, b| (a.0, a.1) < (b.0, b.1));
+    }
+    out_overlay_hits.reserve(base_len.saturating_add(extra_hits));
 
     let mut cursor = 0usize;
     for &(slot, sample_idx, content_idx) in plan.iter() {
@@ -450,17 +365,10 @@ pub(crate) fn splice_presented_overlay_hits_with_scratch(
         else {
             continue;
         };
-        let stat_x = sample.screen_bounds.x;
-        let stat_y = sample.screen_bounds.y;
-        let origin_x = stat_x - sample.snapped_scroll_offset.x;
-        let origin_y = stat_y - sample.snapped_scroll_offset.y;
-        for (idx, local) in content.overlay_local_rects.iter().enumerate() {
-            let (ox, oy) = if content.stationary_targets.contains_overlay(idx as u32) {
-                (stat_x, stat_y)
-            } else {
-                (origin_x, origin_y)
-            };
-            let world = PresentRect::new(ox + local.x, oy + local.y, local.w, local.h);
+        let origin_x = sample.screen_bounds.x - sample.snapped_scroll_offset.x;
+        let origin_y = sample.screen_bounds.y - sample.snapped_scroll_offset.y;
+        for local in &content.overlay_local_rects {
+            let world = PresentRect::new(origin_x + local.x, origin_y + local.y, local.w, local.h);
             if let Some(clipped) = world.intersect(clip) {
                 out_overlay_hits.push(clipped.edges());
             }
@@ -535,21 +443,28 @@ pub(crate) fn composite_presented_instances_with_captures(
     plan.clear();
     let mut index_built = false;
     let mut extra_cap = 0usize;
+    let (mut prev_slot, mut needs_sort) = (0usize, false);
     for (sample_idx, sample) in frame.layers.iter().enumerate() {
+        if !sample.is_visible() {
+            continue;
+        }
         if let Some(content_idx) =
             resolve_content_index(contents, sample_idx, sample.id, content_index, &mut index_built)
         {
             let content = &contents[content_idx];
-            if sample.is_visible() && !content.instances.is_empty() {
+            if !content.instances.is_empty() {
                 let slot = content.z_slot.min(base_len);
+                needs_sort |= !plan.is_empty() && slot < prev_slot;
+                prev_slot = slot;
                 plan.push((slot, sample_idx, content_idx));
                 let wrap = usize::from(sample.requires_isolation_target()) * 2;
-                let fade_extra = usize::from(content.fade_count());
-                extra_cap = extra_cap.saturating_add(content.instances.len() + wrap + fade_extra);
+                extra_cap = extra_cap.saturating_add(content.instances.len() + wrap);
             }
         }
     }
-    rune_core::sort::small_sort_unstable_by(plan, |a, b| (a.0, a.1) < (b.0, b.1));
+    if needs_sort {
+        rune_core::sort::small_sort_unstable_by(plan, |a, b| (a.0, a.1) < (b.0, b.1));
+    }
 
     let needed = base_len.saturating_add(extra_cap);
     if out_instances.capacity() < needed {

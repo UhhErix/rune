@@ -194,7 +194,9 @@ impl Shared {
         pending.keep.stamp_submit_with_pool(pending.value, Some(&self.pool));
         pending.cb.encode_signal_event(&self.event, pending.value);
         pending.cb.commit();
+        let value = pending.value;
         st.retire.push_back(pending);
+        self.trim.record_submit(value);
     }
 
     /// Assigns the next signal value and commits a standalone command buffer with no drawable or
@@ -259,6 +261,7 @@ impl Shared {
         };
         blit.end_encoding();
         self.commit_standalone(st, cb, keep);
+        self.trim.seal_upload_submit(st.last);
     }
 
     /// Commits any held frame buffer, queued lazy clears, and staged uploads in submission order.

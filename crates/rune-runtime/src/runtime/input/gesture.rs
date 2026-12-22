@@ -105,8 +105,9 @@ impl RuntimeCore {
     /// A wheel or trackpad scroll at window point (`ev.x`, `ev.y`), with its modifiers and
     /// phase. The innermost [`El::on_wheel`] handler there hears it first, bubbling through
     /// every ancestor past scroll views; what none takes scrolls as [`Self::wheel_xy`] does.
-    pub fn wheel_event(&mut self, ev: WheelEvent) { self.observe_pointer_scroll(ev.x, ev.y, |rt| rt.wheel_event_inner(ev)); }
-    fn wheel_event_inner(&mut self, ev: WheelEvent) {
+    pub fn wheel_event(&mut self, ev: WheelEvent) { self.wheel_event_with_source(ev, false, false); }
+    #[doc(hidden)] pub fn wheel_event_with_source(&mut self, ev: WheelEvent, source_known: bool, sub_detent: bool) { self.observe_pointer_scroll(ev.x, ev.y, |rt| rt.wheel_event_inner(ev, source_known, sub_detent)); }
+    fn wheel_event_inner(&mut self, ev: WheelEvent, source_known: bool, sub_detent: bool) {
         let (x, y) = self.locked_point(ev.x, ev.y);
         let time = ev.time.filter(|t| t.is_finite()).unwrap_or_else(|| self.event_time_for(ev.touch));
         let ev = { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev.time = Some(time); _ev };
@@ -131,7 +132,7 @@ impl RuntimeCore {
         // so downstream routing (`wheel_x_from_vertical` / `El::scroll_x_wheel`) keeps treating it
         // as part of the trackpad run.
         let ev = if moved {
-            let notched = self.scroll.wheel_notched(self.now_clock(), ev.notch);
+            let notched = self.scroll.wheel_notched(self.now_clock(), ev.notch, source_known);
             if ev.notch && !notched {
                 { let mut _ev = ev; _ev.notch = false; _ev.precise = true; _ev.ticks = None; _ev.ticks_x = None; _ev }
             } else {
@@ -144,17 +145,14 @@ impl RuntimeCore {
             let ev = { let mut _ev = ev; _ev.momentum = ev.momentum || self.scroll.wheel_momentum(); _ev };
             let gesture = self.scroll.wheel_gesture();
             let phased = self.scroll.wheel_phased();
-            if !(moved && self.dismiss_modal_on_wheel(gesture, ev, phased))
-                && let Some(start) = self.offer_wheel(gesture, ev)
+            if !(moved && self.dismiss_modal_on_wheel(gesture, ev, phased, sub_detent))
+                && let Some(start) = self.offer_wheel(gesture, ev, sub_detent)
             {
-                self.wheel_scroll_for(gesture, ev, phased, start);
+                self.wheel_scroll_for(gesture, ev, phased, start, sub_detent);
             }
         }
         if ev.phase == GesturePhase::Ended {
             if ev.cancelled {
-                if self.paint.has_active_retained_layers() {
-                    self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::WheelHandlerOrModifier);
-                }
                 self.wheel_cancelled();
             } else {
                 self.wheel_ended();
@@ -192,7 +190,7 @@ impl RuntimeCore {
     /// Dismisses an active modal ([`crate::El::modal_wheel_outside`]) or non-modal scrim
     /// ([`crate::El::wheel_dismiss_below`]) on an outside non-momentum wheel and queues
     /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
-    #[doc(hidden)] pub fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
+    #[doc(hidden)] pub fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool, sub_detent: bool) -> bool {
         let Some(target) = self.modal_wheel_dismiss_target(gesture, ev, phased) else {
             return false;
         };
@@ -214,7 +212,7 @@ impl RuntimeCore {
                 }
             }
         }
-        self.frame.queue.push(Action::WheelRepost(Box::new(action::WheelRepost { target, gesture, ev, phased })));
+        self.frame.queue.push(Action::WheelRepost(Box::new(action::WheelRepost { target, gesture, ev, phased, sub_detent })));
         true
     }
 
@@ -235,7 +233,7 @@ impl RuntimeCore {
             self.build();
             self.end_exit_mask();
         }
-        self.run_wheel_inner(app, repost.gesture, None, repost.ev, repost.phased, one, false)
+        self.run_wheel_inner(app, repost.gesture, None, repost.ev, repost.phased, repost.sub_detent, one, false)
     }
 
     /// Handler-only two-finger touchscreen pan (`WheelEvent::touch == true`): locked to its
@@ -702,13 +700,13 @@ impl RuntimeCore {
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         if starts_gesture { self.queue_any_press(button, x, y, false, activation); }
+        self.release_hover_hold(); self.dismiss_help();
         if button == PointerButton::Middle { self.tint_down(x, y, button); }
         // On Linux a middle click in a text field pastes the primary selection there.
         #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
         if primary_paste && button == PointerButton::Middle && self.primary_paste_down(x, y) { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
         #[cfg(not(any(target_os = "linux", any(test, feature = "test-helpers"))))]
         let _ = primary_paste;
-        self.dismiss_help();
         if self.modal_blocking_point(x, y).is_some() { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
         let hit = self.top_hit_id_at(x, y).and_then(|id| self.tree.node_index.get(&id).copied());
         let middle = button == PointerButton::Middle;

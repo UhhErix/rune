@@ -12,7 +12,7 @@ use crate::vulkan::allocator::{
     AllocationKind, MemoryClass, VulkanAllocation, VulkanAllocator, align_up,
 };
 use crate::vulkan::vk_ffi as vk;
-use crate::vulkan::{VulkanError, lock_unpoison};
+use crate::vulkan::{VulkanError, lock_unpoison, try_lock_unpoison};
 
 pub(crate) const UPLOAD_SLAB_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_IDLE_UPLOAD_SLABS: usize = 3;
@@ -161,6 +161,13 @@ impl Drop for UploadSliceGuard<'_> {
     }
 }
 
+/// Outcome flags returned by a non-blocking [`UploadRing::trim_to`] pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::vulkan) struct UploadTrimOutcome {
+    pub(crate) contended: bool,
+    pub(crate) has_pinned: bool,
+}
+
 struct UploadRingState {
     next_id: u64,
     slabs: Vec<Arc<UploadSlab>>,
@@ -212,18 +219,35 @@ impl UploadRing {
                         }
                         let mut picked = None;
                         let mut err = None;
-                        if reused.is_none() && reuse_err.is_none() && size <= UPLOAD_SLAB_SIZE {
-                            if let Some(aligned) = align_up(meta.cursor, align) {
-                                if aligned.checked_add(size).is_some_and(|end| end <= slab.size) {
-                                    let mapped = lock_unpoison(&slab.allocation)
-                                        .as_ref()
-                                        .and_then(VulkanAllocation::mapped_ptr);
-                                    if let Some(ptr) = mapped {
-                                        meta.cursor = aligned + size;
-                                        meta.active_leases = meta.active_leases.saturating_add(1);
-                                        picked = Some((Arc::clone(slab), ptr, aligned));
-                                    } else {
-                                        err = Some(VulkanError::OutOfMemory);
+                        if reused.is_none()
+                            && reuse_err.is_none()
+                            && size <= UPLOAD_SLAB_SIZE
+                            && align_up(meta.cursor, align)
+                                .and_then(|a| a.checked_add(size))
+                                .is_some_and(|end| end <= slab.size)
+                        {
+                            let atom = allocator.non_coherent_atom_size();
+                            let alloc_guard = lock_unpoison(&slab.allocation);
+                            match alloc_guard.as_ref() {
+                                None => err = Some(VulkanError::OutOfMemory),
+                                Some(alloc) => {
+                                    if let Some((eff_align, reserved)) = aligned_upload_reservation(
+                                        size,
+                                        align,
+                                        alloc.is_coherent(),
+                                        atom,
+                                    ) && let Some(aligned) = align_up(meta.cursor, eff_align)
+                                        && aligned
+                                            .checked_add(reserved)
+                                            .is_some_and(|end| end <= slab.size)
+                                    {
+                                        if let Some(ptr) = alloc.mapped_ptr() {
+                                            meta.cursor = aligned + reserved;
+                                            meta.active_leases = meta.active_leases.saturating_add(1);
+                                            picked = Some((Arc::clone(slab), ptr, aligned));
+                                        } else {
+                                            err = Some(VulkanError::OutOfMemory);
+                                        }
                                     }
                                 }
                             }
@@ -282,8 +306,11 @@ impl UploadRing {
         }
 
         // Allocate fresh slab outside ring mutex.
-        let oversized = size > UPLOAD_SLAB_SIZE;
-        let slab_size = if oversized { size } else { UPLOAD_SLAB_SIZE };
+        let atom = allocator.non_coherent_atom_size();
+        let (_, worst_reserved) =
+            aligned_upload_reservation(size, align, false, atom).ok_or(VulkanError::OutOfMemory)?;
+        let oversized = worst_reserved > UPLOAD_SLAB_SIZE;
+        let slab_size = if oversized { worst_reserved } else { UPLOAD_SLAB_SIZE };
         let buf_info = vk::BufferCreateInfo {
             size: slab_size,
             usage: vk::BufferUsageFlags::TRANSFER_SRC,
@@ -294,7 +321,21 @@ impl UploadRing {
         let buffer = unsafe { raw.create_buffer(&buf_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateBuffer(upload_slab)", e))?;
         // SAFETY: `buffer` is a live `VkBuffer` on `raw`.
-        let reqs = unsafe { raw.get_buffer_memory_requirements(buffer) };
+        let mut reqs = unsafe { raw.get_buffer_memory_requirements(buffer) };
+        let is_coherent_hint = allocator
+            .find_memory_type(reqs.memory_type_bits, MemoryClass::HostUpload)
+            .is_none_or(|(_, coh)| coh);
+        if !is_coherent_hint && atom > 1 {
+            let Some(step) = atom.checked_next_power_of_two() else {
+                // SAFETY: destroy unbound buffer on alignment overflow.
+                unsafe { raw.destroy_buffer(buffer) };
+                return Err(VulkanError::OutOfMemory);
+            };
+            // Keep `reqs.size` verbatim for `VkMemoryDedicatedAllocateInfo` exact-size parity;
+            // only align pooled placement (`slab_size` is already a multiple of `step`, so flushes
+            // stay within `[0..slab_size)` or clamp to `VK_WHOLE_SIZE` on dedicated memory).
+            reqs.alignment = reqs.alignment.max(step);
+        }
         // SAFETY: `raw` owns `allocator` and `buffer`.
         let allocation = match unsafe {
             allocator.allocate(raw, reqs, MemoryClass::HostUpload, AllocationKind::Buffer(buffer))
@@ -325,6 +366,30 @@ impl UploadRing {
             unsafe { allocator.free(raw, allocation) };
             return Err(VulkanError::OutOfMemory);
         };
+        let Some(zero_len) = usize::try_from(slab_size).ok().filter(|&n| n <= isize::MAX as usize)
+        else {
+            // SAFETY: `buffer` and `allocation` have not been published yet.
+            unsafe {
+                raw.destroy_buffer(buffer);
+                allocator.free(raw, allocation);
+            }
+            return Err(VulkanError::OutOfMemory);
+        };
+        // SAFETY: `ptr` points to `slab_size` (`<= allocation.size()`, `<= isize::MAX`) freshly
+        // mapped, uniquely owned writable bytes before `slab` is published to the ring. Fresh
+        // `vkAllocateMemory` pages are uninitialized; zeroing once per slab guarantees every
+        // `&[u8]` / `&mut [u8]` slice carved from it observes initialized bytes.
+        unsafe { core::ptr::write_bytes(ptr.as_ptr(), 0, zero_len) };
+        let Some((_, reserved)) =
+            aligned_upload_reservation(size, align, allocation.is_coherent(), atom)
+        else {
+            // SAFETY: `buffer` and `allocation` have not been published yet.
+            unsafe {
+                raw.destroy_buffer(buffer);
+                allocator.free(raw, allocation);
+            }
+            return Err(VulkanError::OutOfMemory);
+        };
         let slab = {
             let mut state = lock_unpoison(&self.state);
             let id = state.next_id;
@@ -336,7 +401,7 @@ impl UploadRing {
                 size: slab_size,
                 oversized,
                 meta: Mutex::new(UploadSlabMeta {
-                    cursor: size,
+                    cursor: reserved,
                     active_leases: 1,
                     pinned_submissions: 0,
                 }),
@@ -437,6 +502,75 @@ impl UploadRing {
         }
     }
 
+    /// Removes idle oversized slabs and excess idle standard slabs beyond `retain` without
+    /// blocking on `self.state` or `slab.meta`, returning them for [`UploadSlab::destroy_raw`]
+    /// strictly outside both mutexes.
+    ///
+    /// Callers must destroy every returned slab even when `outcome.contended` is `true`, because
+    /// `UploadSlab` holds no `VkDevice` back-reference.
+    pub(in crate::vulkan) fn take_idle_for_trim(
+        &self,
+        retain: usize,
+    ) -> (SmallBuf<Arc<UploadSlab>, INLINE_RETIRED_SLABS>, UploadTrimOutcome) {
+        let mut to_destroy: SmallBuf<Arc<UploadSlab>, INLINE_RETIRED_SLABS> = SmallBuf::new();
+        let mut outcome = UploadTrimOutcome::default();
+        let Some(mut state) = try_lock_unpoison(&self.state) else {
+            outcome.contended = true;
+            return (to_destroy, outcome);
+        };
+        let mut idle_standard = 0usize;
+        let mut idx = 0;
+        while idx < state.slabs.len() {
+            let remove = {
+                let slab = &state.slabs[idx];
+                match try_lock_unpoison(&slab.meta) {
+                    Some(mut meta) => {
+                        if is_slab_idle(slab, &meta, 0) {
+                            if slab.oversized {
+                                true
+                            } else {
+                                meta.cursor = 0;
+                                idle_standard += 1;
+                                idle_standard > retain
+                            }
+                        } else {
+                            outcome.has_pinned |= meta.pinned_submissions != 0;
+                            false
+                        }
+                    }
+                    None => {
+                        outcome.contended = true;
+                        false
+                    }
+                }
+            };
+            if remove {
+                to_destroy.push(state.slabs.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        if state.slabs.is_empty() {
+            state.slabs.shrink_to_fit();
+        }
+        (to_destroy, outcome)
+    }
+
+    /// Trims idle oversized slabs and excess idle standard slabs beyond `retain` without blocking
+    /// on `self.state` or `slab.meta`, destroying removed Vulkan handles strictly outside locks.
+    pub(in crate::vulkan) fn trim_to(
+        &self,
+        raw: &vk::Device,
+        allocator: &VulkanAllocator,
+        retain: usize,
+    ) -> UploadTrimOutcome {
+        let (to_destroy, outcome) = self.take_idle_for_trim(retain);
+        for dead in to_destroy {
+            dead.destroy_raw(raw, allocator);
+        }
+        outcome
+    }
+
     pub(crate) fn destroy_all(&self, raw: &vk::Device, allocator: &VulkanAllocator) {
         let slabs = core::mem::take(&mut lock_unpoison(&self.state).slabs);
         for slab in slabs {
@@ -448,6 +582,24 @@ impl UploadRing {
     pub fn live_slab_count(&self) -> usize {
         lock_unpoison(&self.state).slabs.len()
     }
+}
+
+/// Computes `(effective_align, reserved_size)` for a validated slice request. Non-coherent slabs
+/// round both the slice alignment and reserved span up to `atom` (power of two) so sibling flushes
+/// never overlap a `nonCoherentAtomSize` range while callers still receive only `[0..size]`.
+pub(crate) fn aligned_upload_reservation(
+    size: u64,
+    align: u64,
+    is_coherent: bool,
+    atom: u64,
+) -> Option<(u64, u64)> {
+    if is_coherent || atom <= 1 {
+        return Some((align, size));
+    }
+    let step = atom.checked_next_power_of_two()?;
+    let eff_align = align.max(step);
+    let reserved = align_up(size, step)?;
+    Some((eff_align, reserved))
 }
 
 pub(crate) fn validate_upload_slice_request(
@@ -481,6 +633,43 @@ mod tests {
             oversized: false,
             meta: Mutex::new(UploadSlabMeta::default()),
         })
+    }
+
+    impl UploadRing {
+        pub(crate) fn push_test_slab(
+            &self,
+            oversized: bool,
+            active_leases: u32,
+            pinned_submissions: u32,
+        ) -> Arc<UploadSlab> {
+            let mut state = lock_unpoison(&self.state);
+            let id = state.next_id;
+            state.next_id += 1;
+            let slab = Arc::new(UploadSlab {
+                id,
+                buffer: vk::Buffer::from_raw(id),
+                allocation: Mutex::new(None),
+                size: if oversized { UPLOAD_SLAB_SIZE + 256 } else { UPLOAD_SLAB_SIZE },
+                oversized,
+                meta: Mutex::new(UploadSlabMeta { cursor: 64, active_leases, pinned_submissions }),
+            });
+            state.slabs.push(Arc::clone(&slab));
+            slab
+        }
+
+        pub(crate) fn with_locked_state_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+            let _guard = lock_unpoison(&self.state);
+            f()
+        }
+    }
+
+    impl UploadSlab {
+        pub(crate) fn test_cursor(&self) -> u64 { lock_unpoison(&self.meta).cursor }
+
+        pub(crate) fn with_locked_meta_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+            let _guard = lock_unpoison(&self.meta);
+            f()
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod pool;
 mod prob_ring;
 mod retire;
 mod tracker;
+mod width_interval;
 pub(crate) use fast::{KeyMap, L1Cache, PlainHitL0, ShapeIndex};
 pub(crate) use grid::GridLayoutCache;
 use pool::BrokenParagraphPool;
@@ -45,6 +46,7 @@ pub(crate) struct Cache<T> {
     culled_shapes: Option<Box<culled::CulledShapeCache>>,
     l1: Option<Box<L1Cache>>,
     prob_ring: Option<Box<prob_ring::ProbRing>>,
+    evict_scratch: Option<Box<retire::EvictScratch>>,
     l1_len: usize,
     has_probationary: bool,
     prob_ring_state: prob_ring::ProbRingState,
@@ -68,6 +70,7 @@ impl<T> Cache<T> {
             culled_shapes: None,
             l1: None,
             prob_ring: None,
+            evict_scratch: None,
             l1_len: 0,
             has_probationary: false,
             prob_ring_state: prob_ring::ProbRingState::Active,
@@ -309,6 +312,7 @@ struct LayoutHints {
     alternate: Box<[(u64, u64)]>,
     alt_cursor: [u8; ALTERNATE_SETS],
     intrinsic: Box<[Intrinsic]>,
+    intervals: Option<Box<width_interval::IntervalTable>>,
     probe_bytes: usize,
     lease: CacheLease,
 }
@@ -316,11 +320,8 @@ struct LayoutHints {
 impl Default for LayoutHints {
     fn default() -> Self {
         Self {
-            alternate: Box::default(),
-            alt_cursor: [0; ALTERNATE_SETS],
-            intrinsic: Box::default(),
-            probe_bytes: 0,
-            lease: CacheLease::default(),
+            alternate: Box::default(), alt_cursor: [0; ALTERNATE_SETS], intrinsic: Box::default(),
+            intervals: None, probe_bytes: 0, lease: CacheLease::default(),
         }
     }
 }
@@ -331,6 +332,7 @@ impl LayoutHints {
             std::mem::size_of::<Self>()
                 + std::mem::size_of_val(&*self.alternate)
                 + std::mem::size_of_val(&*self.intrinsic)
+                + self.intervals.as_deref().map_or(0, width_interval::IntervalTable::heap_bytes)
                 + self.probe_bytes,
         );
     }
@@ -856,7 +858,7 @@ impl crate::TextSystem {
 #[path = "cache_evict.rs"]
 mod evict;
 use evict::{evict_shared_slru, evict_to};
-pub(crate) use evict::{STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES};
+pub(crate) use evict::{STALE_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES, SlruScratch};
 
 #[cfg(test)]
 #[path = "cache_tests.rs"]

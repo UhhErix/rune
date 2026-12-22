@@ -88,7 +88,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
             | ((self.wayland_blur_materials as u8) << 1)
             | acrylic
             | ((self.native_dot_cycles as u8) << 3)
-            | ((self.suppress_under_punch as u8) << 4)
+            | ((self.suppress_under_punch as u8) << 4) | ((self.native_carets as u8) << 5)
     }
 
     #[inline(always)]
@@ -397,7 +397,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         } else if self.marks.capacity() > 0 {
             self.marks = Vec::new();
         }
-        self.paint.keep.or_insert().retained.swap();
     }
 
     #[cold]
@@ -405,7 +404,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn keep_reset_retry(&mut self) {
         let k = self.paint.keep.or_insert();
         k.cycles.begin(self.commit.commits);
-        k.retained.clear_cur();
         k.node_unquantized_tri = false;
         k.record_retained_retry();
         k.off_once = true;
@@ -420,7 +418,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     ) {
         self.paint.node_image = NodeImage::None;
         self.paint.keep.or_insert().node_unquantized_tri = false;
-        if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; }
+        if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; fast.node_clip_culled_shape = false; }
     }
 
     #[inline(always)]
@@ -458,16 +456,11 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
 
     #[inline(always)]
     fn try_skip_offscreen_subtree(
-        &mut self,
-        _i: usize,
-        _pinh: &Inh,
-        _pinh_clips: ([f32; 4], [f32; 4]),
-        _pcold_buf: Option<&InhCold>,
-        _parent_cold: u32,
-        _parent_clip_id: u16,
-        _vp: [f32; 4],
-        _s: f32,
-        _tree_order: bool,
+        &mut self, _i: usize, _p0: &rune_motion::Presented, _raw_blur: f32,
+        _origins: &mut crate::runtime::paint::build::pose::PresentedOriginStack,
+        _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>,
+        _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32,
+        _snap_scale: rune_motion::snap::SnapScale, _tree_order: bool,
     ) -> Option<usize> {
         None
     }
@@ -505,10 +498,9 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         {
             return None;
         }
-        let node_idx = self.tree.nodes.iter().enumerate().find_map(|(i, n)| {
-            (n.vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i)
-        })?;
-        let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
+        let node_idx = crate::runtime::paint::helpers::iter_all_slots(&self.tree)
+            .find(|&i| self.tree.node(i).vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false))?;
+        let label = crate::runtime::commit::path::keyed_scope(&self.tree.node(node_idx).path);
         (!label.is_empty()).then_some(label)
     }
 
@@ -556,7 +548,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         &mut self,
         p: cycle::dot_cycle::DotCyclePaint<'_>,
     ) {
-        let Some(spec) = self.tree.nodes[p.i]
+        let Some(spec) = self.tree.node(p.i)
             .vis
             .cold
             .get()
@@ -573,7 +565,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         {
             return;
         }
-        let n = &self.tree.nodes[p.i];
+        let n = self.tree.node(p.i);
         let (node_id, continuous, mirror_x) = (
             n.id,
             n.vis_flags.continuous_corners(),
@@ -605,20 +597,18 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         }
     }
 
-    #[inline(always)]
-    fn rebase_retained_dot_cycles(
-        _k: &mut PaintKeep,
-        _start_node: usize,
-        _end_node: usize,
-        _inst_start: usize,
-        _slot: u8,
-    ) {
-    }
-
     #[inline]
     fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
             *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
+        }
+    }
+
+    #[inline]
+    fn resolve_ca_carets(&mut self) {
+        self.paint.in_paint_build.set(false);
+        if let Some(due) = self.paint.caret_blink_wake_due.take() {
+            self.wake_for_caret_blink(due);
         }
     }
 
@@ -741,19 +731,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         None
     }
     #[inline(always)]
-    fn close_retained_capture_slide(
-        &mut self,
-        _cap: &crate::present::OpenRetainedCapture,
-    ) {
-    }
-    #[inline(always)]
-    fn apply_retained_cycle_shifts(
-        &mut self,
-        _bridge: &crate::present::PresentBridge,
-        _frame: &crate::present::PresentedFrame,
-    ) {
-    }
-    #[inline(always)]
     fn paint_cycle_tick(&mut self) -> bool {
         false
     }
@@ -809,17 +786,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     ) -> Option<crate::render::UploadPrefixProof> {
         None
     }
-    #[inline(always)]
-    fn record_active_retained_upload_sig(
-        &mut self,
-        _bridge: &crate::present::PresentBridge,
-        _frame: &crate::present::PresentedFrame,
-    ) {
-    }
-    #[inline(always)]
-    fn clear_active_retained_upload_sig(&mut self) {}
-    #[inline(always)]
-    fn record_retained_upload_prefix_baseline(&mut self) {}
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -832,14 +798,14 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn keep_close(&mut self, _parent: Option<Option<usize>>, _layers: &mut Vec<(usize, usize, usize)>, _active_cache: &mut Option<ActiveCache>, _glyph_count: &mut usize);
     fn keep_end(&mut self);
     fn keep_or_paint(&mut self, _i: usize, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _glyph_count: &mut usize, _tree_order: bool) -> Option<usize>;
-    fn try_skip_offscreen_subtree(&mut self, _i: usize, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32, _tree_order: bool) -> Option<usize>;
+    fn try_skip_offscreen_subtree(&mut self, _i: usize, _p0: &rune_motion::Presented, _raw_blur: f32, _origins: &mut crate::runtime::paint::build::pose::PresentedOriginStack, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32, _snap_scale: rune_motion::snap::SnapScale, _tree_order: bool) -> Option<usize>;
     fn try_skip_deferred_cull_run(&mut self, _i: usize, _node_parent: Option<usize>, _vp: [f32; 4], _tree_order: bool) -> Option<usize>;
     fn apply_keep_leaf_splice(&mut self, _i: usize, _delta: isize, _new_insts: &[Instance], _spliced_rev: u64, _shape_flags: crate::runtime::paint::shape::ShapeEmitFlags);
     fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String>;
     fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>);
     fn paint_dot_cycle(&mut self, p: cycle::dot_cycle::DotCyclePaint<'_>);
-    fn rebase_retained_dot_cycles(_k: &mut PaintKeep, _start_node: usize, _end_node: usize, _inst_start: usize, _slot: u8);
     fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>);
+    fn resolve_ca_carets(&mut self);
     fn wants_leaf_opacity_slot(&self, _i: usize) -> bool;
     fn maybe_open_cycle_layer(&mut self, _info: cycle::CycleLayerOpen);
     fn maybe_record_leaf_cycle(&mut self, _info: cycle::LeafCycleInfo);
@@ -864,8 +830,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn icon_slots_ready_impl(&self) -> bool;
     fn predict_icon_slots_impl(&mut self, _t: f64, _predicted: &mut [Instance]);
     fn sample_icon_slots_impl(&mut self, _patched: &mut Vec<u32>) -> Option<f64>;
-    fn close_retained_capture_slide(&mut self, _cap: &crate::present::OpenRetainedCapture);
-    fn apply_retained_cycle_shifts(&mut self, _bridge: &crate::present::PresentBridge, _frame: &crate::present::PresentedFrame);
     fn paint_cycle_tick(&mut self) -> bool;
     fn begin_upload_prefix_frame(&mut self);
     fn finish_upload_prefix_frame(&mut self);
@@ -876,7 +840,4 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn note_upload_prefix_submitted(&mut self, _paint: u64, _proof: Option<crate::render::UploadPrefixProof>, _len: usize);
     fn restore_unchanged_upload_prefix(&mut self);
     fn upload_prefix_proof(&self, _looped: bool) -> Option<crate::render::UploadPrefixProof>;
-    fn record_active_retained_upload_sig(&mut self, _bridge: &crate::present::PresentBridge, _frame: &crate::present::PresentedFrame);
-    fn clear_active_retained_upload_sig(&mut self);
-    fn record_retained_upload_prefix_baseline(&mut self);
 }

@@ -229,3 +229,153 @@ fn active_target_scancode_trait_round_trips_common_keys() {
     assert_eq!(Key::from(web_key.clone()), Key::Unidentified(web_key));
     assert_eq!(NativeKeyCode::Xkb(42), NativeKey::Xkb(42));
 }
+
+#[test]
+fn named_key_packed_names_round_trip_and_reject_unknown() {
+    macro_rules! all_named_keys {
+        ($($v:ident),* $(,)?) => {{
+            const fn exhaustive(key: NamedKey) {
+                match key {
+                    $(NamedKey::$v => {},)*
+                }
+            }
+            (exhaustive, [$((stringify!($v), NamedKey::$v),)*])
+        }};
+    }
+
+    const CONST_FIRST: &str = NamedKey::Alt.name();
+    const CONST_LAST: &str = NamedKey::F35.name();
+    const CONST_LONGEST: &str = NamedKey::TVAudioDescriptionMixDown.name();
+    assert_eq!(CONST_FIRST, "Alt");
+    assert_eq!(CONST_LAST, "F35");
+    assert_eq!(CONST_LONGEST, "TVAudioDescriptionMixDown");
+
+    #[rustfmt::skip]
+    let (exhaustive, all) = all_named_keys!(
+        Alt, AltGraph, CapsLock, Control, Fn, FnLock, NumLock, ScrollLock, Shift, Symbol,
+        SymbolLock, Meta, Hyper, Super, Enter, Tab, Space, ArrowDown, ArrowLeft, ArrowRight,
+        ArrowUp, End, Home, PageDown, PageUp, Backspace, Clear, Copy, CrSel, Cut, Delete, EraseEof,
+        ExSel, Insert, Paste, Redo, Undo, Accept, Again, Attn, Cancel, ContextMenu, Escape, Execute,
+        Find, Help, Pause, Play, Props, Select, ZoomIn, ZoomOut, BrightnessDown, BrightnessUp,
+        Eject, LogOff, Power, PowerOff, PrintScreen, Hibernate, Standby, WakeUp, AllCandidates,
+        Alphanumeric, CodeInput, Compose, Convert, FinalMode, GroupFirst, GroupLast, GroupNext,
+        GroupPrevious, ModeChange, NextCandidate, NonConvert, PreviousCandidate, Process,
+        SingleCandidate, HangulMode, HanjaMode, JunjaMode, Eisu, Hankaku, Hiragana,
+        HiraganaKatakana, KanaMode, KanjiMode, Katakana, Romaji, Zenkaku, ZenkakuHankaku, Soft1,
+        Soft2, Soft3, Soft4, ChannelDown, ChannelUp, Close, MailForward, MailReply, MailSend,
+        MediaClose, MediaFastForward, MediaPause, MediaPlay, MediaPlayPause, MediaRecord,
+        MediaRewind, MediaStop, MediaTrackNext, MediaTrackPrevious, New, Open, Print, Save,
+        SpellCheck, Key11, Key12, AudioBalanceLeft, AudioBalanceRight, AudioBassBoostDown,
+        AudioBassBoostToggle, AudioBassBoostUp, AudioFaderFront, AudioFaderRear,
+        AudioSurroundModeNext, AudioTrebleDown, AudioTrebleUp, AudioVolumeDown, AudioVolumeUp,
+        AudioVolumeMute, MicrophoneToggle, MicrophoneVolumeDown, MicrophoneVolumeUp,
+        MicrophoneVolumeMute, SpeechCorrectionList, SpeechInputToggle, LaunchApplication1,
+        LaunchApplication2, LaunchCalendar, LaunchContacts, LaunchMail, LaunchMediaPlayer,
+        LaunchMusicPlayer, LaunchPhone, LaunchScreenSaver, LaunchSpreadsheet, LaunchWebBrowser,
+        LaunchWebCam, LaunchWordProcessor, BrowserBack, BrowserFavorites, BrowserForward,
+        BrowserHome, BrowserRefresh, BrowserSearch, BrowserStop, AppSwitch, Call, Camera,
+        CameraFocus, EndCall, GoBack, GoHome, HeadsetHook, LastNumberRedial, Notification,
+        MannerMode, VoiceDial, TV, TV3DMode, TVAntennaCable, TVAudioDescription,
+        TVAudioDescriptionMixDown, TVAudioDescriptionMixUp, TVContentsMenu, TVDataService, TVInput,
+        TVInputComponent1, TVInputComponent2, TVInputComposite1, TVInputComposite2, TVInputHDMI1,
+        TVInputHDMI2, TVInputHDMI3, TVInputHDMI4, TVInputVGA1, TVMediaContext, TVNetwork,
+        TVNumberEntry, TVPower, TVRadioService, TVSatellite, TVSatelliteBS, TVSatelliteCS,
+        TVSatelliteToggle, TVTerrestrialAnalog, TVTerrestrialDigital, TVTimer, AVRInput, AVRPower,
+        ColorF0Red, ColorF1Green, ColorF2Yellow, ColorF3Blue, ColorF4Grey, ColorF5Brown,
+        ClosedCaptionToggle, Dimmer, DisplaySwap, DVR, Exit, FavoriteClear0, FavoriteClear1,
+        FavoriteClear2, FavoriteClear3, FavoriteRecall0, FavoriteRecall1, FavoriteRecall2,
+        FavoriteRecall3, FavoriteStore0, FavoriteStore1, FavoriteStore2, FavoriteStore3, Guide,
+        GuideNextDay, GuidePreviousDay, Info, InstantReplay, Link, ListProgram, LiveContent, Lock,
+        MediaApps, MediaAudioTrack, MediaLast, MediaSkipBackward, MediaSkipForward,
+        MediaStepBackward, MediaStepForward, MediaTopMenu, NavigateIn, NavigateNext, NavigateOut,
+        NavigatePrevious, NextFavoriteChannel, NextUserProfile, OnDemand, Pairing, PinPDown,
+        PinPMove, PinPToggle, PinPUp, PlaySpeedDown, PlaySpeedReset, PlaySpeedUp, RandomToggle,
+        RcLowBattery, RecordSpeedNext, RfBypass, ScanChannelsToggle, ScreenModeNext, Settings,
+        SplitScreenToggle, STBInput, STBPower, Subtitle, Teletext, VideoModeNext, Wink, ZoomToggle,
+        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19, F20,
+        F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35,
+    );
+
+    assert_eq!(all.len(), 306);
+    let mut seen = HashSet::with_capacity(all.len());
+    for (idx, (expected, key)) in all.into_iter().enumerate() {
+        exhaustive(key);
+        assert_eq!(key as usize, idx, "discriminant mismatch for {expected}");
+        assert!(key.name().is_ascii(), "non-ASCII name for {expected}");
+        assert_eq!(key.name(), expected);
+        assert_eq!(format!("{key:?}"), expected);
+        assert_eq!(NamedKey::from_name(expected), Some(key), "from_name miss for {expected}");
+        assert!(seen.insert(key.name()), "duplicate name {expected}");
+    }
+
+    assert_eq!(NamedKey::from_name("Meta"), Some(NamedKey::Meta));
+    assert_eq!(NamedKey::from_name("Space"), Some(NamedKey::Space));
+    for unknown in [
+        "",
+        " ",
+        "a",
+        "F",
+        "Unidentified",
+        "Dead",
+        "alt",
+        "ENTER",
+        "meta",
+        "space",
+        "f1",
+        "Al",
+        "Alt2",
+        "F0",
+        "F36",
+        "AVRInpu",
+        "AVRInput0",
+        "TVInputHDMI5",
+        "TVAudioDescriptionMixDownX",
+        "ZoomToggl",
+        "ZoomToggle0",
+        "\u{00e9}",
+    ] {
+        assert_eq!(NamedKey::from_name(unknown), None, "unexpected hit for {unknown:?}");
+    }
+}
+
+#[test]
+fn scancode_lut_primary_aliases_ime_and_bounds() {
+    // Primary codes win over trailing aliases on reverse lookup, while aliases still decode forward.
+    assert_eq!(to_win32_scancode(PhysicalKey::Code(KeyCode::PrintScreen)), Some(0xe037));
+    assert_eq!(from_win32_scancode(0xe037), PhysicalKey::Code(KeyCode::PrintScreen));
+    assert_eq!(from_win32_scancode(0x0054), PhysicalKey::Code(KeyCode::PrintScreen));
+    assert_eq!(to_win32_scancode(PhysicalKey::Code(KeyCode::Pause)), Some(0x0045));
+    assert_eq!(from_win32_scancode(0x0045), PhysicalKey::Code(KeyCode::Pause));
+    assert_eq!(from_win32_scancode(0xe046), PhysicalKey::Code(KeyCode::Pause));
+    assert_eq!(to_macos_scancode(PhysicalKey::Code(KeyCode::Backquote)), Some(0x32));
+    assert_eq!(from_macos_scancode(0x32), PhysicalKey::Code(KeyCode::Backquote));
+    assert_eq!(from_macos_scancode(0x0a), PhysicalKey::Code(KeyCode::Backquote));
+
+    // Ambiguous Win32 IME keys stay None in the reverse LUT; unmapped trailing variants stay None.
+    for key in [KeyCode::Lang1, KeyCode::Lang2, KeyCode::F25, KeyCode::F35] {
+        assert_eq!(to_win32_scancode(PhysicalKey::Code(key)), None);
+    }
+    assert_eq!(to_macos_scancode(PhysicalKey::Code(KeyCode::F21)), None);
+    assert_eq!(to_macos_scancode(PhysicalKey::Code(KeyCode::F35)), None);
+    assert_eq!(to_evdev_scancode(PhysicalKey::Code(KeyCode::F25)), None);
+    assert_eq!(to_evdev_scancode(PhysicalKey::Code(KeyCode::F35)), None);
+    assert_eq!(to_win32_scancode(PhysicalKey::Unidentified(NativeKeyCode::MacOS(0x00))), None);
+    assert_eq!(to_macos_scancode(PhysicalKey::Unidentified(NativeKeyCode::Windows(0x1e))), None);
+    assert_eq!(to_evdev_scancode(PhysicalKey::Unidentified(NativeKeyCode::Windows(0x1e))), None);
+
+    // Table edge hits and out-of-bounds or high-bit-set scancodes stay unidentified.
+    assert_eq!(from_win32_scancode(0x007e), PhysicalKey::Code(KeyCode::NumpadComma));
+    assert_eq!(from_win32_scancode(0xe0f2), PhysicalKey::Code(KeyCode::Lang1));
+    assert_eq!(from_macos_scancode(0x00), PhysicalKey::Code(KeyCode::KeyA));
+    assert_eq!(from_macos_scancode(0x7e), PhysicalKey::Code(KeyCode::ArrowUp));
+    assert_eq!(from_evdev_scancode(194), PhysicalKey::Code(KeyCode::F24));
+    for sc in [0x0000, 0x007f, 0x0080, 0xdfff, 0xe000, 0xe0ff, 0xe100, 0x1_001e, u32::MAX] {
+        assert_eq!(from_win32_scancode(sc), PhysicalKey::Unidentified(NativeKeyCode::Windows(sc as u16)));
+    }
+    for sc in [0x7f, 0x80, 0x0100, 0x1_0000, u32::MAX] {
+        assert_eq!(from_macos_scancode(sc), PhysicalKey::Unidentified(NativeKeyCode::MacOS(sc as u16)));
+    }
+    for sc in [195, 196, 239, 241, 0x1_0001, u32::MAX] {
+        assert_eq!(from_evdev_scancode(sc), PhysicalKey::Unidentified(NativeKeyCode::Xkb(sc)));
+    }
+}

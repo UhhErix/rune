@@ -58,7 +58,7 @@ use crate::window::{
     WindowButtons, WindowId, WindowLevel,
 };
 
-use super::cursor::{set_window_cursor, set_window_cursor_visible};
+use super::cursor::{reapply_window_cursor, set_window_cursor, set_window_cursor_visible};
 use super::dark_mode::try_theme;
 use super::dpi::{dpi_to_scale_factor, enable_non_client_dpi_scaling, hwnd_dpi};
 use super::event_loop::{DESTROY_MSG_ID, EventLoopThreadExecutor, Win32ActiveLoop};
@@ -418,7 +418,10 @@ impl WindowBackend for Win32Window {
         }
     }
     fn set_transparent(&self, transparent: bool) { self.update_flags(move |f| f.set(WindowFlags::TRANSPARENT, transparent)); }
-    fn set_visible(&self, visible: bool) { self.update_flags(move |f| f.set(WindowFlags::VISIBLE, visible)); }
+    fn set_visible(&self, visible: bool) {
+        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        self.thread_executor.execute_in_thread(move || WindowState::apply_set_visible(&state, window.raw(), visible));
+    }
     fn is_visible(&self) -> Option<bool> {
         // SAFETY: lock-free Win32 visibility query; stays accurate even after direct `ShowWindow`.
         Some(unsafe { IsWindowVisible(self.hwnd()) } != 0)
@@ -493,9 +496,8 @@ impl WindowBackend for Win32Window {
         });
     }
     fn focus_window(&self) {
-        let visible = self.atomics.visible();
-        // SAFETY: queries current foreground window.
-        let fg = self.hwnd() == unsafe { GetForegroundWindow() };
+        // SAFETY: queries live Win32 visibility and foreground HWND.
+        let (visible, fg) = unsafe { (IsWindowVisible(self.hwnd()) != 0, self.hwnd() == GetForegroundWindow()) };
         if visible && !is_minimized(self.hwnd()) && !fg {
             // SAFETY: activates `self.hwnd()` cleanly via `AllowSetForegroundWindow`.
             unsafe { force_window_active(self.hwnd()) };
@@ -523,12 +525,16 @@ impl WindowBackend for Win32Window {
         });
     }
     fn set_theme(&self, theme: Option<Theme>) {
-        let (window, state) = (self.window, Arc::clone(&self.window_state));
+        let (window, state, destroyed) =
+            (self.window, Arc::clone(&self.window_state), Arc::clone(&self.destroyed));
         self.thread_executor.execute_in_thread(move || {
             // Store `preferred_theme` BEFORE `try_theme`, outside `window_state_lock()`.
             state.lock().unwrap_or_else(|e| e.into_inner()).preferred_theme = theme;
             let current = try_theme(window.raw(), theme);
             state.lock().unwrap_or_else(|e| e.into_inner()).current_theme = current;
+            if !destroyed.load(Ordering::Acquire) {
+                reapply_window_cursor(window.raw(), &state);
+            }
         });
     }
     fn theme(&self) -> Option<Theme> { Some(self.window_state_lock().current_theme) }
@@ -692,13 +698,12 @@ impl InitData<'_> {
             let win = Win32Window {
                 window: SendHwnd(window),
                 window_state: Arc::clone(&state),
-                atomics: Arc::clone(&atomics),
+                atomics,
                 destroyed: Arc::clone(&destroyed),
                 thread_executor: self.event_loop.create_thread_executor(),
             };
             let userdata = WindowData {
                 window_state: state,
-                atomics,
                 destroyed,
                 event_loop_runner: self.event_loop.runner_shared.clone(),
                 key_event_builder: KeyEventBuilder::default(),

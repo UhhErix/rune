@@ -6,7 +6,7 @@ use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::rect::intersect;
 
 use super::super::reclip::{inset_fade_safe, safe_with_old};
-use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f32_same, grid, is_pow2_scale, pixel_snap, shift_offset};
+use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f32_same, f64_same, grid, is_pow2_scale, pixel_snap, shift_offset};
 
 /// Subtree contains an `El::paint_contained(origin)` node (`PaintContain::Origin`).
 #[doc(hidden)] pub const CONTAIN_ORIGIN: u8 = 1 << 0;
@@ -18,7 +18,130 @@ use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f
 /// Subtree contains a paint-containment root that cannot shift rigidly bit-for-bit.
 #[doc(hidden)] pub const CONTAIN_UNSHIFTABLE: u8 = 1 << 3;
 
-#[doc(hidden)] pub use crate::runtime::paint::inh::mix_growth_bottom;
+#[doc(hidden)] pub use crate::runtime::paint::inh::{mix_eff_opacity, mix_growth_bottom};
+
+/// Minimum entering effective opacity (`> 0.001`) allowed to reuse a `PaintKeep` subtree across
+/// an isolating-layer fade without crossing any `> 0.001` or `< 1/512` threshold.
+#[doc(hidden)] pub const EFF_OPACITY_MIN: f32 = 1.0 / 512.0;
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn match_eff_opacity_shift_base(
+    sr_base: u64, new_base: u64, allow_rigid: bool,
+    gb: (Option<f32>, Option<f32>), rigid: (([bool; 2], [f32; 2]), ([bool; 2], [f32; 2])),
+    old_parent_h: Option<Inh>, pinh: &Inh,
+    mods: (&[crate::runtime::paint::inh::InhMod], &[crate::runtime::paint::inh::InhMod]),
+) -> Option<(bool, bool, u64, u64)> {
+    let old_ph = old_parent_h?;
+    let old_ho = crate::runtime::paint::inh::resolve_inh_mod(&old_ph, mods.0).hit_opacity;
+    let new_ho = crate::runtime::paint::inh::resolve_inh_mod(pinh, mods.1).hit_opacity;
+    if old_ph.opacity.to_bits() == pinh.opacity.to_bits() && old_ho.to_bits() == new_ho.to_bits() { return None; }
+    let eff_xor = mix_eff_opacity(old_ph.opacity, old_ho) ^ mix_eff_opacity(pinh.opacity, new_ho);
+    if eff_xor == 0 { return None; }
+    let adj = sr_base ^ eff_xor;
+    let (gb_changed, rigid_changed, base_xor) = if allow_rigid {
+        match_offscreen_shift_base(adj, new_base, gb.0, gb.1, rigid.0, rigid.1)?
+    } else {
+        let (gb_changed, gb_xor) = match_growth_bottom_base(adj, new_base, gb.0, gb.1)?;
+        (gb_changed, false, gb_xor)
+    };
+    Some((gb_changed, rigid_changed, base_xor ^ eff_xor, eff_xor))
+}
+
+/// Matches `sr_base` against `new_base`, checking exact/`growth_bottom`/`rigid_glide` inline and
+/// falling back to the `#[cold]` `(opacity, hit_opacity)` XOR matcher only on mismatch.
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[doc(hidden)] pub fn match_shift_base(
+    sr_base: u64, new_base: u64, allow_rigid: bool,
+    gb: (Option<f32>, Option<f32>), rigid: (([bool; 2], [f32; 2]), ([bool; 2], [f32; 2])),
+    old_parent_h: Option<Inh>, pinh: &Inh,
+    mods: (&[crate::runtime::paint::inh::InhMod], &[crate::runtime::paint::inh::InhMod]),
+) -> Option<(bool, bool, u64, u64)> {
+    let exact = if allow_rigid {
+        match_offscreen_shift_base(sr_base, new_base, gb.0, gb.1, rigid.0, rigid.1)
+    } else {
+        match_growth_bottom_base(sr_base, new_base, gb.0, gb.1).map(|(g, x)| (g, false, x))
+    };
+    if let Some((gb_changed, rigid_changed, base_xor)) = exact {
+        return Some((gb_changed, rigid_changed, base_xor, 0));
+    }
+    match_eff_opacity_shift_base(sr_base, new_base, allow_rigid, gb, rigid, old_parent_h, pinh, mods)
+}
+
+/// Verifies reusing `o..r_end` across an `(opacity, hit_opacity)` transition is bit-for-bit sound.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn eff_opacity_transition_ok(
+    k: &super::super::PaintKeep, sr: ShiftRec, o: usize, r_end: usize,
+    old_parent_h: Inh, old_h: Inh, cur_parent_h: Inh, pinh: &Inh,
+    pmod: &crate::runtime::paint::inh::InhMod, pcold: &InhCold,
+) -> bool {
+    let old_mod = k.prev_inh_mod_of(&old_parent_h);
+    let one = 1.0_f32.to_bits();
+    let (old_a, new_a, old_ho, new_ho) = (old_parent_h.opacity, pinh.opacity, old_mod.hit_opacity, pmod.hit_opacity);
+    !k.prev_inh_mods_mutated && (sr.extra_flags & super::HAS_EFF_OPACITY_SENSITIVE) == 0
+        && (sr.flags & super::INNER_GROUP_HIDDEN) == 0 && !pcold.group_hidden
+        && old_parent_h.opacity.to_bits() == old_h.opacity.to_bits() && old_parent_h.mod_id == old_h.mod_id
+        && cur_parent_h.opacity.to_bits() == pinh.opacity.to_bits() && cur_parent_h.mod_id == pinh.mod_id
+        && old_mod.paint_opacity.to_bits() == one && pmod.paint_opacity.to_bits() == one
+        && old_mod.scale.to_bits() == pmod.scale.to_bits() && old_mod.group.to_bits() == pmod.group.to_bits()
+        && old_mod.mark == pmod.mark && old_mod.turn == pmod.turn
+        && old_a > EFF_OPACITY_MIN && old_a <= 1.0 && new_a > EFF_OPACITY_MIN && new_a <= 1.0
+        && old_ho > 0.001 && old_ho <= 1.0 && new_ho > 0.001 && new_ho <= 1.0
+        && !k.has_prev_dot_cycle_in(o, r_end)
+}
+
+/// Chooses the replay mode for a stationary opacity fade with zero geometric or clip changes.
+#[cold]
+#[inline(never)]
+#[doc(hidden)] pub fn stationary_fade_mode(r: super::super::PaintRec, sr: ShiftRec, is_offscreen: bool) -> super::ShiftMode {
+    if is_offscreen && (sr.flags & super::SHIFT_OFF) != 0 && (sr.flags & (super::INNER_CLIP | super::HAS_LAYER)) == 0
+        && r.inst_empty() && (r.range_mask & (super::super::RANGE_IMAGES | super::super::RANGE_HIT_ANY)) == 0
+    { super::ShiftMode::Offscreen } else { super::ShiftMode::Visible }
+}
+
+/// True when all coordinate, scroll-residual, rigid-glide, and snap-layer inputs match verbatim
+/// (0-ULP, zero delta) so a stationary isolating-layer opacity fade needs neither `grid()` checks,
+/// scroll-magnitude caps, nor compensated vertical scroll-error rebasing.
+#[cold]
+#[inline(never)]
+#[doc(hidden)] pub fn stationary_fade_coords_ok(
+    pinh: &Inh,
+    sr_origin: [f32; 4],
+    pcold: &InhCold,
+    old_cold: &InhCold,
+    old_entering_cold: &InhCold,
+    s: f32,
+) -> bool {
+    pinh.dx.is_finite()
+        && pinh.dy.is_finite()
+        && pinh.rigid[0].is_finite()
+        && pinh.rigid[1].is_finite()
+        && (pinh.dx * s).is_finite()
+        && (pinh.dy * s).is_finite()
+        && (pinh.rigid[0] * s).is_finite()
+        && (pinh.rigid[1] * s).is_finite()
+        && pinh.dx.to_bits() == sr_origin[0].to_bits()
+        && pinh.dy.to_bits() == sr_origin[1].to_bits()
+        && pinh.rigid[0].to_bits() == sr_origin[2].to_bits()
+        && pinh.rigid[1].to_bits() == sr_origin[3].to_bits()
+        && f64_same(pcold.scroll_dy_err, old_cold.scroll_dy_err)
+        && f64_same(pcold.scroll_rigid_err, old_cold.scroll_rigid_err)
+        && f64_same(pcold.scroll_dy_err, old_entering_cold.scroll_dy_err)
+        && f64_same(pcold.scroll_rigid_err, old_entering_cold.scroll_rigid_err)
+        && pcold.snap_layer == 0
+        && old_cold.snap_layer == 0
+        && old_entering_cold.snap_layer == 0
+        && pcold.snap_steady[0].to_bits() == old_entering_cold.snap_steady[0].to_bits()
+        && pcold.snap_contain[0].to_bits() == old_entering_cold.snap_contain[0].to_bits()
+        && pcold.rigid_corr[0].is_finite()
+        && pcold.rigid_corr[1].is_finite()
+        && rigid_glide_eq(old_cold.rigid_gliding, old_cold.rigid_corr, pcold.rigid_gliding, pcold.rigid_corr)
+        && rigid_glide_eq(old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr, pcold.rigid_gliding, pcold.rigid_corr)
+}
 
 /// Bit-exact equality for `Option<f32>` (distinguishes `-0.0` / `+0.0` and `NaN` payloads).
 #[inline(always)]
@@ -160,6 +283,13 @@ use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f
     #[doc(hidden)] pub snap_layer: u32,
 }
 
+impl ContainPlan {
+    #[inline(always)]
+    #[doc(hidden)] pub const fn stationary(pcold: &InhCold) -> Self {
+        Self { contain_x_shifted: false, outer_snap_steady_x: pcold.snap_steady[0], outer_snap_contain_x: pcold.snap_contain[0], snap_layer: 0 }
+    }
+}
+
 /// Classifies node `i`'s own `paint_contain` configuration during `note_painted`.
 #[doc(hidden)] pub fn classify_node(rt: &RuntimeCore, i: usize, info: ShiftNode, c: &InhCold) -> u8 {
     let n = &rt.tree.nodes[i];
@@ -251,6 +381,121 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
     new_eff - old_eff == ddx_px && (old_eff - old_q).to_bits() == (new_eff - new_q).to_bits()
 }
 
+/// Verifies `primitives.rs`'s horizontal `contain_shift[0]` and `steady[0]` rounding phases stay
+/// bit-identical across an integer-pixel `ddx_px` containment-origin shift.
+#[inline]
+#[doc(hidden)] pub fn origin_x_phase_eq(
+    old_steady_x: f32,
+    new_steady_x: f32,
+    old_contain_x: f32,
+    new_contain_x: f32,
+    ddx_px: f32,
+    s: f32,
+) -> bool {
+    let old_cpx = old_contain_x * s;
+    let new_cpx = new_contain_x * s;
+    let old_cshift = (old_cpx + 0.5).floor() - old_cpx;
+    let new_cshift = (new_cpx + 0.5).floor() - new_cpx;
+    if old_cshift.to_bits() != new_cshift.to_bits() {
+        return false;
+    }
+    let old_st = pixel_snap::quantize_px(old_steady_x * s);
+    let new_st = pixel_snap::quantize_px(new_steady_x * s);
+    if new_st != old_st + ddx_px {
+        return false;
+    }
+    let old_sshift = (old_st + 0.5).floor() - old_st;
+    let new_sshift = (new_st + 0.5).floor() - new_st;
+    old_sshift.to_bits() == new_sshift.to_bits()
+}
+
+/// Verifies paint-containment invariants for `keep::layout_shift::plan_layout_shift`, where node
+/// presented rects translate by `(ddx, ddy)` while `pinh.dx`/`pinh.dy` stay fixed and
+/// `pinh.rigid[0]` shifts by `ddx` only when an enclosing containment origin shifted rigidly.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn verify_layout_shift(
+    rt: &RuntimeCore,
+    sr: ShiftRec,
+    sr_origin: [f32; 4],
+    pinh: &Inh,
+    pcold: &InhCold,
+    old_entering_cold: &InhCold,
+    old_parent_rigid_x: f32,
+    old_out_rigid_x: f32,
+    (ddx, ddy, ddx_px, ddy_px): (f32, f32, f32, f32),
+    s: f32,
+    pow2: bool,
+) -> Option<ContainPlan> {
+    if !pcold.snap_contain[0].is_finite()
+        || !pcold.snap_contain[1].is_finite()
+        || !pcold.snap_steady[0].is_finite()
+        || !pcold.snap_steady[1].is_finite()
+        || !old_entering_cold.snap_contain[0].is_finite()
+        || !old_entering_cold.snap_steady[0].is_finite()
+    {
+        return None;
+    }
+    let steady_moved =
+        pcold.snap_steady[0].to_bits() != old_entering_cold.snap_steady[0].to_bits();
+    let contain_moved =
+        pcold.snap_contain[0].to_bits() != old_entering_cold.snap_contain[0].to_bits();
+    if steady_moved || contain_moved {
+        if ddy != 0.0
+            || ddx == 0.0
+            || !pinh.rigid[0].is_finite()
+            || !old_parent_rigid_x.is_finite()
+            || !f32_same(old_parent_rigid_x, sr_origin[2])
+            || !f32_same(pinh.rigid[0], shift_offset(sr_origin[2], ddx, s, pow2))
+        {
+            return None;
+        }
+        return verify_shift(
+            rt,
+            sr,
+            sr_origin,
+            pinh,
+            pcold,
+            old_entering_cold,
+            old_out_rigid_x,
+            (ddx, 0.0, ddx_px, 0.0, ddx_px, 0.0),
+            false,
+            s,
+            pow2,
+        );
+    }
+    if !pinh.rigid[0].is_finite()
+        || !f32_same(pinh.rigid[0], sr_origin[2])
+        || pinh.rigid[0].to_bits() != old_parent_rigid_x.to_bits()
+    {
+        return None;
+    }
+    let in_contained = sr.contain != 0
+        || pcold.snap_contain != [0.0; 2]
+        || pcold.snap_steady != [0.0; 2]
+        || old_entering_cold.snap_contain != [0.0; 2]
+        || old_entering_cold.snap_steady != [0.0; 2];
+    if in_contained
+        && (!ddx_px.is_finite()
+            || !ddy_px.is_finite()
+            || ddx_px != ddx_px.trunc()
+            || ddy_px != ddy_px.trunc())
+    {
+        return None;
+    }
+    if sr.contain != 0
+        && ((sr.contain & (CONTAIN_NESTED_MIX | CONTAIN_UNSHIFTABLE)) != 0
+            || ((sr.contain & CONTAIN_SELF) != 0 && (ddy != 0.0 || ddx == 0.0)))
+    {
+        return None;
+    }
+    Some(ContainPlan {
+        contain_x_shifted: false,
+        outer_snap_steady_x: pcold.snap_steady[0],
+        outer_snap_contain_x: pcold.snap_contain[0],
+        snap_layer: 0,
+    })
+}
+
 /// Verifies strict pixel-equivalence invariants for shifting a subtree that either contains
 /// `paint_contain` roots, inherits a shifted horizontal containment origin, or sits inside a
 /// settled `snap_layer != 0`.
@@ -336,22 +581,14 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
         {
             return None;
         }
-        // Verify `primitives.rs`'s `contain_shift[0]` and `steady` phase stay bit-identical.
-        let old_cpx = old_entering_cold.snap_contain[0] * s;
-        let new_cpx = pcold.snap_contain[0] * s;
-        let old_cshift = (old_cpx + 0.5).floor() - old_cpx;
-        let new_cshift = (new_cpx + 0.5).floor() - new_cpx;
-        if old_cshift.to_bits() != new_cshift.to_bits() {
-            return None;
-        }
-        let old_st = pixel_snap::quantize_px(old_entering_cold.snap_steady[0] * s);
-        let new_st = pixel_snap::quantize_px(pcold.snap_steady[0] * s);
-        if new_st != old_st + ddx_px {
-            return None;
-        }
-        let old_sshift = (old_st + 0.5).floor() - old_st;
-        let new_sshift = (new_st + 0.5).floor() - new_st;
-        if old_sshift.to_bits() != new_sshift.to_bits() {
+        if !origin_x_phase_eq(
+            old_entering_cold.snap_steady[0],
+            pcold.snap_steady[0],
+            old_entering_cold.snap_contain[0],
+            pcold.snap_contain[0],
+            ddx_px,
+            s,
+        ) {
             return None;
         }
     }

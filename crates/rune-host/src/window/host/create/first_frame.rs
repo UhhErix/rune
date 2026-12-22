@@ -278,10 +278,17 @@ impl Host {
         {
             return;
         }
+        let presents = self.meter.totals().presents;
         if let Some(w) = self.win.as_mut() {
             w.admit_urgent_frame();
         }
         self.redraw();
+        // Commit the order-in and presented reveal frame to WindowServer before returning (and
+        // before `shell`), so a deferred transactional resize 2–8 ms later on a two-drawable layer
+        // cannot block inside `nextDrawable` waiting for an uncommitted reveal transaction.
+        if self.meter.totals().presents > presents {
+            crate::platform::macos::flush_present_transaction();
+        }
         self.shell(event_loop);
     }
 
@@ -290,10 +297,7 @@ impl Host {
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn maybe_detach_macos_launch_hook(&mut self) {
         let has_pending_after = self.after_presented.has_pending_drawable()
-            || self.app.rt().has_pending_after_presented()
-            || self.app.rt().wants_present_feedback()
-            || self.app.rt().has_pending_present_confirmations()
-            || self.has_metal_pose_lease_or_undrained();
+            || self.app.rt().has_pending_after_presented();
         let Some(w) = self.win.as_mut() else { return };
         let has_persistent_log = self.present_log.is_some()
             || crate::window::surface::present_mode_implies_vsync(w.config.present_mode);

@@ -1,12 +1,12 @@
 //! Pass 1: last-wins SVG `id` table (ignoring unknown non-SVG elements), gradient href chains,
 //! `<clipPath>`, `<mask>`, `<pattern>`, `<marker>`, and `<filter>` metadata extraction.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use rune_core::HashMap as FxHashMap;
 use crate::geom::Transform;
 
-use crate::css::Stylesheet;
+use crate::css::{PropId, ResolvedProps, Stylesheet};
 use crate::css::color::parse_color;
 use crate::limits::{CompileBudget, SvgError};
 use crate::xml::{Length, NodeId, NsKind, PreserveAspectRatio, ViewBox, XmlDoc, parse_view_box};
@@ -102,17 +102,20 @@ pub(crate) enum MaskType {
 }
 
 /// Pass 1 indexed definitions table built once per document.
+///
+/// Uses `std::collections::HashMap` (SipHash) because `id` attributes and `currentColor` values
+/// come from untrusted SVG input.
 pub(crate) struct DefsTable {
     /// Last-wins SVG-namespace `id` -> `NodeId` map (ignores non-SVG foreign tags).
-    pub(crate) ids: FxHashMap<Box<str>, NodeId>,
+    pub(crate) ids: HashMap<Box<str>, NodeId>,
     /// Cached resolved stop slices keyed by `(gradient_node, current_color)`, including empty slices.
-    stops_cache: FxHashMap<(NodeId, [u8; 4]), Arc<[GradientStop]>>,
+    stops_cache: HashMap<(NodeId, [u8; 4]), Arc<[GradientStop]>>,
 }
 
 impl DefsTable {
     /// Collects all SVG elements with an `id` attribute (last-wins, matching `usvg`).
     pub(crate) fn build(doc: &XmlDoc) -> Self {
-        let mut ids: FxHashMap<Box<str>, NodeId> = FxHashMap::default();
+        let mut ids: HashMap<Box<str>, NodeId> = HashMap::new();
         for id in 0..doc.nodes.len() as NodeId {
             if let Some((NsKind::Svg, tag)) = doc.element_tag(id) {
                 if !is_known_svg_tag(tag) {
@@ -128,7 +131,7 @@ impl DefsTable {
         }
         Self {
             ids,
-            stops_cache: FxHashMap::default(),
+            stops_cache: HashMap::new(),
         }
     }
 
@@ -402,6 +405,7 @@ fn collect_stops(
     let mut stops = Vec::new();
     let mut prev_offset = 0.0f32;
     let mut ancestors = ancestor_chain(doc, grad_node);
+    let mut props = ResolvedProps::new();
 
     for child in doc.children(grad_node) {
         if !matches!(doc.element_tag(child), Some((NsKind::Svg, "stop"))) {
@@ -409,7 +413,7 @@ fn collect_stops(
         }
         budget.charge_nodes(1)?;
         ancestors.push(child);
-        let props = sheet.resolve_props(doc, &ancestors, budget)?;
+        sheet.resolve_props_into(doc, &ancestors, budget, &mut props)?;
         ancestors.pop();
 
         let raw_off = doc.attr(child, "offset").unwrap_or("0").trim();
@@ -425,10 +429,10 @@ fn collect_stops(
         };
         prev_offset = offset;
 
-        let raw_stop_col = props.get("stop-color").map(|v| v.trim());
+        let raw_stop_col = props.get(PropId::StopColor).map(str::trim);
         let is_current = raw_stop_col.is_some_and(|v| v.eq_ignore_ascii_case("currentColor"));
         let stop_op = props
-            .get("stop-opacity")
+            .get(PropId::StopOpacity)
             .map_or(1.0, |v| parse_opacity(v, 1.0));
         let mut col = raw_stop_col
             .and_then(|v| parse_color(v, current_color))

@@ -240,8 +240,8 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             self.paint.cache_paint_scratch.resize(n_nodes, 0);
             // Only cached subtrees read these, so skip everything outside them.
             self.paint.cache_inside_scratch.clear_and_resize(n_nodes);
-            for i in 0..n_nodes {
-                let n = &self.tree.nodes[i];
+            for i in iter_all_slots(&self.tree) {
+                let n = self.tree.node(i);
                 let inside = n.vis_flags.cache() || n.parent().is_some_and(|p| self.paint.cache_inside_scratch[p]);
                 self.paint.cache_inside_scratch.set(i, inside);
             }
@@ -259,9 +259,11 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             });
             let menu_held = self.menu_held_input();
             let store = self.scene.store();
-            for i in (0..n_nodes).rev() {
+            let flying_set = FlyingSet::from_flying(&self.motion.flying);
+            let mut rev = RevAllSlots::new(&self.tree);
+            while let Some(i) = rev.next(&self.tree) {
                 if !self.paint.cache_inside_scratch[i] { continue; }
-                let n = &self.tree.nodes[i];
+                let n = self.tree.node(i);
                 let live = store.is_node_animating(n.id)
                     // Sticky, anchored, descendant `clip_in_scroll`, and `backdrop_blur` nodes
                     // depend on live viewport/scroll bounds rather than subtree-local origin.
@@ -289,7 +291,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                     || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0)
                     || self.motion.reveal_fading(n.id)
                     || self.subtree_exiting(i)
-                    || (!self.motion.flying.is_empty() && self.motion.flying.iter().any(|f| f.0 == n.id))
+                    || flying_set.contains(n.id)
                     || (!self.motion.flights().is_empty() && self.motion.flights().iter().any(|f| f.departs(&n.path, n.key.as_deref()) || f.lands(&n.path, n.key.as_deref())))
                     || n.vis.effect.is_some()
                     // A publication or animation frame can replace texels without moving the
@@ -369,7 +371,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             let win_focused = self.caret_window_focused();
             for &(idx, a, b) in sel_ranges {
                 if self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
-                    let raw = tagged_hash(CACHE_TAG_SEL, self.tree.nodes[idx].id.0, |sh| (a, b, win_focused).hash(sh));
+                    let raw = tagged_hash(CACHE_TAG_SEL, self.tree.node(idx).id.0, |sh| (a, b, win_focused).hash(sh));
                     fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, raw);
                 }
             }
@@ -384,7 +386,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             && self.paint.cache_inside_scratch.get(fi).copied().unwrap_or(false)
         {
             let blink_armed = self.caret_blink_eligible() && self.host.system_caret_blink.is_some();
-            let raw = tagged_hash(CACHE_TAG_BROWSE, self.tree.nodes[fi].id.0, |sh| {
+            let raw = tagged_hash(CACHE_TAG_BROWSE, self.tree.node(fi).id.0, |sh| {
                 (byte, matches!(aff, crate::text::Affinity::Upstream), blink_armed).hash(sh);
                 sh.write_u32(self.edit.caret_blink.alpha().to_bits());
             });
@@ -392,14 +394,14 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         }
         for &(idx, a, b) in mark_ranges {
             if self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
-                let raw = tagged_hash(CACHE_TAG_MARK, self.tree.nodes[idx].id.0, |sh| (a, b).hash(sh));
+                let raw = tagged_hash(CACHE_TAG_MARK, self.tree.node(idx).id.0, |sh| (a, b).hash(sh));
                 fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, raw);
             }
         }
         for (&id, st) in &self.scroll.scrolls {
             let Some(&idx) = self.tree.node_index.get(&id) else { continue };
             if !self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false)
-                || self.tree.nodes.get(idx).is_none_or(|n| n.id != id)
+                || self.tree.get_node(idx).is_none_or(|n| n.id != id)
             {
                 continue;
             }
@@ -416,7 +418,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             if !self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false) {
                 continue;
             }
-            let raw = tagged_hash(CACHE_TAG_INPUT_SCROLL, self.tree.nodes[idx].id.0, |sh| sh.write_u32(off.to_bits()));
+            let raw = tagged_hash(CACHE_TAG_INPUT_SCROLL, self.tree.node(idx).id.0, |sh| sh.write_u32(off.to_bits()));
             fold_cache_hash(&mut self.paint.cache_paint_scratch, idx, raw);
         }
     }
@@ -426,7 +428,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
     /// output does not depend on the active focus, including focus movement among unrelated nodes.
     #[inline]
     fn focus_paint_mask(&self, i: usize, f: FocusFrame<'_>) -> u8 {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mut mask = u8::from(f.default_ring == Some(i));
         if let Some(fc) = n.focus.get() {
             if fc.ring.is_some() {
@@ -552,6 +554,59 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^= x >> 27;
     x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+const FLYING_INLINE_CAP: usize = 8;
+
+/// SipHash-backed membership index over active `motion.flying` node IDs.
+/// Stores up to 8 distinct IDs inline on the stack with zero heap allocation,
+/// spilling to `std::collections::HashSet` (SipHash) when more are present.
+pub(super) enum FlyingSet {
+    Empty,
+    Inline { len: u8, ids: [NodeId; FLYING_INLINE_CAP] },
+    Set(std::collections::HashSet<NodeId>),
+}
+
+impl FlyingSet {
+    #[inline]
+    pub(super) fn from_flying(flying: &[(NodeId, MRect)]) -> Self {
+        match flying.split_first() {
+            Some((&(first, _), rest)) => Self::from_non_empty(first, rest),
+            None => Self::Empty,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_non_empty(first: NodeId, rest: &[(NodeId, MRect)]) -> Self {
+        let mut ids = [first; FLYING_INLINE_CAP];
+        let mut len = 1usize;
+        for (idx, &(id, _)) in rest.iter().enumerate() {
+            if ids[..len].contains(&id) {
+                continue;
+            }
+            if len == FLYING_INLINE_CAP {
+                let mut set = std::collections::HashSet::with_capacity(
+                    FLYING_INLINE_CAP + (rest.len() - idx),
+                );
+                set.extend(ids);
+                set.extend(rest[idx..].iter().map(|&(n, _)| n));
+                return Self::Set(set);
+            }
+            ids[len] = id;
+            len += 1;
+        }
+        Self::Inline { len: len as u8, ids }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, id: NodeId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Inline { len, ids } => ids[..usize::from(*len)].contains(&id),
+            Self::Set(set) => set.contains(&id),
+        }
+    }
 }
 
 /// The device-pixel bounds a cached layer's contents `insts` need, grown from `bounds` (its

@@ -157,28 +157,74 @@ exit 1
     wait_var: &str,
     args: Vec<std::ffi::OsString>,
 ) -> std::io::Result<()> {
-    build_macos_bundle_relaunch_command(pid, bundle, wait_var, args)
-        .spawn()
-        .map(drop)
+    let cmd = build_macos_bundle_relaunch_command(pid, bundle, wait_var, args);
+    #[cfg(any(test, feature = "test-hooks"))]
+    let Err(mut cmd) = record_test_launch(cmd) else { return Ok(()); };
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let mut cmd = cmd;
+    cmd.spawn().map(drop)
+}
+
+/// Resolves the executable path used when relaunching on Linux.
+///
+/// Inside an AppImage, `std::env::current_exe()` points into the temporary mount (such as
+/// `/tmp/.mount_AppXXXXXX/usr/bin/app`) that unmounts when the current process exits. Prefer a
+/// POSIX-absolute, non-directory, NUL-free `$APPIMAGE` path over `current_exe` without searching
+/// `$PATH`, resolving relative to `cwd`, or requiring UTF-8.
+#[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn resolve_linux_relaunch_exe(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    current_exe: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> std::io::Result<std::path::PathBuf> {
+    if let Some(appimage) = var("APPIMAGE") {
+        let bytes = appimage.as_encoded_bytes();
+        if bytes.starts_with(b"/") && !bytes.ends_with(b"/") && !bytes.contains(&0) {
+            return Ok(std::path::PathBuf::from(appimage));
+        }
+    }
+    current_exe()
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
 rune_core::tls::thread_local! {
-    static TEST_LAUNCH_ATTEMPTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_LAUNCH_ATTEMPTS: std::cell::RefCell<Option<Vec<std::process::Command>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn record_test_launch(cmd: std::process::Command) -> Result<(), std::process::Command> {
+    TEST_LAUNCH_ATTEMPTS.with_borrow_mut(|slot| match slot {
+        Some(cmds) => {
+            cmds.push(cmd);
+            Ok(())
+        }
+        None => Err(cmd),
+    })
+}
+
+/// Records every configured relaunch command on the current thread during `f` without spawning.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn with_launch_commands_probe<T>(
+    f: impl FnOnce() -> T,
+) -> (T, Vec<std::process::Command>) {
+    struct Restore(Option<Vec<std::process::Command>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_LAUNCH_ATTEMPTS.with_borrow_mut(|slot| {
+                *slot = self.0.take();
+            });
+        }
+    }
+    let _restore = Restore(TEST_LAUNCH_ATTEMPTS.replace(Some(Vec::new())));
+    let result = f();
+    let cmds = TEST_LAUNCH_ATTEMPTS.take().unwrap_or_default();
+    (result, cmds)
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn with_launch_attempt_probe<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    struct Restore(Option<usize>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TEST_LAUNCH_ATTEMPTS.set(self.0);
-        }
-    }
-    let _restore = Restore(TEST_LAUNCH_ATTEMPTS.replace(Some(0)));
-    let result = f();
-    let attempts = TEST_LAUNCH_ATTEMPTS.get().unwrap_or(0);
-    (result, attempts)
+    let (result, cmds) = with_launch_commands_probe(f);
+    (result, cmds.len())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -187,11 +233,9 @@ rune_core::tls::thread_local! {
     if !allows_relaunch(super::quit_reason()) {
         return Ok(());
     }
-    #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(count) = TEST_LAUNCH_ATTEMPTS.get() {
-        TEST_LAUNCH_ATTEMPTS.set(Some(count + 1));
-        return Ok(());
-    }
+    #[cfg(target_os = "linux")]
+    let exe = resolve_linux_relaunch_exe(rune_core::env::var_os, std::env::current_exe)?;
+    #[cfg(not(target_os = "linux"))]
     let exe = std::env::current_exe()?;
     let pid_num = std::process::id();
     #[cfg(target_os = "macos")]
@@ -211,6 +255,8 @@ rune_core::tls::thread_local! {
     cmd.env(wait_var, &pid).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(token) = token { cmd.env("XDG_ACTIVATION_TOKEN", token).env_remove("DESKTOP_STARTUP_ID"); }
     if let Some(dir) = cwd.or_else(|| std::env::current_dir().ok()) { cmd.current_dir(dir); }
+    #[cfg(any(test, feature = "test-hooks"))]
+    let Err(mut cmd) = record_test_launch(cmd) else { return Ok(()); };
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -344,9 +390,86 @@ fn wait_poll(pid: u32, deadline: std::time::Instant) {
     }
 }
 
-#[cfg(all(not(target_os = "windows"), not(target_os = "macos"), not(target_arch = "wasm32")))]
+#[cfg(all(
+    not(target_os = "windows"),
+    not(target_os = "macos"),
+    not(target_os = "linux"),
+    not(target_arch = "wasm32"),
+))]
 #[doc(hidden)] pub fn wait(pid: u32) {
     wait_poll(pid, crate::time::now() + WAIT);
+}
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)] pub fn wait(pid: u32) {
+    wait_for_relaunch_parent(pid, WAIT);
+}
+
+/// Waits up to `timeout` for process `pid` to exit using Linux `pidfd_open` and `poll(POLLIN)`,
+/// returning immediately on `ESRCH` and falling back to [`wait_poll`] if `pidfd_open` or `poll`
+/// fails (for example `ENOSYS`, `EPERM`, `EINVAL`, `EMFILE`, or `ENFILE`).
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn wait_for_relaunch_parent(pid: u32, timeout: std::time::Duration) {
+    struct PidFd(libc::c_int);
+    impl Drop for PidFd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid pidfd owned exclusively by `PidFd`.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if pid_t <= 0 || timeout.is_zero() {
+        return;
+    }
+    let deadline = crate::time::now() + timeout;
+
+    // SAFETY: `SYS_pidfd_open(pid_t, 0)` takes no pointers and returns a new close-on-exec fd
+    // (Linux >= 5.3) or `-1` with errno set.
+    let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_t, 0 as libc::c_uint) };
+    if raw_fd < 0 {
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        wait_poll(pid, deadline);
+        return;
+    }
+    let pidfd = PidFd(raw_fd as libc::c_int);
+    let mut pfd = libc::pollfd {
+        fd: pidfd.0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let needs_fallback = loop {
+        let remaining = deadline.saturating_duration_since(crate::time::now());
+        if remaining.is_zero() {
+            break false;
+        }
+        let timeout_ms = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(libc::c_int::MAX as u128) as libc::c_int;
+        pfd.revents = 0;
+        // SAFETY: `pfd` is a valid single-element `pollfd` referencing the open `pidfd.0`.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            break (pfd.revents & libc::POLLNVAL) != 0
+                || (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0;
+        }
+        if rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break true;
+    };
+    drop(pidfd);
+    if needs_fallback {
+        wait_poll(pid, deadline);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -475,4 +598,118 @@ fn wait_poll(pid: u32, deadline: std::time::Instant) {
 #[cfg(not(any(unix, target_os = "windows")))]
 fn alive(_pid: u32) -> bool {
     false
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+    use std::time::Duration;
+
+    use super::wait_for_relaunch_parent;
+
+    struct ChildGuard(Option<Child>);
+
+    impl ChildGuard {
+        fn new(child: Child) -> Self {
+            Self(Some(child))
+        }
+
+        fn id(&self) -> u32 {
+            self.0.as_ref().expect("child still owned").id()
+        }
+
+        fn take_stdin(&mut self) -> ChildStdin {
+            self.0.as_mut().expect("child still owned").stdin.take().expect("piped stdin")
+        }
+
+        fn wait(mut self) -> std::io::Result<ExitStatus> {
+            self.0.take().expect("child still owned").wait()
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                child.kill().ok();
+                child.wait().ok();
+            }
+        }
+    }
+
+    #[test]
+    fn pidfd_wait_handles_invalid_exited_timeout_and_live_exit() {
+        let t_invalid = crate::time::now();
+        wait_for_relaunch_parent(0, Duration::from_secs(2));
+        wait_for_relaunch_parent(u32::MAX, Duration::from_secs(2));
+        wait_for_relaunch_parent(std::process::id(), Duration::ZERO);
+        assert!(
+            crate::time::now().saturating_duration_since(t_invalid) < Duration::from_millis(200),
+            "invalid PIDs and zero timeout should return immediately",
+        );
+
+        let exited = ChildGuard::new(
+            Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn exiting child"),
+        );
+        let exited_pid = exited.id();
+        let exited_status = exited.wait().expect("reap exiting child");
+        assert!(exited_status.success(), "exiting child should succeed: {exited_status}");
+
+        let t_exited = crate::time::now();
+        wait_for_relaunch_parent(exited_pid, Duration::from_secs(2));
+        assert!(
+            crate::time::now().saturating_duration_since(t_exited) < Duration::from_millis(200),
+            "already-exited PID should return immediately",
+        );
+
+        let mut live = ChildGuard::new(
+            Command::new("/bin/sh")
+                .args(["-c", "read _ || true"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn live child"),
+        );
+        let live_pid = live.id();
+        let stdin = live.take_stdin();
+
+        let t_timeout = crate::time::now();
+        wait_for_relaunch_parent(live_pid, Duration::from_millis(20));
+        let waited = crate::time::now().saturating_duration_since(t_timeout);
+
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            // Capture strictly before dropping stdin so `woke >= closed` holds even if
+            // `pidfd_open` wakes the waiter during `drop(stdin)`.
+            let closed = crate::time::now();
+            drop(stdin);
+            // Reap immediately so the `/proc/{pid}` fallback never stalls on a zombie.
+            let status = live.wait().expect("reap live child");
+            (closed, status)
+        });
+        wait_for_relaunch_parent(live_pid, Duration::from_secs(2));
+        let woke = crate::time::now();
+        let (closed, live_status) = closer.join().expect("join closer thread");
+        assert!(live_status.success(), "live child should exit cleanly on EOF: {live_status}");
+        assert!(
+            waited >= Duration::from_millis(15) && waited < Duration::from_millis(500),
+            "bounded timeout should return near 20 ms, got {waited:?}",
+        );
+        assert!(
+            woke >= closed,
+            "wait returned before child stdin closed (woke={woke:?}, closed={closed:?})",
+        );
+        let wake_latency = woke.duration_since(closed);
+        assert!(
+            wake_latency < Duration::from_millis(500),
+            "pidfd wait should wake promptly after child exit, got {wake_latency:?}",
+        );
+    }
 }

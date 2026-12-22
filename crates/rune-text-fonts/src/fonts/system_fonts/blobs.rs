@@ -4,14 +4,11 @@
 //! UI-thread file I/O.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, OnceLock};
-
-#[cfg(not(target_arch = "wasm32"))]
-use rune_core::fx::FxHashMap;
 
 use crate::fonts::blob::FontBlob;
 
@@ -26,7 +23,7 @@ const IDLE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct BlobCache {
-    map: FxHashMap<PathBuf, Option<FontBlob>>,
+    map: HashMap<PathBuf, Option<FontBlob>>,
     order: VecDeque<PathBuf>,
     bytes: usize,
     /// Sum of mapped font file lengths across resident `Some(FontBlob)` entries (total cached file
@@ -41,7 +38,7 @@ struct BlobCache {
 impl BlobCache {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: FxHashMap::default(),
+            map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
             mapped_bytes: 0,
@@ -211,8 +208,29 @@ pub fn mapped_file_bytes() -> usize {
     })
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+rune_core::tls::thread_local! {
+    static TEST_LOAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn record_test_load_call() {
+    TEST_LOAD_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg_attr(
+    not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))),
+    allow(dead_code)
+)]
+pub(super) fn test_load_calls() -> usize {
+    TEST_LOAD_CALLS.with(std::cell::Cell::get)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_blob(path: &Path) -> Option<FontBlob> {
+    #[cfg(test)]
+    record_test_load_call();
     {
         let cache = shared_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = cache.get(path) {
@@ -252,6 +270,8 @@ pub fn try_cached_blob(path: &Path) -> Option<Option<FontBlob>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn preload_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, FontBlob)> {
+    #[cfg(test)]
+    record_test_load_call();
     let paths = paths.into_iter();
     let mut out = Vec::with_capacity(paths.size_hint().0);
     for path in paths {
@@ -284,7 +304,9 @@ pub fn path_for_blob(blob_id: u64) -> Option<PathBuf> {
     cache
         .map
         .iter()
-        .find_map(|(path, entry)| (entry.as_ref()?.id() == blob_id).then(|| path.clone()))
+        .filter_map(|(path, entry)| (entry.as_ref()?.id() == blob_id).then_some(path))
+        .min()
+        .cloned()
 }
 
 #[cfg(target_arch = "wasm32")]

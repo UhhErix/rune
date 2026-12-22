@@ -168,7 +168,6 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             .and_then(|k| k.pending_direct_fill.take());
         if !direct_ok
             || self.paint.is_snapshot()
-            || self.paint.is_capturing_retained()
             || self
                 .paint
                 .fast
@@ -177,7 +176,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let (node_id, node_epoch, layer_opacity) = (n.id, n.epoch, n.vis.layer_opacity);
         let Some(p) = pending.filter(|p| p.node_idx == i && p.node_id == node_id) else {
             return;
@@ -216,7 +215,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         else {
             return;
         };
-        if !retained_keep::scan::dynamic_ok(self, i, scan_flags) {
+        if !retained_keep::scan::dynamic_ok(self, i, scan_flags) || self.subtree_exiting(i) {
             return;
         }
         if p.abs_idx != rec_inst0 || self.instances.len() as u32 != rec_inst0 + 1 {
@@ -295,7 +294,6 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             return false;
         }
         if self.paint.is_snapshot()
-            || self.paint.has_active_retained_layers()
             || self.paint.has_custom_layer_draws()
             || self
                 .paint
@@ -318,7 +316,6 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         if k.direct_fill_slots.is_empty()
             || !k.recording
             || k.cycles.has_open_cycle()
-            || k.cycles.retained_conflict
         {
             return false;
         }
@@ -336,6 +333,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             self.app_root(),
         );
         let host_dots = self.paint.host_dot_cycles();
+        let host_carets = self.paint.host_carets();
         let mut patches = [PendingPatch {
             node_id: NodeId(0),
             abs_idx: 0,
@@ -348,12 +346,13 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             if i == app_root || !self.is_unlifted_shape_leaf(i) {
                 return false;
             }
-            let Some(n) = self.tree.nodes.get(i).filter(|n| n.id == node_id) else {
+            let Some(n) = self.tree.get_node(i).filter(|n| n.id == node_id) else {
                 return false;
             };
             let scan_flags = k.scan_flags.get(i).copied().unwrap_or(0);
             if !retained_keep::scan::static_ok_ignoring_live(n)
                 || !retained_keep::scan::dynamic_ok(self, i, scan_flags)
+                || self.subtree_exiting(i)
                 || !has_only_direct_fill_bindings(n)
             {
                 return false;
@@ -439,6 +438,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                 || q.fill.map(f32::to_bits) != slot.painted_fill_bits
                 || instance_non_fill_hash(q) != slot.non_fill_hash
                 || shape_patch::slice_overlaps_host_dot_cycles(std::slice::from_ref(q), host_dots)
+                || shape_patch::slice_overlaps_host_carets(std::slice::from_ref(q), host_carets)
             {
                 return false;
             }

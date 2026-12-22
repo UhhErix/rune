@@ -4,14 +4,18 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+use std::future::Future;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use super::ReloadSpec;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 use super::fetch::decode_input_web;
-use super::fetch::{build_fetched_input, keyed_id, keyed_scaled_id};
-use super::{Image, ImageCache, ImageError, ImageId, ImageLimits, Pixels, State};
+use super::fetch::{FetchSlot, build_fetched_input, keyed_id, keyed_scaled_id};
+use super::{Image, ImageCache, ImageError, ImageId, ImageLimits, State, SvgFontSnapshot};
 use crate::decode::scaled_pixels;
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 use crate::decode::wanted;
@@ -19,10 +23,28 @@ use crate::persistent::{
     CachedMeta, ConditionalRequest, FetchResponse, PersistentCache, now_unix_secs,
 };
 
-fn call_cond_fetcher<F>(fetcher: F, req: ConditionalRequest) -> Result<FetchResponse, ImageError>
-where
-    F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError>,
-{
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+type CondFetcher =
+    Box<dyn FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static>;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+type CondFetcher =
+    Box<dyn FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + 'static>;
+
+struct PersistentJob {
+    weak: Weak<State>,
+    key: ImageId,
+    max_px: Option<u32>,
+    limits: ImageLimits,
+    svg_fonts: SvgFontSnapshot,
+    persistent: Option<PersistentCache>,
+    waker: rune_core::Waker,
+}
+
+#[inline(never)]
+fn call_cond_fetcher(
+    fetcher: CondFetcher,
+    req: ConditionalRequest,
+) -> Result<FetchResponse, ImageError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetcher(req))).unwrap_or_else(
         |panic| {
             let why = panic
@@ -73,8 +95,9 @@ impl ImageCache {
     where
         F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
     {
-        let id = keyed_id(key, limits);
-        self.fetch_persistent_inner(id, key, None, limits, fetcher)
+        let svg_fonts = SvgFontSnapshot::capture();
+        let id = keyed_id(key, limits, &svg_fonts);
+        self.fetch_persistent_inner(id, key, None, limits, svg_fonts, fetcher)
     }
 
     /// Like [`Self::fetch_persistent`], downsampling to fit `size_pt` points square at `scale`.
@@ -104,8 +127,9 @@ impl ImageCache {
         F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
     {
         let max_px = scaled_pixels(size_pt, scale);
-        let id = keyed_scaled_id(key, max_px, limits);
-        self.fetch_persistent_inner(id, key, Some(max_px), limits, fetcher)
+        let svg_fonts = SvgFontSnapshot::capture();
+        let id = keyed_scaled_id(key, max_px, limits, &svg_fonts);
+        self.fetch_persistent_inner(id, key, Some(max_px), limits, svg_fonts, fetcher)
     }
 
     fn fetch_persistent_inner<F>(
@@ -114,43 +138,48 @@ impl ImageCache {
         key: ImageId,
         max_px: Option<u32>,
         limits: ImageLimits,
+        svg_fonts: SvgFontSnapshot,
         fetcher: F,
     ) -> Image
     where
         F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
     {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            state.touch_request_seq();
-            return Image::new(state);
-        }
-        let image = Image::new(self.new_state(id, Pixels::from_url(None, None), None));
-        entries.insert(id, Arc::downgrade(image.state()));
-        drop(entries);
+        let image = match self.lookup_or_insert_pending(id) {
+            FetchSlot::Hit(image) => return image,
+            FetchSlot::Miss(image) => image,
+        };
+        self.dispatch_persistent(image, key, max_px, limits, svg_fonts, Box::new(fetcher))
+    }
 
-        let persistent = self.persistent.clone();
-        let waker = self.waker.clone();
-        let weak = Arc::downgrade(image.state());
-
+    #[inline(never)]
+    fn dispatch_persistent(
+        &self,
+        image: Image,
+        key: ImageId,
+        max_px: Option<u32>,
+        limits: ImageLimits,
+        svg_fonts: SvgFontSnapshot,
+        fetcher: CondFetcher,
+    ) -> Image {
+        let job = PersistentJob {
+            weak: Arc::downgrade(image.state()),
+            key,
+            max_px,
+            limits,
+            svg_fonts,
+            persistent: self.persistent.clone(),
+            waker: self.waker.clone(),
+        };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        {
-            if !super::fetch::fetch_custom_later(weak.clone(), waker.clone(), move || {
-                run_native(weak, key, max_px, limits, persistent, waker, fetcher);
-            }) {
-                image.finish(Err(ImageError("image fetch worker stopped".into())));
-            }
+        if !super::fetch::fetch_custom_later(job.weak.clone(), job.waker.clone(), move || {
+            run_native(job, fetcher);
+        }) {
+            image.finish(Err(ImageError("image fetch worker stopped".into())));
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-        {
-            rune_core::web_promise::spawn_local(async move {
-                run_web(weak, key, max_px, limits, persistent, waker, fetcher).await;
-            });
-        }
+        rune_core::web_promise::spawn_local(run_web(job, fetcher));
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
-        {
-            run_sync_no_browser(weak, key, max_px, limits, persistent, waker, fetcher);
-        }
+        run_sync_no_browser(job, fetcher);
         image
     }
 }
@@ -186,11 +215,13 @@ fn prepare_reload(
 fn store_reload(
     state: &State,
     reload_input: Option<crate::gpu_only::ReloadInput>,
+    svg_fonts: &SvgFontSnapshot,
     waker: &rune_core::Waker,
 ) {
     if let Some(input) = reload_input {
         *state.reload.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReloadSpec {
             input,
+            svg_fonts: svg_fonts.clone(),
             waker: waker.clone(),
         });
     }
@@ -204,37 +235,30 @@ fn decode_and_finish_native(
     bytes: Arc<[u8]>,
     max_px: Option<u32>,
     limits: ImageLimits,
+    svg_fonts: &SvgFontSnapshot,
     persistent: Option<&PersistentCache>,
     waker: &rune_core::Waker,
     alive: &impl Fn() -> bool,
 ) {
     let input = build_fetched_input(bytes, max_px, limits);
     let reload_input = prepare_reload(&input, limits);
-    if let Some(decoded) = input.decode(alive) {
+    if let Some(decoded) = input.decode(svg_fonts, alive) {
         if decoded.is_err()
             && let Some(p) = persistent
         {
             p.remove(key);
         }
         if let Some(strong) = weak.upgrade() {
-            store_reload(&strong, reload_input, waker);
+            store_reload(&strong, reload_input, svg_fonts, waker);
             Image::new(strong).finish_from_worker(decoded, waker);
         }
     }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn run_native<F>(
-    weak: Weak<State>,
-    key: ImageId,
-    max_px: Option<u32>,
-    limits: ImageLimits,
-    persistent: Option<PersistentCache>,
-    waker: rune_core::Waker,
-    fetcher: F,
-) where
-    F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
-{
+#[inline(never)]
+fn run_native(job: PersistentJob, fetcher: CondFetcher) {
+    let PersistentJob { weak, key, max_px, limits, svg_fonts, persistent, waker } = job;
     let alive = || wanted(&weak);
     if !alive() {
         super::fetch::drop_caught(fetcher);
@@ -264,6 +288,7 @@ fn run_native<F>(
                 entry.bytes,
                 max_px,
                 limits,
+                &svg_fonts,
                 persistent.as_ref(),
                 &waker,
                 &alive,
@@ -279,10 +304,10 @@ fn run_native<F>(
         } else {
             let input = build_fetched_input(Arc::clone(&entry.bytes), max_px, limits);
             let reload_input = prepare_reload(&input, limits);
-            match input.decode(&alive) {
+            match input.decode(&svg_fonts, &alive) {
                 Some(Ok(ok_dec)) => {
                     if let Some(strong) = weak.upgrade() {
-                        store_reload(&strong, reload_input, &waker);
+                        store_reload(&strong, reload_input, &svg_fonts, &waker);
                         Image::new(strong).finish_swappable_from_worker(
                             Ok::<_, crate::DecodeFailure>(ok_dec),
                             &waker,
@@ -332,6 +357,7 @@ fn run_native<F>(
                         bytes,
                         max_px,
                         limits,
+                        &svg_fonts,
                         persistent.as_ref(),
                         &waker,
                         &alive,
@@ -381,16 +407,16 @@ fn run_native<F>(
             }
             let input = build_fetched_input(bytes, max_px, limits);
             let reload_input = prepare_reload(&input, limits);
-            if let Some(decoded) = input.decode(&alive) {
+            if let Some(decoded) = input.decode(&svg_fonts, &alive) {
                 if rendered_stale {
                     if let Ok(new_dec) = decoded
                         && let Some(strong) = weak.upgrade()
                     {
-                        store_reload(&strong, reload_input, &waker);
+                        store_reload(&strong, reload_input, &svg_fonts, &waker);
                         Image::new(strong).replace_decoded(Arc::new(new_dec), &waker);
                     }
                 } else if let Some(strong) = weak.upgrade() {
-                    store_reload(&strong, reload_input, &waker);
+                    store_reload(&strong, reload_input, &svg_fonts, &waker);
                     Image::new(strong).finish_from_worker(decoded, &waker);
                 }
             }
@@ -404,19 +430,32 @@ fn run_native<F>(
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-#[allow(clippy::too_many_arguments)]
-async fn decode_and_finish_web(
-    weak: &Weak<State>,
+struct WebFinish<'a> {
+    weak: &'a Weak<State>,
     key: ImageId,
     bytes: Arc<[u8]>,
     max_px: Option<u32>,
     limits: ImageLimits,
-    persistent: Option<&PersistentCache>,
-    waker: &rune_core::Waker,
-    alive: &impl Fn() -> bool,
-) {
+    svg_fonts: SvgFontSnapshot,
+    persistent: Option<&'a PersistentCache>,
+    waker: &'a rune_core::Waker,
+    alive: &'a dyn Fn() -> bool,
+}
+
+/// Type-erases `decode_and_finish_web_inner` so both `run_web` `.await` sites share one state
+/// machine and hold only an 8-byte fat pointer on `wasm32`.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[inline(never)]
+fn decode_and_finish_web(req: WebFinish<'_>) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+    Box::pin(decode_and_finish_web_inner(req))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[inline(never)]
+async fn decode_and_finish_web_inner(req: WebFinish<'_>) {
+    let WebFinish { weak, key, bytes, max_px, limits, svg_fonts, persistent, waker, alive } = req;
     let input = build_fetched_input(bytes, max_px, limits);
-    if let Some(decoded) = decode_input_web(input, weak, alive).await {
+    if let Some(decoded) = decode_input_web(input, svg_fonts, weak, alive).await {
         if decoded.is_err()
             && let Some(p) = persistent
         {
@@ -430,17 +469,9 @@ async fn decode_and_finish_web(
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-async fn run_web<F>(
-    weak: Weak<State>,
-    key: ImageId,
-    max_px: Option<u32>,
-    limits: ImageLimits,
-    persistent: Option<PersistentCache>,
-    waker: rune_core::Waker,
-    fetcher: F,
-) where
-    F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
-{
+#[inline(never)]
+async fn run_web(job: PersistentJob, fetcher: CondFetcher) {
+    let PersistentJob { weak, key, max_px, limits, svg_fonts, persistent, waker } = job;
     let alive = || wanted(&weak);
     if !alive() {
         return;
@@ -463,16 +494,17 @@ async fn run_web<F>(
     if let Some(entry) = cached {
         let fresh = entry.meta.is_fresh_at(now_unix_secs());
         if fresh {
-            decode_and_finish_web(
-                &weak,
+            decode_and_finish_web(WebFinish {
+                weak: &weak,
                 key,
-                entry.bytes,
+                bytes: entry.bytes,
                 max_px,
                 limits,
-                persistent.as_ref(),
-                &waker,
-                &alive,
-            )
+                svg_fonts,
+                persistent: persistent.as_ref(),
+                waker: &waker,
+                alive: &alive,
+            })
             .await;
             return;
         }
@@ -482,7 +514,7 @@ async fn run_web<F>(
             cached_bytes = Some(entry.bytes);
         } else {
             let input = build_fetched_input(Arc::clone(&entry.bytes), max_px, limits);
-            match decode_input_web(input, &weak, &alive).await {
+            match decode_input_web(input, svg_fonts.clone(), &weak, &alive).await {
                 Some(Ok(ok_dec)) => {
                     if let Some(strong) = weak.upgrade() {
                         Image::new(strong).finish_swappable(Ok::<_, crate::DecodeFailure>(ok_dec));
@@ -525,16 +557,17 @@ async fn run_web<F>(
             }
             if !rendered_stale {
                 if let Some(bytes) = cached_bytes {
-                    decode_and_finish_web(
-                        &weak,
+                    decode_and_finish_web(WebFinish {
+                        weak: &weak,
                         key,
                         bytes,
                         max_px,
                         limits,
-                        persistent.as_ref(),
-                        &waker,
-                        &alive,
-                    )
+                        svg_fonts,
+                        persistent: persistent.as_ref(),
+                        waker: &waker,
+                        alive: &alive,
+                    })
                     .await;
                 } else if let Some(strong) = weak.upgrade() {
                     Image::new(strong).finish(Err(ImageError(
@@ -579,7 +612,7 @@ async fn run_web<F>(
                 return;
             }
             let input = build_fetched_input(bytes, max_px, limits);
-            if let Some(decoded) = decode_input_web(input, &weak, &alive).await {
+            if let Some(decoded) = decode_input_web(input, svg_fonts, &weak, &alive).await {
                 if rendered_stale {
                     if let Ok(new_dec) = decoded
                         && let Some(strong) = weak.upgrade()
@@ -602,17 +635,9 @@ async fn run_web<F>(
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
-fn run_sync_no_browser<F>(
-    weak: Weak<State>,
-    key: ImageId,
-    max_px: Option<u32>,
-    limits: ImageLimits,
-    persistent: Option<PersistentCache>,
-    waker: rune_core::Waker,
-    fetcher: F,
-) where
-    F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
-{
+#[inline(never)]
+fn run_sync_no_browser(job: PersistentJob, fetcher: CondFetcher) {
+    let PersistentJob { weak, key, max_px, limits, svg_fonts, persistent, waker } = job;
     let Some(strong) = weak.upgrade() else { return };
     let max_bytes = usize::try_from(limits.max_encoded_bytes()).unwrap_or(usize::MAX);
     if let Some(entry) = persistent.as_ref().and_then(|p| p.get(key))
@@ -620,7 +645,7 @@ fn run_sync_no_browser<F>(
         && entry.meta.is_fresh_at(now_unix_secs())
     {
         let input = build_fetched_input(entry.bytes, max_px, limits);
-        if let Some(decoded) = input.decode(&|| true) {
+        if let Some(decoded) = input.decode(&svg_fonts, &|| true) {
             Image::new(strong).finish(decoded);
             waker();
         }
@@ -658,7 +683,7 @@ fn run_sync_no_browser<F>(
                 p.put(key, &bytes, meta).ok();
             }
             let input = build_fetched_input(bytes, max_px, limits);
-            if let Some(decoded) = input.decode(&|| true) {
+            if let Some(decoded) = input.decode(&svg_fonts, &|| true) {
                 Image::new(strong).finish(decoded);
                 waker();
             }

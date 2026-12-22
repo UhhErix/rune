@@ -163,10 +163,11 @@ fn acquire_disk_cache(
         if cache.is_evicted() {
             return None;
         }
-        let mut fresh = Some(DeviceDiskCache::reopen_handle(device, &key, tier));
+        let mut fresh = Some(DeviceDiskCache::reopen_handle_with_probe(device, &key, tier));
         let res = cache.write_disk_cache(tier, |dc| {
             let dc = dc?;
-            Some(dc.install_reopened(fresh.take()?, observed_reopen_gen, mode))
+            let (reopened, probe) = fresh.take()?;
+            Some(dc.install_reopened_with_probe(reopened, probe, observed_reopen_gen, mode))
         });
         match res {
             Some(Some(InstallReopenedResult::Installed { cache: pc, coordinator, discard })) => {
@@ -325,6 +326,39 @@ pub fn flush_pipeline_cache_async(device: &rune_gpu::Device) {
     }
     #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
     let _ = device;
+}
+
+/// Schedules saves of every dirty persistent `PipelineCache` tier on `device` and waits up to
+/// `timeout` (shared across active tiers, with all registry and cache locks dropped) for every
+/// active save worker to settle. Returns `true` when every tier is idle or shut down (or no disk
+/// cache is registered), and `false` if `timeout` elapsed while a save remained in flight.
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[doc(hidden)]
+pub fn flush_pipeline_cache_sync(device: &rune_gpu::Device, timeout: std::time::Duration) -> bool {
+    flush_pipeline_cache_async(device);
+    let Some(cache) = for_device(device) else {
+        return true;
+    };
+    let coordinators = ACTIVE_TIERS.map(|tier| {
+        cache
+            .read_disk_cache(tier, |dc| dc.map(DeviceDiskCache::coordinator))
+            .flatten()
+    });
+    drop(cache);
+    let started = rune_core::time::now();
+    for coordinator in coordinators.into_iter().flatten() {
+        if !coordinator.wait_until_flushed(timeout.saturating_sub(started.elapsed())) {
+            return false;
+        }
+    }
+    true
+}
+
+/// No-op on targets without persistent pipeline cache disk archives.
+#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[doc(hidden)]
+pub fn flush_pipeline_cache_sync(_device: &rune_gpu::Device, _timeout: std::time::Duration) -> bool {
+    true
 }
 
 /// Returns `true` when `device` has a persistent `wgpu::PipelineCache` initialized from a

@@ -8,22 +8,24 @@ use super::super::vk_ffi as vk;
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
-    BufferAddress, BufferAsyncError, BufferSize, BufferUsages, CompilationInfo, Extent3d, Label,
+    BufferAddress, BufferAsyncError, BufferSize, BufferUsages, COPY_BUFFER_ALIGNMENT,
+    CompilationInfo, Extent3d, Label,
     MapMode, MapRangeError, Origin3d, QueryType, TexelCopyTextureInfo, TextureAspect,
     TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
-use super::super::VulkanError;
+use super::super::{VulkanError, check_same_device};
 use super::super::descriptors::{
     VulkanBindGroup, VulkanBindGroupLayout, VulkanPipelineLayout, VulkanSampler, VulkanTextureView,
 };
-use super::super::device::VulkanTexture;
+use super::super::device::{VulkanDeviceShared, VulkanTexture};
 use super::super::pipeline::{
     VulkanComputePipeline, VulkanPipelineCache, VulkanRenderPipeline, VulkanShaderModule,
 };
 use super::super::query::{VulkanExternalTexture, VulkanQuerySet};
-use super::super::readback::{MappedLease, MappedLeaseMut, VulkanBuffer};
+use super::super::readback::{MappedLease, MappedLeaseMut, UploadRef, UploadSliceGuard, VulkanBuffer};
 use super::command::{BindingResource, BufferBinding};
+use super::shader::ShaderModuleInner;
 
 pub(super) fn report_vk_error(hub: &ErrorHub, err: &VulkanError) {
     match err {
@@ -281,34 +283,117 @@ impl DerefMut for BufferViewMut {
     }
 }
 
+fn validate_write_buffer_with(
+    shared: &Arc<VulkanDeviceShared>,
+    raw: &VulkanBuffer,
+    offset: BufferAddress,
+    bytes: u64,
+) -> Result<(), VulkanError> {
+    check_same_device(shared, &raw.inner.shared)?;
+    if !raw.usage().contains(BufferUsages::COPY_DST) {
+        return Err(VulkanError::InvalidArgument("write_buffer destination lacks COPY_DST"));
+    }
+    if !offset.is_multiple_of(COPY_BUFFER_ALIGNMENT)
+        || !bytes.is_multiple_of(COPY_BUFFER_ALIGNMENT)
+    {
+        return Err(VulkanError::InvalidArgument(
+            "write_buffer offset and size must be 4-byte aligned",
+        ));
+    }
+    if raw.inner.is_mapped_or_pending() {
+        return Err(VulkanError::BufferMapped);
+    }
+    Ok(())
+}
+
 /// Staging write view returned by `Queue::write_buffer_with`, committing on drop.
 pub struct QueueWriteBufferView<'a> {
     queue: &'a super::Queue,
     buffer: &'a Buffer,
     offset: BufferAddress,
-    bytes: Vec<u8>,
+    staged: Option<(UploadRef, UploadSliceGuard<'a>)>,
 }
 
 impl<'a> QueueWriteBufferView<'a> {
-    pub(super) fn new(queue: &'a super::Queue, buffer: &'a Buffer, offset: BufferAddress, len: usize) -> Self {
-        Self { queue, buffer, offset, bytes: vec![0u8; len] }
+    pub(super) fn new(
+        queue: &'a super::Queue,
+        buffer: &'a Buffer,
+        offset: BufferAddress,
+        size: BufferSize,
+    ) -> Option<Self> {
+        let bytes = size.get();
+        if usize::try_from(bytes).ok().is_none_or(|n| n > isize::MAX as usize)
+            || offset.checked_add(bytes).is_none_or(|end| end > buffer.size())
+        {
+            return None;
+        }
+        let raw = buffer.raw_vulkan()?;
+        if raw.inner.is_destroyed() {
+            return None;
+        }
+        let shared = &queue.0.shared;
+        if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
+            super::super::sync::discard_pending_writes_shared(shared);
+            return None;
+        }
+        if let Err(err) = validate_write_buffer_with(shared, raw, offset, bytes) {
+            report_vk_error(&shared.error_hub, &err);
+            return None;
+        }
+        match queue.0.alloc_buffer_write(bytes) {
+            Ok(staged) => Some(Self { queue, buffer, offset, staged: Some(staged) }),
+            Err(err) => {
+                report_vk_error(&shared.error_hub, &err);
+                None
+            }
+        }
     }
 }
 
 impl Deref for QueueWriteBufferView<'_> {
     type Target = [u8];
     #[inline]
-    fn deref(&self) -> &[u8] { &self.bytes }
+    fn deref(&self) -> &[u8] {
+        match &self.staged {
+            Some((_, slice)) => slice,
+            None => &[],
+        }
+    }
 }
 
 impl DerefMut for QueueWriteBufferView<'_> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut [u8] { &mut self.bytes }
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match &mut self.staged {
+            Some((_, slice)) => slice,
+            None => &mut [],
+        }
+    }
 }
 
 impl Drop for QueueWriteBufferView<'_> {
     fn drop(&mut self) {
-        self.queue.write_buffer(self.buffer, self.offset, &self.bytes);
+        let Some((uref, slice)) = self.staged.take() else { return };
+        let Some(raw) = self.buffer.raw_vulkan() else { return };
+        if raw.inner.is_destroyed() {
+            return;
+        }
+        let shared = &self.queue.0.shared;
+        if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
+            drop(slice);
+            drop(uref);
+            super::super::sync::discard_pending_writes_shared(shared);
+            return;
+        }
+        if raw.inner.is_mapped_or_pending() {
+            drop(slice);
+            drop(uref);
+            report_vk_error(&shared.error_hub, &VulkanError::BufferMapped);
+            return;
+        }
+        if let Err(err) = self.queue.0.commit_buffer_write(raw, self.offset, uref, slice) {
+            report_vk_error(&shared.error_hub, &err);
+        }
     }
 }
 
@@ -435,6 +520,12 @@ pub struct TextureView {
 impl TextureView {
     #[inline]
     #[must_use]
+    pub(super) fn from_raw(raw: VulkanTextureView, texture: Texture) -> Self {
+        Self { raw: Some(raw), texture }
+    }
+
+    #[inline]
+    #[must_use]
     pub fn texture(&self) -> &Texture {
         &self.texture
     }
@@ -488,18 +579,13 @@ impl fmt::Debug for PipelineLayout {
 
 #[derive(Clone)]
 pub struct ShaderModule {
-    pub(crate) raw: Option<Arc<VulkanShaderModule>>,
-    pub(crate) wgsl_source: Option<Arc<str>>,
+    pub(crate) inner: Option<Arc<ShaderModuleInner>>,
 }
 impl PartialEq for ShaderModule {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.raw, &other.raw) {
+        match (&self.inner, &other.inner) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => match (&self.wgsl_source, &other.wgsl_source) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            },
+            (None, None) => true,
             _ => false,
         }
     }
@@ -507,10 +593,26 @@ impl PartialEq for ShaderModule {
 impl Eq for ShaderModule {}
 impl fmt::Debug for ShaderModule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VulkanExportShaderModule").field("valid", &self.raw.is_some()).finish()
+        f.debug_struct("VulkanExportShaderModule").field("valid", &self.is_valid()).finish()
     }
 }
 impl ShaderModule {
+    #[inline]
+    pub(crate) const fn invalid() -> Self {
+        Self { inner: None }
+    }
+    #[inline]
+    pub(crate) fn from_inner(inner: ShaderModuleInner) -> Self {
+        Self { inner: Some(Arc::new(inner)) }
+    }
+    #[inline]
+    pub(crate) fn from_raw_spv(module: VulkanShaderModule) -> Self {
+        Self::from_inner(ShaderModuleInner::RawSpv(Arc::new(module)))
+    }
+    #[inline]
+    pub(crate) fn is_valid(&self) -> bool {
+        self.inner.as_deref().is_some_and(ShaderModuleInner::is_valid)
+    }
     pub fn get_compilation_info(&self) -> core::future::Ready<CompilationInfo> {
         core::future::ready(CompilationInfo { messages: Vec::new() })
     }

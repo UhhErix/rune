@@ -121,6 +121,7 @@ pub fn render_android_manifest(pkg_name: &str) -> Result<String, CliError> {
         <activity
             android:name="dev.rune.RuneActivity"
             android:exported="true"
+            android:hardwareAccelerated="false"
             android:windowSoftInputMode="adjustNothing"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection">
             <meta-data
@@ -134,6 +135,11 @@ pub fn render_android_manifest(pkg_name: &str) -> Result<String, CliError> {
         <provider
             android:name="dev.rune.RuneClipboardProvider"
             android:authorities="{android_pkg}.rune.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <provider
+            android:name="dev.rune.RuneShareProvider"
+            android:authorities="{android_pkg}.rune.share"
             android:exported="false"
             android:grantUriPermissions="true" />
     </application>

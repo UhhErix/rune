@@ -173,6 +173,8 @@ impl EagerCullViewport {
 #[derive(Default)]
 #[doc(hidden)] pub struct EagerScrollCullState {
     #[doc(hidden)] pub viewports: Vec<EagerCullViewport>,
+    #[doc(hidden)] pub release_gen: u64,
+    mutation_gen: u64,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub disable_for_test: bool,
 }
@@ -181,6 +183,18 @@ impl EagerScrollCullState {
     #[inline]
     #[doc(hidden)] pub fn is_empty(&self) -> bool {
         self.viewports.is_empty()
+    }
+
+    /// Monotonic generation bumped on every mutation to active cull entries, row defer flags,
+    /// or materialized row geometry.
+    #[inline]
+    #[doc(hidden)] pub fn mutation_gen(&self) -> u64 {
+        self.mutation_gen
+    }
+
+    #[inline]
+    pub(crate) fn bump_mutation_gen(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
     #[inline]
@@ -202,11 +216,17 @@ impl EagerScrollCullState {
 
     #[inline]
     #[doc(hidden)] pub fn viewports_mut(&mut self) -> &mut [EagerCullViewport] {
+        if !self.viewports.is_empty() {
+            self.bump_mutation_gen();
+        }
         &mut self.viewports
     }
 
     #[inline]
     #[doc(hidden)] pub fn set(&mut self, viewports: Vec<EagerCullViewport>) {
+        if !self.viewports.is_empty() || !viewports.is_empty() {
+            self.bump_mutation_gen();
+        }
         self.viewports = viewports;
     }
 
@@ -253,11 +273,14 @@ impl EagerScrollCullState {
         nodes: &[Node],
         present_len: usize,
     ) {
+        let mut changed = false;
         self.viewports.retain_mut(|v| {
             let Some(&vp_idx) = node_index.get(&v.vp_id).filter(|&&i| i < present_len) else {
+                changed = true;
                 return false;
             };
             let Some(&list_idx) = node_index.get(&v.list_id).filter(|&&i| i < present_len) else {
+                changed = true;
                 return false;
             };
             if v.cache.nodes_len != present_len
@@ -267,10 +290,13 @@ impl EagerScrollCullState {
                 || v.cache.has_nested_virtual
                 || nodes.get(list_idx).is_none_or(|n| n.parent() != v.cache.list_parent)
             {
-                v.cache.indices_fresh = false;
+                changed |= std::mem::take(&mut v.cache.indices_fresh);
             }
             true
         });
+        if changed {
+            self.bump_mutation_gen();
+        }
     }
 }
 
@@ -370,7 +396,7 @@ fn resolve_node_id(n: &Node, path_ids: &HashMap<types::NodePath, NodeId>) -> Opt
 /// previously-culled lists that changed window or became ineligible, and installs
 /// [`ScrollCullTarget`]s onto `taffy` before layout solves.
 #[doc(hidden)] pub fn prepare_cull_plan(
-    m: &Measurement<'_>,
+    m: &mut Measurement<'_>,
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
     reused: &[memo_reuse::ReusedSpan],
@@ -553,6 +579,7 @@ fn resolve_node_id(n: &Node, path_ids: &HashMap<types::NodePath, NodeId>) -> Opt
     }
 
     if !m.prev_eager_culls.is_empty() {
+        let mut changed = false;
         for prev in m.prev_eager_culls {
             if !prev.has_deferred
                 || plan
@@ -568,7 +595,7 @@ fn resolve_node_id(n: &Node, path_ids: &HashMap<types::NodePath, NodeId>) -> Opt
             {
                 let end = subtree_end(nodes, list_idx);
                 for n in &mut nodes[list_idx..end] {
-                    n.set_deferred_offscreen(false);
+                    set_deferred_tracked(n, false, &mut changed);
                     taffy.clear_slot_cache(n.taffy);
                 }
                 ensure_row_text_shapes(nodes, list_idx, end, m.env.scale);
@@ -582,10 +609,14 @@ fn resolve_node_id(n: &Node, path_ids: &HashMap<types::NodePath, NodeId>) -> Opt
             for n in nodes.iter_mut() {
                 if n.deferred_offscreen() {
                     n.set_deferred_offscreen(false);
+                    changed = true;
                     taffy.clear_slot_cache(n.taffy);
                 }
             }
             ensure_row_text_shapes(nodes, 0, nodes.len(), m.env.scale);
+        }
+        if changed {
+            m.memo_reuse.defer_flag_gen = m.memo_reuse.defer_flag_gen.wrapping_add(1);
         }
     }
 
@@ -622,7 +653,15 @@ fn row_already_deferred_fast(
 }
 
 #[inline(always)]
-#[doc(hidden)] pub fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], text: &mut TextSystem, start: usize, end: usize) {
+fn set_deferred_tracked(n: &mut Node, on: bool, changed: &mut bool) {
+    if n.deferred_offscreen() != on {
+        n.set_deferred_offscreen(on);
+        *changed = true;
+    }
+}
+
+#[inline(always)]
+#[doc(hidden)] pub fn defer_offscreen_row(taffy: &mut LayoutEngine, nodes: &mut [Node], text: &mut TextSystem, start: usize, end: usize) -> bool {
     let already_deferred = !taffy.has_cached_layout(nodes[start].taffy)
         && nodes[(start + 1)..end].iter().all(|n| {
             n.deferred_offscreen()
@@ -630,14 +669,15 @@ fn row_already_deferred_fast(
                 && n.text_layout().is_none()
         });
     if already_deferred {
-        return;
+        return false;
     }
     for n in &nodes[start..end] {
         taffy.clear_slot_cache(n.taffy);
     }
     let text_epoch = text.text_epoch();
+    let mut changed = false;
     for n in &mut nodes[(start + 1)..end] {
-        n.set_deferred_offscreen(true);
+        set_deferred_tracked(n, true, &mut changed);
         if n.text_layout().is_some() {
             let fresh_epoch = n.text_epoch() == text_epoch;
             if let Some(laid) = n.take_text_layout()
@@ -646,8 +686,10 @@ fn row_already_deferred_fast(
                 text.park_culled_layout(laid);
             }
             n.set_elided(None);
+            changed = true;
         }
     }
+    changed
 }
 
 /// Applies `DEFERRED_OFFSCREEN` flags and releases offscreen `NodeText::layout`s after Taffy
@@ -663,14 +705,12 @@ fn row_already_deferred_fast(
     if plan.is_empty() {
         return Vec::new();
     }
-    let results: Vec<Option<rune_layout::ScrollCullResult>> = taffy
-        .scroll_cull_targets()
-        .iter()
-        .map(|t| t.result)
-        .collect();
+    let mut results = cache::take_cull_results();
+    results.extend(taffy.scroll_cull_targets().iter().map(|t| t.result));
     let mut out = Vec::new();
+    let mut changed = false;
 
-    for (pl, target_result) in plan.lists.iter().zip(results) {
+    for (pl, &target_result) in plan.lists.iter().zip(results.iter()) {
         let vp_id = if nodes[pl.vp_idx].id != NodeId(0) {
             nodes[pl.vp_idx].id
         } else {
@@ -689,7 +729,7 @@ fn row_already_deferred_fast(
                 for row in pl.rows.iter() {
                     let (s, e) = (row.start as usize, row.end as usize);
                     for n in &mut nodes[s..e] {
-                        n.set_deferred_offscreen(false);
+                        set_deferred_tracked(n, false, &mut changed);
                     }
                     ensure_row_text_shapes(nodes, s, e, scale);
                 }
@@ -701,14 +741,14 @@ fn row_already_deferred_fast(
                     || pl.pinned_children.binary_search(&(k as u32)).is_ok();
                 let start = row.start as usize;
                 let end = row.end as usize;
-                nodes[start].set_deferred_offscreen(false);
+                set_deferred_tracked(&mut nodes[start], false, &mut changed);
                 if active {
                     for n in &mut nodes[(start + 1)..end] {
-                        n.set_deferred_offscreen(false);
+                        set_deferred_tracked(n, false, &mut changed);
                     }
                     ensure_row_text_shapes(nodes, start, end, scale);
                 } else if !row_already_deferred_fast(taffy, nodes, start, end) {
-                    defer_offscreen_row(taffy, nodes, text, start, end);
+                    changed |= defer_offscreen_row(taffy, nodes, text, start, end);
                 }
             }
             out.push(pl.to_viewport(
@@ -727,7 +767,7 @@ fn row_already_deferred_fast(
             for row in pl.rows.iter() {
                 let (s, e) = (row.start as usize, row.end as usize);
                 for n in &mut nodes[s..e] {
-                    n.set_deferred_offscreen(false);
+                    set_deferred_tracked(n, false, &mut changed);
                 }
                 ensure_row_text_shapes(nodes, s, e, scale);
             }
@@ -775,7 +815,7 @@ fn row_already_deferred_fast(
             }
             let active =
                 in_window || k == 0 || pl.pinned_children.binary_search(&(k as u32)).is_ok();
-            nodes[start].set_deferred_offscreen(false);
+            set_deferred_tracked(&mut nodes[start], false, &mut changed);
             if active {
                 ensure_row_text_shapes(nodes, start, end, scale);
                 let needs_solve = !taffy.has_cached_layout(nodes[start].taffy)
@@ -786,12 +826,12 @@ fn row_already_deferred_fast(
                     solve_single_row_subtree(taffy, nodes, m.tables, text, scale, start, end);
                 }
                 for n in &mut nodes[(start + 1)..end] {
-                    n.set_deferred_offscreen(false);
+                    set_deferred_tracked(n, false, &mut changed);
                 }
             } else {
                 any_deferred = true;
                 if !row_already_deferred_fast(taffy, nodes, start, end) {
-                    defer_offscreen_row(taffy, nodes, text, start, end);
+                    changed |= defer_offscreen_row(taffy, nodes, text, start, end);
                 }
             }
         }
@@ -803,5 +843,8 @@ fn row_already_deferred_fast(
         }
     }
 
+    if changed {
+        m.memo_reuse.defer_flag_gen = m.memo_reuse.defer_flag_gen.wrapping_add(1);
+    }
     out
 }

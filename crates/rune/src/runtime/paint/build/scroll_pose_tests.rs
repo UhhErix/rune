@@ -79,6 +79,7 @@ impl Drop for ScopedScrollPixelSnap {
 
 #[test]
 fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     assert_eq!(SCROLL_PIXEL_SNAP_ENV, "RUNE_SCROLL_PIXEL_SNAP");
     for truthy in ["1", "true", "TRUE", "on", "yes", "  1 "] {
         assert_eq!(parse_scroll_pixel_snap_override(Some(truthy)), Some(true));
@@ -109,7 +110,6 @@ fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
     // End-to-end runtime check: with `RUNE_SCROLL_PIXEL_SNAP=1` at fractional high-DPI scale
     // (2.625x), fractional scroll deltas produce exact integer physical pixel translations
     // across every frame (ready for `ScrollBlit` and `PaintKeep`).
-    use crate::render::KIND_RECT;
     use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
 
     fn grid_view(_: &(), _: &mut Cx<()>) -> El {
@@ -132,7 +132,7 @@ fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
     let card_ys = |rt: &Runtime<()>| -> Vec<f32> {
         rt.instances
             .iter()
-            .filter(|q| q.params[1] == KIND_RECT && q.rect[2] > 500.0)
+            .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.rect[2] > 500.0)
             .map(|q| q.rect[1])
             .collect()
     };

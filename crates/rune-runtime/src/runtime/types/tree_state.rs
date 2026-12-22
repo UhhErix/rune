@@ -83,6 +83,8 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     /// Some element is `El::sticky_top` or `El::sticky_bottom` (see `runtime/scroll/sticky.rs`).
     #[doc(hidden)] pub has_sticky: bool,
     #[doc(hidden)] pub has_dissolve: bool,
+    /// Some element sets `El::ride_bottom`.
+    #[doc(hidden)] pub has_ride_bottom: bool,
     /// Some element is `El::raise`d: paint order isn't tree order.
     #[doc(hidden)] pub has_raise: bool,
     /// Some element sets `El::paint_order`: its siblings paint out of tree order.
@@ -147,6 +149,8 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     #[doc(hidden)] pub has_playground: bool,
     /// Whether any mounted or exiting node in `nodes` specifies explicit `ScrollFade::stops`.
     #[doc(hidden)] pub has_fade_stops: bool,
+    /// Conservative hint that at least one node in `nodes` may have `Node::layout_released()`.
+    #[doc(hidden)] pub has_released_text_layouts: bool,
     #[doc(hidden)] pub exit_mask: exit_mask::Mask,
     #[doc(hidden)] pub key_index: key_index::KeyIndex,
     /// Packed explicit piecewise-linear scroll-fade stops (`ScrollFade::stops`) for `Globals::flags[2..4]`.
@@ -164,6 +168,8 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     #[doc(hidden)] pub hit_geom_meta: HitGeomMeta,
     /// Bumped whenever `text_fill` updates a node's lazy `TextLayout` in place without a commit.
     #[doc(hidden)] pub text_fill_gen: u64,
+    /// Bumped whenever idle rest releases or lazy rematerialization restores a node's `TextLayout`.
+    #[doc(hidden)] pub text_release_gen: u64,
     /// Cached observer-input gates for `report_layout`, `report_drawn`, and `report_visible`.
     #[doc(hidden)] pub report_gates: super::super::layout_read::reports::ReportGates,
     /// The nodes each frame's scans visit (`node_lists.rs`).
@@ -202,6 +208,11 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     /// cleared when `prune_path_ids()` strips parked entries so `parked_id_count()` never hides
     /// detached `Picked` paths.
     #[doc(hidden)] pub parked_paths_exact: bool,
+    /// Cached `built_matches` result while `nodes_gen != built_nodes_gen`, cleared by
+    /// `nodes_changed` and `note_built` (fits in `parked_paths_exact`'s tail padding).
+    built_matches_cache: std::cell::Cell<Option<bool>>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    built_matches_scans: std::cell::Cell<u32>,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
     /// Reused pointer-dedup scratch for `retained_bytes_with_memo` so repeat `rest()` allocates 0.
@@ -326,6 +337,7 @@ impl TreeState {
             nodes: Vec::new(),
             has_sticky: false,
             has_dissolve: false,
+            has_ride_bottom: false,
             has_raise: false,
             has_paint_order: false,
             has_above: false,
@@ -359,6 +371,7 @@ impl TreeState {
             built: false,
             has_playground: false,
             has_fade_stops: false,
+            has_released_text_layouts: false,
             node_index: NodeIndex::default(),
             path_ids: HashMap::default(),
             spare_nodes: Vec::new(),
@@ -377,6 +390,7 @@ impl TreeState {
             drag_hit_gen: 0,
             hit_geom_meta: HitGeomMeta::default(),
             text_fill_gen: 0,
+            text_release_gen: 0,
             report_gates: Default::default(),
             lists: Default::default(),
             versioned_shape_nodes: Vec::new(),
@@ -393,6 +407,9 @@ impl TreeState {
             pinned_unmounted_paths: Vec::new(),
             retired_paths: Vec::new(),
             parked_paths_exact: true,
+            built_matches_cache: std::cell::Cell::new(None),
+            #[cfg(any(test, feature = "test-helpers"))]
+            built_matches_scans: std::cell::Cell::new(0),
             nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
             seen_scratch: std::cell::RefCell::new(HashSet::default()),
         }
@@ -509,48 +526,6 @@ impl TreeState {
             .then_some(&self.input_indices)
     }
 
-    /// `nodes` may be replaced or their ids renumbered.
-    #[inline]
-    #[doc(hidden)] pub fn nodes_changed(&mut self) {
-        self.nodes_gen = self.nodes_gen.wrapping_add(1);
-    }
-    /// Bumped by [`Self::nodes_changed`]: unchanged, `nodes` are the nodes they were.
-    #[inline]
-    #[doc(hidden)] pub fn nodes_gen(&self) -> u64 {
-        self.nodes_gen
-    }
-
-    /// Whether `nodes` are the nodes the last build indexed its scratch by.
-    #[inline]
-    #[doc(hidden)] pub fn built_matches(&self) -> bool {
-        let same = || {
-            self.nodes
-                .iter()
-                .map(|n| n.id)
-                .eq(self.built_ids.iter().copied())
-        };
-        if self.nodes_gen == self.built_nodes_gen {
-            debug_assert!(
-                same(),
-                "nodes changed since the build without `nodes_changed`"
-            );
-            return true;
-        }
-        same()
-    }
-
-    /// A build indexed its scratch by `nodes`.
-    #[inline]
-    #[doc(hidden)] pub fn note_built(&mut self) {
-        if self.nodes_gen == self.built_nodes_gen {
-            return;
-        }
-        self.built_ids.clear();
-        reserve_quarter_octave(&mut self.built_ids, self.nodes.len());
-        self.built_ids.extend(self.nodes.iter().map(|n| n.id));
-        self.built_nodes_gen = self.nodes_gen;
-    }
-
     #[inline]
     #[doc(hidden)] pub fn index_of_id(&self, id: NodeId) -> Option<usize> {
         self.node_index.get(&id).copied()
@@ -646,10 +621,12 @@ impl TreeState {
     /// Index of the last node inside `root`'s contiguous pre-order subtree (`root` if leaf).
     #[inline]
     #[doc(hidden)] pub fn subtree_end(&self, root: usize) -> usize {
-        (root + 1..self.nodes.len())
-            .take_while(|&j| self.is_descendant(j, root))
-            .last()
-            .unwrap_or(root)
+        let (n, mut j) = (self.nodes.len(), root.saturating_add(1));
+        if j < n && self.fresh_input_indices().is_some_and(|idx| idx.preorder) {
+            while j < n && self.nodes[j].parent().is_some_and(|p| p >= root) { j += 1; }
+            return j - 1;
+        }
+        (j..n).take_while(|&k| self.is_descendant(k, root)).last().unwrap_or(root)
     }
 
     /// Direct child of `parent` before `end` whose path equals `path`.

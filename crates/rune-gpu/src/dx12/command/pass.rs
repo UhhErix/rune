@@ -38,7 +38,9 @@ fn report_pass_error(hub: &crate::error_hub::ErrorHub, err: &Dx12Error) {
         Dx12Error::DeviceLost(msg) => {
             hub.mark_lost_now(types::DeviceLostReason::Unknown, msg.clone());
         }
-        Dx12Error::MissingLibrary(_) | Dx12Error::HResult { .. } => {
+        Dx12Error::MissingLibrary(_)
+        | Dx12Error::UnsupportedResourceBindingTier { .. }
+        | Dx12Error::HResult { .. } => {
             hub.report_internal(err.to_string());
         }
     }
@@ -220,7 +222,7 @@ impl RootCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_>
     }
 
     fn set_pipeline_state(&mut self, pipeline: &Dx12RenderPipeline) {
-        self.encoder.retained_mut().render_pipelines.push(pipeline.clone());
+        self.encoder.retained_mut().retain_render_pipeline(pipeline);
         // SAFETY: binding live graphics PSO on open command list.
         unsafe { self.list().SetPipelineState(&pipeline.raw) };
         self.encoder.stats.commands += 1;
@@ -234,16 +236,21 @@ impl RootCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_>
     }
 
     fn prepare_bind_group(&mut self, group: &Dx12BindGroup) -> Result<(), Dx12Error> {
+        let id = group.identity();
+        if self.encoder.scratch().pass_read_only_groups.contains(id) {
+            return Ok(());
+        }
         for (tv, _) in group.views_to_bind.iter() {
             self.encoder.record_view_use(tv)?;
         }
-        self.encoder.retained_mut().bind_groups.push(group.clone());
+        self.encoder.retained_mut().retain_bind_group(group);
         for (buf, state) in group.buffers_to_bind.iter() {
             self.encoder.queue_buffer_transition(buf, *state);
         }
         for (tv, state) in group.views_to_bind.iter() {
             self.encoder.queue_texture_view(tv, *state);
         }
+        self.encoder.scratch_mut().record_graphics_bind_group(id, group);
         Ok(())
     }
 
@@ -317,7 +324,7 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
     }
 
     fn set_pipeline_state(&mut self, pipeline: &Dx12ComputePipeline) {
-        self.encoder.retained_mut().compute_pipelines.push(pipeline.clone());
+        self.encoder.retained_mut().retain_compute_pipeline(pipeline);
         // SAFETY: binding live compute PSO on open command list.
         unsafe { self.list().SetPipelineState(&pipeline.raw) };
         self.encoder.stats.commands += 1;
@@ -334,7 +341,7 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
         for (tv, _) in group.views_to_bind.iter() {
             self.encoder.record_view_use(tv)?;
         }
-        self.encoder.retained_mut().bind_groups.push(group.clone());
+        self.encoder.retained_mut().retain_bind_group(group);
         for (buf, state) in group.buffers_to_bind.iter() {
             self.encoder.queue_buffer_transition(buf, *state);
             if *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
@@ -399,6 +406,7 @@ impl<'a> Dx12RenderPass<'a> {
         encoder: &'a mut Dx12CommandEncoder,
         resolves: SmallBuf<ResolveEntry, 2>,
     ) -> Self {
+        encoder.scratch_mut().pass_read_only_groups.clear();
         Self { encoder, resolves }
     }
 
@@ -590,7 +598,7 @@ impl<'a> Dx12RenderPass<'a> {
         self.encoder.retained_mut().buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.draw.clone();
         // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW` command signature (16 B).
-        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
+        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, buffer.base_offset + offset, None, 0) };
         self.encoder.stats.commands += 1;
         Ok(())
     }
@@ -609,7 +617,7 @@ impl<'a> Dx12RenderPass<'a> {
         self.encoder.retained_mut().buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.draw_indexed.clone();
         // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED` signature (20 B).
-        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
+        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, buffer.base_offset + offset, None, 0) };
         self.encoder.stats.commands += 1;
         Ok(())
     }
@@ -618,6 +626,7 @@ impl<'a> Dx12RenderPass<'a> {
 impl Drop for Dx12RenderPass<'_> {
     fn drop(&mut self) {
         self.encoder.graphics_state.reset();
+        self.encoder.scratch_mut().pass_read_only_groups.clear();
         if self.resolves.is_empty() {
             return;
         }
@@ -765,7 +774,7 @@ impl<'a> Dx12ComputePass<'a> {
         self.encoder.retained_mut().buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.dispatch.clone();
         // SAFETY: `sig` is a live 12-byte `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH` signature.
-        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
+        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, buffer.base_offset + offset, None, 0) };
         self.had_dispatch = true;
         self.encoder.stats.commands += 1;
         Ok(())

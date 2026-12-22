@@ -6,6 +6,8 @@
 
 use alloc::vec::Vec;
 use core::mem::size_of;
+#[cfg(feature = "std")]
+use std::sync::OnceLock;
 
 use super::imdct::{exp2_quarter_f32, pow43_f32};
 use super::{AacError, BitReader, reserve_exact};
@@ -97,7 +99,7 @@ const SWB_8K_LONG: [u16; 41] = [
 const SWB_8K_SHORT: [u16; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 60, 72, 88, 108, 128];
 
 #[rustfmt::skip]
-const SUBBAND_TIERS: [SubbandInfo; 12] = [
+static SUBBAND_TIERS: [SubbandInfo; 12] = [
     SubbandInfo { min_rate: 92_017, long_bands: &SWB_96K_LONG, short_bands: &SWB_64K_SHORT, tns_max_long: 31, tns_max_short: 9 },
     SubbandInfo { min_rate: 75_132, long_bands: &SWB_96K_LONG, short_bands: &SWB_64K_SHORT, tns_max_long: 31, tns_max_short: 9 },
     SubbandInfo { min_rate: 55_426, long_bands: &SWB_64K_LONG, short_bands: &SWB_64K_SHORT, tns_max_long: 34, tns_max_short: 10 },
@@ -143,9 +145,8 @@ pub const fn packed_table(tree_idx: usize) -> &'static [u32] {
     RAW_TABLES[tree_idx]
 }
 
-/// Flat Huffman binary-trie forest and inverse-quantization lookup tables for AAC-LC.
 #[derive(Clone, Debug)]
-pub struct Codebooks {
+struct CodebooksInner {
     /// Internal trie nodes: non-negative entries are child node offsets from the tree root;
     /// negative entries encode leaf symbol `!entry as u16`.
     nodes: Vec<[i16; 2]>,
@@ -158,23 +159,8 @@ pub struct Codebooks {
     intensity_scf: [f32; 256],
 }
 
-impl Codebooks {
-    /// Returns the fixed heap bytes allocated by [`Self::build`].
-    #[inline]
-    pub(super) const fn heap_bytes() -> usize {
-        let mut total_nodes = 0usize;
-        let mut i = 0;
-        while i < NUM_CODEBOOKS {
-            total_nodes += RAW_TABLES[i].len().saturating_sub(1);
-            i += 1;
-        }
-        total_nodes
-            .saturating_mul(size_of::<[i16; 2]>())
-            .saturating_add(POW43_LEN.saturating_mul(size_of::<f32>()))
-    }
-
-    /// Builds all 12 Huffman tries and precomputed dequantization tables with fallible allocation.
-    pub fn build() -> Result<Self, AacError> {
+impl CodebooksInner {
+    fn build() -> Result<Self, AacError> {
         let mut total_nodes = 0usize;
         for table in &RAW_TABLES {
             total_nodes = total_nodes
@@ -210,15 +196,66 @@ impl Codebooks {
             intensity_scf,
         })
     }
+}
+
+#[cfg(feature = "std")]
+fn load_codebooks() -> Result<&'static CodebooksInner, AacError> {
+    static SHARED: OnceLock<CodebooksInner> = OnceLock::new();
+    if let Some(inner) = SHARED.get() {
+        return Ok(inner);
+    }
+    let built = CodebooksInner::build()?;
+    Ok(SHARED.get_or_init(|| built))
+}
+
+#[cfg(not(feature = "std"))]
+fn load_codebooks() -> Result<CodebooksInner, AacError> {
+    CodebooksInner::build()
+}
+
+/// Flat Huffman binary-trie forest and inverse-quantization lookup tables for AAC-LC.
+///
+/// With the `std` feature enabled, all instances share one lazily initialized table set.
+#[derive(Clone, Debug)]
+pub struct Codebooks {
+    #[cfg(feature = "std")]
+    inner: &'static CodebooksInner,
+    #[cfg(not(feature = "std"))]
+    inner: CodebooksInner,
+}
+
+impl Codebooks {
+    /// Returns the fixed heap bytes allocated by [`Self::build`].
+    ///
+    /// Kept unchanged when `std` shares the tables so `DecodeLimits::max_bytes` checks stay exact.
+    #[inline]
+    pub(super) const fn heap_bytes() -> usize {
+        let mut total_nodes = 0usize;
+        let mut i = 0;
+        while i < NUM_CODEBOOKS {
+            total_nodes += RAW_TABLES[i].len().saturating_sub(1);
+            i += 1;
+        }
+        total_nodes
+            .saturating_mul(size_of::<[i16; 2]>())
+            .saturating_add(POW43_LEN.saturating_mul(size_of::<f32>()))
+    }
+
+    /// Builds all 12 Huffman tries and precomputed dequantization tables with fallible allocation.
+    pub fn build() -> Result<Self, AacError> {
+        Ok(Self {
+            inner: load_codebooks()?,
+        })
+    }
 
     /// Decodes one Huffman symbol from tree `tree_idx` (`0..11` spectral, `11` scalefactor).
     #[inline]
     pub fn decode_symbol(&self, tree_idx: usize, br: &mut BitReader<'_>) -> Result<u16, AacError> {
-        let root = self.roots[tree_idx];
+        let root = self.inner.roots[tree_idx];
         let mut rel = 0usize;
         loop {
             let bit = usize::from(br.read_bit()?);
-            let next = self.nodes[root + rel][bit];
+            let next = self.inner.nodes[root + rel][bit];
             if next < 0 {
                 return Ok((!next) as u16);
             }
@@ -233,8 +270,8 @@ impl Codebooks {
             return 0.0;
         }
         let mag = usize::from(q.unsigned_abs());
-        let val = if mag < self.pow43.len() {
-            self.pow43[mag]
+        let val = if mag < self.inner.pow43.len() {
+            self.inner.pow43[mag]
         } else {
             pow43_f32(mag as u32)
         };
@@ -244,13 +281,13 @@ impl Codebooks {
     /// Returns the normalized scalefactor gain for biased index `idx` (`0..256`).
     #[inline]
     pub(super) fn normal_scale(&self, idx: usize) -> f32 {
-        self.normal_scf[idx]
+        self.inner.normal_scf[idx]
     }
 
     /// Returns the intensity-stereo gain for biased index `idx` (`0..256`).
     #[inline]
     pub(super) fn intensity_scale(&self, idx: usize) -> f32 {
-        self.intensity_scf[idx]
+        self.inner.intensity_scf[idx]
     }
 }
 
@@ -289,7 +326,7 @@ fn insert_tree(nodes: &mut Vec<[i16; 2]>, packed: &[u32]) -> Result<(), AacError
     Ok(())
 }
 #[rustfmt::skip]
-const SPEC_CB_1: [u32; 81] = [
+static SPEC_CB_1: [u32; 81] = [
     0x0b007f8, 0x09001f1, 0x0b007fd, 0x0a003f5, 0x0700068, 0x0a003f0, 0x0b007f7, 0x09001ec, 0x0b007f5,
     0x0a003f1, 0x0700072, 0x0a003f4, 0x0700074, 0x0500011, 0x0700076, 0x09001eb, 0x070006c, 0x0a003f6,
     0x0b007fc, 0x09001e1, 0x0b007f1, 0x09001f0, 0x0700061, 0x09001f6, 0x0b007f2, 0x09001ea, 0x0b007fb,
@@ -302,7 +339,7 @@ const SPEC_CB_1: [u32; 81] = [
 ];
 
 #[rustfmt::skip]
-const SPEC_CB_2: [u32; 81] = [
+static SPEC_CB_2: [u32; 81] = [
     0x09001f3, 0x070006f, 0x09001fd, 0x08000eb, 0x0600023, 0x08000ea, 0x09001f7, 0x08000e8, 0x09001fa,
     0x08000f2, 0x060002d, 0x0700070, 0x0600020, 0x0500006, 0x060002b, 0x070006e, 0x0600028, 0x08000e9,
     0x09001f9, 0x0700066, 0x08000f8, 0x08000e7, 0x060001b, 0x08000f1, 0x09001f4, 0x070006b, 0x09001f5,
@@ -315,7 +352,7 @@ const SPEC_CB_2: [u32; 81] = [
 ];
 
 #[rustfmt::skip]
-const SPEC_CB_3: [u32; 81] = [
+static SPEC_CB_3: [u32; 81] = [
     0x0100000, 0x0400009, 0x08000ef, 0x040000b, 0x0500019, 0x08000f0, 0x09001eb, 0x09001e6, 0x0a003f2,
     0x040000a, 0x0600035, 0x09001ef, 0x0600034, 0x0600037, 0x09001e9, 0x09001ed, 0x09001e7, 0x0a003f3,
     0x09001ee, 0x0a003ed, 0x0d01ffa, 0x09001ec, 0x09001f2, 0x0b007f9, 0x0b007f8, 0x0a003f8, 0x0c00ff8,
@@ -328,7 +365,7 @@ const SPEC_CB_3: [u32; 81] = [
 ];
 
 #[rustfmt::skip]
-const SPEC_CB_4: [u32; 81] = [
+static SPEC_CB_4: [u32; 81] = [
     0x0400007, 0x0500016, 0x08000f6, 0x0500018, 0x0400008, 0x08000ef, 0x09001ef, 0x08000f3, 0x0b007f8,
     0x0500019, 0x0500017, 0x08000ed, 0x0500015, 0x0400001, 0x08000e2, 0x08000f0, 0x0700070, 0x0a003f0,
     0x09001ee, 0x08000f1, 0x0b007fa, 0x08000ee, 0x08000e4, 0x0a003f2, 0x0b007f6, 0x0a003ef, 0x0b007fd,
@@ -341,7 +378,7 @@ const SPEC_CB_4: [u32; 81] = [
 ];
 
 #[rustfmt::skip]
-const SPEC_CB_5: [u32; 81] = [
+static SPEC_CB_5: [u32; 81] = [
     0x0d01fff, 0x0c00ff7, 0x0b007f4, 0x0b007e8, 0x0a003f1, 0x0b007ee, 0x0b007f9, 0x0c00ff8, 0x0d01ffd,
     0x0c00ffd, 0x0b007f1, 0x0a003e8, 0x09001e8, 0x08000f0, 0x09001ec, 0x0a003ee, 0x0b007f2, 0x0c00ffa,
     0x0c00ff4, 0x0a003ef, 0x09001f2, 0x08000e8, 0x0700070, 0x08000ec, 0x09001f0, 0x0a003ea, 0x0b007f3,
@@ -354,7 +391,7 @@ const SPEC_CB_5: [u32; 81] = [
 ];
 
 #[rustfmt::skip]
-const SPEC_CB_6: [u32; 81] = [
+static SPEC_CB_6: [u32; 81] = [
     0x0b007fe, 0x0a003fd, 0x09001f1, 0x09001eb, 0x09001f4, 0x09001ea, 0x09001f0, 0x0a003fc, 0x0b007fd,
     0x0a003f6, 0x09001e5, 0x08000ea, 0x070006c, 0x0700071, 0x0700068, 0x08000f0, 0x09001e6, 0x0a003f7,
     0x09001f3, 0x08000ef, 0x0600032, 0x0600027, 0x0600028, 0x0600026, 0x0600031, 0x08000eb, 0x09001f7,
@@ -367,7 +404,7 @@ const SPEC_CB_6: [u32; 81] = [
 ];
 
 #[rustfmt::skip]
-const SPEC_CB_7: [u32; 64] = [
+static SPEC_CB_7: [u32; 64] = [
     0x0100000, 0x0300005, 0x0600037, 0x0700074, 0x08000f2, 0x09001eb, 0x0a003ed, 0x0b007f7, 0x0300004,
     0x040000c, 0x0600035, 0x0700071, 0x08000ec, 0x08000ee, 0x09001ee, 0x09001f5, 0x0600036, 0x0600034,
     0x0700072, 0x08000ea, 0x08000f1, 0x09001e9, 0x09001f3, 0x0a003f5, 0x0700073, 0x0700070, 0x08000eb,
@@ -379,7 +416,7 @@ const SPEC_CB_7: [u32; 64] = [
 ];
 
 #[rustfmt::skip]
-const SPEC_CB_8: [u32; 64] = [
+static SPEC_CB_8: [u32; 64] = [
     0x050000e, 0x0400005, 0x0500010, 0x0600030, 0x070006f, 0x08000f1, 0x09001fa, 0x0a003fe, 0x0400003,
     0x0300000, 0x0400004, 0x0500012, 0x060002c, 0x070006a, 0x0700075, 0x08000f8, 0x050000f, 0x0400002,
     0x0400006, 0x0500014, 0x060002e, 0x0700069, 0x0700072, 0x08000f5, 0x060002f, 0x0500011, 0x0500013,
@@ -391,7 +428,7 @@ const SPEC_CB_8: [u32; 64] = [
 ];
 
 #[rustfmt::skip]
-const SPEC_CB_9: [u32; 169] = [
+static SPEC_CB_9: [u32; 169] = [
     0x0100000, 0x0300005, 0x0600037, 0x08000e7, 0x09001de, 0x0a003ce, 0x0a003d9, 0x0b007c8, 0x0b007cd,
     0x0c00fc8, 0x0c00fdd, 0x0d01fe4, 0x0d01fec, 0x0300004, 0x040000c, 0x0600035, 0x0700072, 0x08000ea,
     0x08000ed, 0x09001e2, 0x0a003d1, 0x0a003d3, 0x0a003e0, 0x0b007d8, 0x0c00fcf, 0x0c00fd5, 0x0600036,
@@ -414,7 +451,7 @@ const SPEC_CB_9: [u32; 169] = [
 ];
 
 #[rustfmt::skip]
-const SPEC_CB_10: [u32; 169] = [
+static SPEC_CB_10: [u32; 169] = [
     0x0600022, 0x0500008, 0x060001d, 0x0600026, 0x070005f, 0x08000d3, 0x09001cf, 0x0a003d0, 0x0a003d7,
     0x0a003ed, 0x0b007f0, 0x0b007f6, 0x0c00ffd, 0x0500007, 0x0400000, 0x0400001, 0x0500009, 0x0600020,
     0x0700054, 0x0700060, 0x08000d5, 0x08000dc, 0x09001d4, 0x0a003cd, 0x0a003de, 0x0b007e7, 0x060001c,
@@ -437,7 +474,7 @@ const SPEC_CB_10: [u32; 169] = [
 ];
 
 #[rustfmt::skip]
-const SPEC_CB_11: [u32; 289] = [
+static SPEC_CB_11: [u32; 289] = [
     0x0400000, 0x0500006, 0x0600019, 0x070003d, 0x080009c, 0x08000c6, 0x09001a7, 0x0a00390, 0x0a003c2,
     0x0a003df, 0x0b007e6, 0x0b007f3, 0x0c00ffb, 0x0b007ec, 0x0c00ffa, 0x0c00ffe, 0x0a0038e, 0x0500005,
     0x0400001, 0x0500008, 0x0600014, 0x0700037, 0x0700042, 0x0800092, 0x08000af, 0x0900191, 0x09001a5,
@@ -474,7 +511,7 @@ const SPEC_CB_11: [u32; 289] = [
 ];
 
 #[rustfmt::skip]
-const SCF_CB: [u32; 121] = [
+static SCF_CB: [u32; 121] = [
     0x123ffe8, 0x123ffe6, 0x123ffe7, 0x123ffe5, 0x137fff5, 0x137fff1, 0x137ffed, 0x137fff6, 0x137ffee,
     0x137ffef, 0x137fff0, 0x137fffc, 0x137fffd, 0x137ffff, 0x137fffe, 0x137fff7, 0x137fff8, 0x137fffb,
     0x137fff9, 0x123ffe4, 0x137fffa, 0x123ffe3, 0x111ffef, 0x111fff0, 0x100fff5, 0x111ffee, 0x100fff2,
@@ -490,3 +527,16 @@ const SCF_CB: [u32; 121] = [
     0x137ffea, 0x137ffeb, 0x137ffe6, 0x137ffe0, 0x137ffe1, 0x137ffe2, 0x137ffe3, 0x137ffe4, 0x137ffe5,
     0x137ffd7, 0x137ffec, 0x137fff4, 0x137fff3,
 ];
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "std")]
+    #[test]
+    fn build_and_clone_share_cached_tables() {
+        let first = super::Codebooks::build().expect("first codebooks");
+        let second = super::Codebooks::build().expect("second codebooks");
+        let cloned = first.clone();
+        assert!(core::ptr::eq(first.inner, second.inner));
+        assert!(core::ptr::eq(first.inner, cloned.inner));
+    }
+}

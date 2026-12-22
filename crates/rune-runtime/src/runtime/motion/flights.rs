@@ -5,6 +5,61 @@
 use super::launches::{Airborne, LaunchEffect, LaunchPhase, Launched};
 use super::*;
 
+mod cold;
+
+type ArrivalMap<'a> = HashMap<&'a str, (usize, bool, &'a Rc<str>)>;
+
+const LAZY_INDEX_MIN_LEN: usize = 9;
+const NODE_SCAN_MISS_LIMIT: usize = 1;
+const ID_SCAN_MISS_LIMIT: usize = 2;
+
+/// Per-call `NodeId -> usize` lookup (zero rest residency): direct-index hint, bounded reverse
+/// scan on early misses or tiny slices, then lazy `FxHashMap`. Assumes per-snapshot `NodeId`
+/// uniqueness on hint hit (matching `NodeIndex` and `painted_source`); misses keep last-wins.
+#[derive(Default)]
+struct LazyIdIndex { map: Option<HashMap<NodeId, usize>>, misses: usize }
+
+impl LazyIdIndex {
+    #[inline] fn as_map(&self) -> Option<&HashMap<NodeId, usize>> { self.map.as_ref() }
+    fn get_or_build_ids(&mut self, ids: &[NodeId]) -> &HashMap<NodeId, usize> {
+        self.map.get_or_insert_with(|| build_id_map(ids))
+    }
+    #[inline] fn get_node(&mut self, nodes: &[Node], hint: usize, id: NodeId) -> Option<usize> {
+        if nodes.get(hint).is_some_and(|n| n.id == id) { return Some(hint); }
+        if nodes.is_empty() { return None; }
+        if let Some(map) = &self.map { return map.get(&id).copied(); }
+        if nodes.len() < LAZY_INDEX_MIN_LEN || self.misses < NODE_SCAN_MISS_LIMIT {
+            self.misses = self.misses.saturating_add(1);
+            return nodes.iter().rposition(|n| n.id == id);
+        }
+        self.map.get_or_insert_with(|| build_node_map(nodes)).get(&id).copied()
+    }
+    #[inline] fn get_id(&mut self, ids: &[NodeId], hint: usize, id: NodeId) -> Option<usize> {
+        if ids.get(hint) == Some(&id) { return Some(hint); }
+        if ids.is_empty() { return None; }
+        if let Some(map) = &self.map { return map.get(&id).copied(); }
+        if ids.len() < LAZY_INDEX_MIN_LEN || self.misses < ID_SCAN_MISS_LIMIT {
+            self.misses = self.misses.saturating_add(1);
+            return ids.iter().rposition(|&existing| existing == id);
+        }
+        self.map.get_or_insert_with(|| build_id_map(ids)).get(&id).copied()
+    }
+}
+
+#[cold] #[inline(never)]
+fn build_node_map(nodes: &[Node]) -> HashMap<NodeId, usize> {
+    let mut map = HashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+    for (k, n) in nodes.iter().enumerate() { map.insert(n.id, k); }
+    map
+}
+
+#[cold] #[inline(never)]
+fn build_id_map(ids: &[NodeId]) -> HashMap<NodeId, usize> {
+    let mut map = HashMap::with_capacity_and_hasher(ids.len(), Default::default());
+    for (k, &id) in ids.iter().enumerate() { map.insert(id, k); }
+    map
+}
+
 /// A poll can insert or remove rows before input commits in the same frame.
 /// Layout belongs to the current nodes, but the source's rect and its parent's
 /// clip still belong to the last paint. Never borrow a different node's slot.
@@ -13,9 +68,10 @@ fn painted_source(tree: &types::TreeState, paint: &paint_state::PaintState, i: u
         let id = tree.node(j).id;
         if tree.built_ids.get(j) == Some(&id) { Some(j) } else { tree.built_ids.iter().position(|&old| old == id) }
     };
-    let rect = *paint.drawn.get(built(i)?)?;
+    let (oi, raw) = { let oi = built(i)?; (oi, *paint.drawn.get(oi)?) };
+    let rect = if raw == [0.0; 4] { raw } else { crate::runtime::elements::spatial_offset_xywh_from(paint, scale, oi, raw) };
     let parent = tree.node(i).parent().and_then(built);
-    let clip = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
+    let clip = crate::runtime::elements::spatial_clip_px_from(paint, oi, screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch));
     Some((rect, clip.map(|v| v / scale)))
 }
 
@@ -132,63 +188,49 @@ impl tracks::MotionState {
         let old = std::mem::replace(&mut self.matched, current);
         // Under Reduce Motion the old one exits and the new one enters, each by its own
         // transition (a crossfade in place) and with the parents it leaves or enters with.
-        if instant || tx.commit.lands() { return; }
+        if instant || tx.commit.lands() || old.is_empty() { return; }
+        let env = cold::MatchEnv { tree, old_geom, paint, nodes, tx, root_dy, scale };
         if reduced_motion {
-            for (key, from) in old.into_iter().rev() {
-                if let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) {
-                    if nodes[i]
-                        .transition
-                        .as_deref()
-                        .is_some_and(|t| t.insertion == rune_motion::Effect::IDENTITY && t.springs.enter == rune_motion::Spring::NONE)
-                    {
-                        scene.enter_now(nodes[i].id);
-                    }
-                    let token = matched_flight_anim(&nodes[i], tx).token;
-                    if token != 0 {
-                        scene.bind_reduced_match_completion(nodes[i].id, token);
-                    }
-                }
-            }
+            cold::match_elements_reduced(&by_id, old, &env, scene);
             return;
         }
         // While both trees are available, a pending input launch whose source left with a paired
         // element moves its placeholder receiver to the arriving input (committing at takeoff), and
         // an already-airborne launch whose bubble stays live carries its guard across card re-matches.
         if self.launches.pending() || self.launches.has_live_airborne_source(&tree.node_index) {
-            let pairs: Vec<(NodeId, usize)> = old
-                .iter()
-                .filter_map(|(key, from)| {
-                    matched_arrival_index(&by_id, key, *from, nodes, tree, scene).map(|i| (*from, i))
-                })
-                .collect();
-            if !pairs.is_empty() {
-                for source in self.launches.waiting_sources() {
-                    let receiver = placeholder_receiver(tree, nodes, &pairs, source);
-                    self.launches.set_waiting_receiver(source, receiver);
-                }
-                self.launches.rebind_recent_receivers(&tree.node_index, |receiver| {
-                    placeholder_receiver(tree, nodes, &pairs, receiver)
-                });
-            }
+            cold::rebind_placeholder_receivers(&mut self.launches, &by_id, &old, &env, scene);
         }
-        let mut old_index: Option<HashMap<NodeId, usize>> = None;
-        let mut built_index: Option<HashMap<NodeId, usize>> = None;
+        self.apply_matched_pairs(&by_id, old, &env, scene, new_geom);
+    }
+
+    #[cold] #[inline(never)]
+    fn apply_matched_pairs(
+        &mut self,
+        by_id: &ArrivalMap<'_>,
+        old: Vec<(Rc<str>, NodeId)>,
+        env: &cold::MatchEnv<'_>,
+        scene: &mut Scene,
+        new_geom: types::NodeGeom<'_>,
+    ) {
+        let (tree, paint, nodes, tx, root_dy, scale) = (env.tree, env.paint, env.nodes, env.tx, env.root_dy, env.scale);
+        let mut old_index = LazyIdIndex::default();
+        let mut built_index = LazyIdIndex::default();
         // Descendants first: matching an element unmounts its old subtree, matched ones included.
         for (key, from) in old.into_iter().rev() {
-            let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) else { continue };
+            let Some(i) = matched_arrival_index(by_id, &key, from, nodes, tree, scene) else { continue };
             let to = nodes[i].id;
-            let index = old_index.get_or_insert_with(|| tree.nodes.iter().enumerate().map(|(k, n)| (n.id, k)).collect());
-            let Some(&from_i) = index.get(&from) else { continue };
+            let Some(from_i) = old_index.get_node(&tree.nodes, i, from) else { continue };
             // Scroll offsets and ancestor zoom live outside the scene: start where `from` was seen
             // on screen. They come from the last build, which a commit earlier in the same frame
             // (a glide's poll before the key that closes it) leaves in place, so look nodes up by id.
-            let built = &*built_index.get_or_insert_with(|| tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect());
-            let from_parent_built = std::iter::successors(tree.node(from_i).parent(), |&p| tree.node(p).parent())
-                .find_map(|p| built.get(&tree.node(p).id).copied());
-            let from_parent_inh = tree.node(from_i).parent()
-                .and_then(|p| built.get(&tree.node(p).id).copied())
-                .and_then(|k| paint.inh_scratch.get(k))
-                .copied();
+            let direct_parent = tree.node(from_i).parent();
+            let from_parent_direct = direct_parent.and_then(|p| built_index.get_id(&tree.built_ids, p, tree.node(p).id));
+            let from_parent_built = from_parent_direct.or_else(|| {
+                std::iter::successors(direct_parent.and_then(|p| tree.node(p).parent()), |&p| tree.node(p).parent())
+                    .find_map(|p| built_index.get_id(&tree.built_ids, p, tree.node(p).id))
+            });
+            let from_parent_inh = from_parent_direct.and_then(|k| paint.inh_scratch.get(k)).copied();
+            let from_spatial_off = flight_clip::spatial_child_offset_pt(from_parent_direct, paint, scale);
             let (from_seen, from_override_stops, from_clip_stops) =
                 self.flight_clips.drawn_with_stops(from).unwrap_or_else(|| {
                     let seen = if self.launches.flying(from) {
@@ -206,51 +248,32 @@ impl tracks::MotionState {
             } else {
                 None
             };
-            let row = built.get(&from).and_then(|&k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
+            let from_built = built_index.get_id(&tree.built_ids, from_i, from);
+            let row = from_built.and_then(|k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
             let flight_anim = matched_flight_anim(&nodes[i], tx);
             let rest_fill = tree.node(from_i).vis.fill;
             let fill = if scene.store().is_animating(from, P_FILL) { scene.get(from, P_FILL).unwrap_or(rest_fill) } else { rest_fill };
             let opacity = scene.get(from, prop::OPACITY);
             let anim = LayoutAnim::new(flight_anim).screen();
             if self.flying.iter().any(|f| f.0 == from) && !self.launches.launched(from) {
-                // Mid-flight toggle: `from` drew along its blended flight frame rather than its
-                // parent's full zoom, so continue from that exact drawn rect and speed.
-                let held = from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).held);
-                let dxy = from_parent_inh.map_or([0.0, row], |h| {
-                    let cover = paint.inh_cold_of(&h).cover;
-                    [h.dx - cover[0], h.dy - cover[1] + row]
-                });
-                let anc_off = super::tracks::ancestor_scene_offset(&tree.nodes, scene, tree.node(from_i).parent());
-                let row_h = built.get(&from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
-                let from_node = tree.node(from_i);
-                let from_p = scene.presented(from);
-                let p_rect = from_p.map_or_else(|| old_geom.local(&tree.nodes, from_i), |p| p.rect);
-                let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
-                    * if from_node.scale_track() { scene.get(from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
-                    * super::tracks::interaction_scale(scene, from_node, old_geom.target(&tree.nodes, from_i));
-                let delta = super::tracks::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, root_dy);
-                let travel = scene.store().sample(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
-                let k_t = (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
-                let radius_scale = 1.0 + (held.0 - 1.0) * k_t;
-                scene.match_geometry_from_flight(from, to, delta, radius_scale, anim);
+                let built = built_index.get_or_build_ids(&tree.built_ids);
+                cold::match_geometry_from_flight(env, scene, built, cold::MidFlightArgs { from, to, from_i, from_parent_inh, from_spatial_off, row, anim });
             } else {
                 let (scale, anchor, anchor_to) = if self.launches.launched(from) {
                     from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).still)
                 } else {
-                    built.get(&from)
-                        .and_then(|&k| paint.inh_scratch.get(k))
+                    from_built
+                        .and_then(|k| paint.inh_scratch.get(k))
                         .map_or((1.0, [0.0; 2], [0.0; 2]), |h| {
                             let c = paint.inh_cold_of(h);
                             (paint.inh_mod_of(h).scale, c.anchor, c.anchor_to)
                         })
                 };
-                let source = from_parent_inh.map_or([0.0; 2], |h| {
-                    if self.launches.launched(from) {
-                        let cover = paint.inh_cold_of(&h).cover;
-                        [h.dx - cover[0], h.dy - cover[1]]
-                    } else {
-                        [h.dx, h.dy]
-                    }
+                let source = from_parent_inh.map_or([0.0; 2], |h| if self.launches.launched(from) {
+                    let cover = paint.inh_cold_of(&h).cover;
+                    [h.dx - cover[0], h.dy - cover[1]]
+                } else {
+                    [h.dx + from_spatial_off[0], h.dy + from_spatial_off[1]]
                 });
                 let offset = rune_motion::Vec2::new(source[0], source[1] + row - root_dy);
                 scene.match_geometry_scaled(
@@ -263,16 +286,20 @@ impl tracks::MotionState {
                     anim,
                 );
             }
-            for h in scene.take_handovers() {
-                let start = [h.start.x, h.start.y, h.start.w, h.start.h];
-                let from_rect = built.get(&h.from).and_then(|&k| paint.drawn.get(k).copied()).unwrap_or(start);
-                self.record_handover(tracks::RecordedHandover {
-                    from_path: tree.node(from_i).path.to_string(),
-                    to_path: nodes[i].path.to_string(),
-                    to_id: h.to,
-                    from_rect,
-                    start_rect: start,
-                });
+            let (from_path, to_path) = (tree.node(from_i).path.as_str(), nodes[i].path.as_str());
+            if let Some(built) = built_index.as_map() {
+                cold::record_matched_handovers(self, scene, built, paint, (from_path, to_path), scale);
+            } else {
+                for h in scene.take_handovers() {
+                    let start = [h.start.x, h.start.y, h.start.w, h.start.h];
+                    let from_k = if h.from == from { from_built } else { built_index.get_id(&tree.built_ids, from_i, h.from) };
+                    let from_rect = from_k
+                        .and_then(|k| paint.drawn.get(k).map(|&d| crate::runtime::elements::spatial_offset_xywh_from(paint, scale, k, d)))
+                        .unwrap_or(start);
+                    self.record_handover(tracks::RecordedHandover {
+                        from_path: from_path.to_owned(), to_path: to_path.to_owned(), to_id: h.to, from_rect, start_rect: start,
+                    });
+                }
             }
             let live = |p: crate::live::Property| nodes[i].live.iter().any(|b| b.property == p);
             if fill != nodes[i].vis.fill && !live(crate::live::Property::Fill) {
@@ -364,68 +391,15 @@ impl tracks::MotionState {
         let crate::flight::LaunchRequest { source, target, gate, clearance } = request;
         let nodes = &tree.nodes;
         let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else {
-            self.launches.push_trace(tracing, LaunchTraceEvent {
-                ev: "miss",
-                target,
-                from: None,
-                from_clip: None,
-                start: None,
-                to: None,
-                reason: Some("source_not_found"),
-            });
-            if let Some(g) = gate {
-                self.launches.release_gates(vec![g]);
-            }
+            cold::capture_launch_miss(&mut self.launches, tracing, target, gate, "source_not_found");
             return;
         };
-        let found = tree.walk_preorder(i).filter(|&j| !(tree.is_present(i) && tree.is_exiting(j))).find_map(|j| {
-            let (Some(spec), Some(laid)) = (&tree.node(j).text(), &tree.node(j).text_layout()) else { return None };
-            let (r, raw_clip) = painted_source(tree, paint, j, scale)?;
-            if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
-            let (_, origin) = text_extent(geom.inset(&nodes[j]), spec, laid.view(), r, scale);
-            let has_clip = raw_clip[0] > -1e4 || raw_clip[1] > -1e4 || raw_clip[2] < 1e4 || raw_clip[3] < 1e4;
-            let from_clip = has_clip.then_some([
-                raw_clip[0].max(0.0),
-                raw_clip[1].max(0.0),
-                raw_clip[2].min(viewport.0),
-                raw_clip[3].min(viewport.1),
-            ]).filter(|c| c[2] > c[0] && c[3] > c[1]);
-            let mut sr = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-            if let Some(fc) = from_clip {
-                sr = [sr[0].max(fc[0]), sr[1].max(fc[1]), sr[2].min(fc[2]), sr[3].min(fc[3])];
-            }
-            Some((nodes[j].id, origin, from_clip, sr))
-        });
-        let Some((src_id, origin, from_clip, source_rect)) = found else {
-            self.launches.push_trace(tracing, LaunchTraceEvent {
-                ev: "miss",
-                target,
-                from: None,
-                from_clip: None,
-                start: None,
-                to: None,
-                reason: Some("source_no_text"),
-            });
-            if let Some(g) = gate {
-                self.launches.release_gates(vec![g]);
-            }
+        let Some((src_id, origin, from_clip, source_rect)) = cold::find_launch_source(tree, geom, paint, i, scale, viewport) else {
+            cold::capture_launch_miss(&mut self.launches, tracing, target, gate, "source_no_text");
             return;
         };
         // The keyed source owns the fill even when its text lives in a child.
-        let from_fill = n.vis.launch_fill.or_else(|| {
-            if !clearance.is_finite() || clearance <= 0.0 { return None; }
-            // Composite solid and tinted field surfaces in front-to-back order.
-            let mut surface = Color::TRANSPARENT;
-            for j in std::iter::successors(Some(i), |&j| nodes[j].parent()) {
-                let fill = nodes[j].vis.fill;
-                if fill.a <= 0.0 { continue; }
-                let weight = (1.0 - surface.a) * fill.a;
-                let alpha = surface.a + weight;
-                surface = surface.mix(fill, weight / alpha).alpha(alpha);
-                if alpha >= 1.0 { return Some(surface); }
-            }
-            None
-        });
+        let from_fill = n.vis.launch_fill.or_else(|| cold::composite_launch_fill(nodes, i, clearance));
         self.launches.wait(if n.text().is_some() { n.id } else { src_id }, target, origin, from_clip, source_rect, from_fill, gate, clearance, tracing);
     }
 
@@ -449,13 +423,14 @@ impl tracks::MotionState {
         tracing: bool,
     ) {
         let mounts = self.launches.commit();
+        if mounts.is_empty() { return; }
         if instant || tx.commit.lands() || reduced_motion {
             let reason = if reduced_motion { "reduced_motion" } else if tx.commit.lands() { "settle" } else { "instant" };
             for LaunchEffect::Mount { attempt, .. } in mounts { self.launches.miss(attempt, reason, tracing); }
             return;
         }
-        let index: HashMap<NodeId, usize> = tree.nodes.iter().enumerate().map(|(k, n)| (n.id, k)).collect();
-        let built: HashMap<NodeId, usize> = tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect();
+        let mut old_index = LazyIdIndex::default();
+        let mut built_index = LazyIdIndex::default();
         for mount in mounts {
             let LaunchEffect::Mount { attempt, source, receiver, target, from, from_clip, source_rect, from_fill, gate, clearance } = mount;
             let Some(i) = nodes.iter().position(|n| crate::flight::selects(&target, &n.path, n.key.as_deref())) else {
@@ -463,7 +438,9 @@ impl tracks::MotionState {
                 continue;
             };
             let to = nodes[i].id;
-            if index.contains_key(&to) && !matches!(scene.phase(to), Some(PresencePhase::Exiting { .. })) {
+            if !matches!(scene.phase(to), Some(PresencePhase::Exiting { .. }))
+                && old_index.get_node(&tree.nodes, i, to).is_some()
+            {
                 self.launches.miss(attempt, "target_already_mounted", tracing);
                 continue;
             }
@@ -487,7 +464,7 @@ impl tracks::MotionState {
             // from the last build, which a commit earlier in the same frame leaves in place.
             let (mut shift, mut zoom) = ([0.0; 2], (1.0, [0.0; 2], [0.0; 2]));
             if let Some(h) = std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
-                .find_map(|p| built.get(&nodes[p].id).copied())
+                .find_map(|p| built_index.get_id(&tree.built_ids, p, nodes[p].id))
                 .and_then(|k| paint.inh_scratch.get(k))
             {
                 let c = paint.inh_cold_of(h);
@@ -561,17 +538,6 @@ impl tracks::MotionState {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn warn_duplicate_match(&mut self, commit: &mut commit::CommitState, key: &Rc<str>) {
-        let message = || format!("duplicate matched id {key:?}: the last element in tree order is matched; give each element its own id");
-        commit.push_key_warning(message);
-        #[cfg(debug_assertions)]
-        if !self.matched_warned.contains(key) {
-            self.matched_warned.insert(key.clone());
-            eprintln!("rune: {}", message());
-        }
-    }
 }
 
 impl RuntimeCore {
@@ -621,12 +587,7 @@ impl RuntimeCore {
         } else {
             self.motion.flight_clips().drawn_px(n.id, s).unwrap_or_else(|| {
                 let c = self.screen_clip_of_parent(n.parent());
-                if self.paint.has_active_retained_layers() {
-                    self.presented_clip_for(i, c.map(|v| v / s), false)
-                        .map(|v| v * s)
-                } else {
-                    c
-                }
+                crate::runtime::elements::spatial_clip_px_from(&self.paint, i, c)
             })
         }
     }
@@ -681,7 +642,7 @@ impl RuntimeCore {
 }
 
 fn matched_arrival_index(
-    by_id: &HashMap<&str, (usize, bool, &Rc<str>)>,
+    by_id: &ArrivalMap<'_>,
     key: &str,
     from: NodeId,
     nodes: &[Node],
@@ -694,115 +655,6 @@ fn matched_arrival_index(
         .then_some(i)
 }
 
-/// The editor whose placeholder must wait for an input launch from `source`: `source` itself
-/// while it stays mounted, else the one empty input holding the same relative keyed path under
-/// the nearest paired element that carried it across (including direct `El::matched` on the
-/// input). Scoped strictly to that paired subtree—and, after climbing past an inert childless
-/// flight anchor, to that anchor's host container—so a shared leaf key or outer matched shell
-/// never receives the guard.
-fn placeholder_receiver(
-    tree: &types::TreeState,
-    nodes: &[Node],
-    pairs: &[(NodeId, usize)],
-    source: NodeId,
-) -> NodeId {
-    if pairs.is_empty() || tree.node_index.contains_key(&source) {
-        return source;
-    }
-    let Some(si) = tree.nodes.iter().position(|n| n.id == source) else { return source };
-    if tree.node(si).input.is_none() {
-        return source;
-    }
-    let mut anchor_host: Option<usize> = None;
-    let mut ancestor = Some(si);
-    while let Some(p) = ancestor {
-        let old = tree.node(p);
-        let Some(&(_, ni)) = pairs.iter().find(|&&(from, _)| from == old.id) else {
-            ancestor = old.parent();
-            continue;
-        };
-        if let Some(host) = anchor_host
-            && ni != host
-            && !is_descendant(nodes, ni, host)
-            && !is_descendant(nodes, host, ni)
-        {
-            return source;
-        }
-        let rel = keyed_path(&tree.nodes, p, si);
-        let mut matched_input = None;
-        let mut ambiguous = false;
-        for j in ni..nodes.len() {
-            if j > ni && !is_descendant(nodes, ni, j) {
-                break;
-            }
-            if anchor_host.is_some_and(|host| j != host && !is_descendant(nodes, host, j)) {
-                continue;
-            }
-            if nodes[j].input.is_none() || keyed_path(nodes, ni, j) != rel {
-                continue;
-            }
-            if matched_input.is_some() {
-                ambiguous = true;
-                break;
-            }
-            matched_input = Some(j);
-        }
-        if ambiguous {
-            return source;
-        }
-        if let Some(j) = matched_input {
-            let Some(inp) = &nodes[j].input else { return source };
-            return if inp.edit.text.is_empty() && inp.edit.preedit().is_none() {
-                nodes[j].id
-            } else {
-                source
-            };
-        }
-        // Only climb past an inert childless flight anchor (`{card}/editor` ->
-        // `editor-flight-anchor`), locking any outer match to that anchor's host container;
-        // never climb out of a real paired card (even when empty) into an outer matched shell.
-        let has_children = nodes.get(ni + 1).is_some_and(|c| c.parent() == Some(ni));
-        if anchor_host.is_some() || !nodes[ni].inert() || has_children {
-            return source;
-        }
-        let Some(host) = nodes[ni].parent() else { return source };
-        anchor_host = Some(host);
-        ancestor = old.parent();
-    }
-    source
-}
-
-fn is_descendant(nodes: &[Node], ancestor: usize, mut cur: usize) -> bool {
-    while cur > ancestor {
-        let Some(parent) = nodes[cur].parent() else { return false };
-        if parent == ancestor {
-            return true;
-        }
-        if parent >= cur {
-            return false;
-        }
-        cur = parent;
-    }
-    false
-}
-
-/// The keys on the way from below `ancestor` down to `node`, root first: an input's relative
-/// keyed path inside the card it lives in.
-fn keyed_path(nodes: &[Node], ancestor: usize, node: usize) -> Vec<Option<&str>> {
-    let mut keys = Vec::new();
-    let mut cur = node;
-    while cur != ancestor {
-        keys.push(nodes[cur].key.as_deref());
-        let Some(parent) = nodes[cur].parent() else { return Vec::new() };
-        if parent >= cur {
-            return Vec::new();
-        }
-        cur = parent;
-    }
-    keys.reverse();
-    keys
-}
-
 fn matched_flight_anim(node: &Node, tx: &Tx) -> Anim {
     node.matched_motion
         .as_deref()
@@ -810,4 +662,85 @@ fn matched_flight_anim(node: &Node, tx: &Tx) -> Anim {
         .or_else(|| tx.motion.map(MotionSource::anim))
         .or_else(|| node.matched.as_ref().and_then(|m| m.1).map(Anim::from))
         .unwrap_or_else(|| Anim::from(crate::tok::motion::REFLOW))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare_node(id: u64) -> Node {
+        Node {
+            id: NodeId(id),
+            path: types::NodePath::from("n"),
+            key: types::NodeKey::NONE,
+            handlers: Default::default(),
+            cold: types::NodeColdSlot::NONE,
+            vis: crate::el::Visual::default(),
+            taffy: rune_layout::SlotId::default(),
+            epoch: 1,
+            flags: types::NodeFlags::default(),
+            parent_idx: types::ParentIdx::from_option(None),
+            role_tag: crate::el::RoleTag::GROUP,
+            vis_flags: crate::el::VisualFlags::default(),
+            hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
+            motion_idx: types::NodeTables::DEFAULT_MOTION,
+            geom_flags: types::NodeGeomFlags::ZERO,
+            layout_flags: types::NodeLayoutFlags::default(),
+            lang_idx: types::NodeTables::NO_LANG,
+        }
+    }
+
+    #[test]
+    fn lazy_index_skips_map_on_aligned_empty_and_small_slices() {
+        let mut idx = LazyIdIndex::default();
+        assert_eq!(idx.get_id(&[], 0, NodeId(1)), None);
+        assert!(idx.as_map().is_none());
+
+        let small = [NodeId(1), NodeId(7), NodeId(3), NodeId(7), NodeId(5), NodeId(6), NodeId(8), NodeId(9)];
+        for _ in 0..4 {
+            assert_eq!(idx.get_id(&small, 99, NodeId(7)), Some(3));
+        }
+        assert!(idx.as_map().is_none());
+
+        let mut aligned = LazyIdIndex::default();
+        let ids: Vec<NodeId> = (10..22).map(NodeId).collect();
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(aligned.get_id(&ids, i, id), Some(i));
+        }
+        assert!(aligned.as_map().is_none());
+    }
+
+    #[test]
+    fn lazy_index_promotes_lazily_and_keeps_last_wins() {
+        let mut ids: Vec<NodeId> = (1..13).map(NodeId).collect();
+        ids[1] = NodeId(42);
+        ids[9] = NodeId(42);
+        let mut idx = LazyIdIndex::default();
+        assert_eq!(idx.get_id(&ids, 99, NodeId(42)), Some(9));
+        assert!(idx.as_map().is_none());
+        assert_eq!(idx.get_id(&ids, 99, NodeId(42)), Some(9));
+        assert!(idx.as_map().is_none());
+        assert_eq!(idx.get_id(&ids, 99, NodeId(42)), Some(9));
+        assert!(idx.as_map().is_some());
+        assert_eq!(idx.get_id(&ids, 99, NodeId(777)), None);
+
+        let first = std::ptr::from_ref(idx.get_or_build_ids(&ids));
+        let second = std::ptr::from_ref(idx.get_or_build_ids(&ids));
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn lazy_node_index_promotes_after_single_miss() {
+        let mut nodes: Vec<Node> = (1..13).map(bare_node).collect();
+        nodes[2].id = NodeId(55);
+        nodes[10].id = NodeId(55);
+        let mut idx = LazyIdIndex::default();
+        assert_eq!(idx.get_node(&nodes, 4, NodeId(5)), Some(4));
+        assert!(idx.as_map().is_none());
+        assert_eq!(idx.get_node(&nodes, 99, NodeId(55)), Some(10));
+        assert!(idx.as_map().is_none());
+        assert_eq!(idx.get_node(&nodes, 99, NodeId(55)), Some(10));
+        assert!(idx.as_map().is_some());
+        assert_eq!(idx.get_node(&nodes, 99, NodeId(888)), None);
+    }
 }

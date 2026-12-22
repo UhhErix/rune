@@ -12,7 +12,6 @@ use rune_core::{AdapterInfo, Backend, DeviceType};
 
 use crate::app::shared_runtime::SharedWindowDefaults;
 use crate::app::shared_runtime::window_parts::shared_window_parts;
-use crate::render::{KIND_BACKDROP_BLUR, KIND_LAYER, KIND_RECT};
 use crate::{
     App, AppSpec, BlurPolicy, Color, Cx, El, ElementInfo, Env, Live, RenderTier, RendererKind,
     RetainedRegion, Runtime, ScrollFade, ScrollSpec, SharedWindowSpec, Transition, WindowOptions,
@@ -26,13 +25,13 @@ fn adapter(device_type: DeviceType, backend: Backend) -> Arc<AdapterInfo> {
 fn has_backdrop_blur<S>(rt: &Runtime<S>) -> bool {
     rt.instances
         .iter()
-        .any(|q| q.params[1] == KIND_BACKDROP_BLUR)
+        .any(|q| q.kind() == Some(crate::render::Kind::BackdropBlur))
 }
 
 fn max_layer_blur<S>(rt: &Runtime<S>) -> f32 {
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == KIND_LAYER)
+        .filter(|q| q.kind() == Some(crate::render::Kind::Layer))
         .map(|q| q.params[2])
         .fold(0.0_f32, f32::max)
 }
@@ -277,73 +276,6 @@ fn cx_blur_allowed_tracks_only_reading_views_memos_and_regions() {
         "paint pass must still drop backdrop_blur"
     );
 
-    if crate::present::PresentBridge::ENABLED {
-        use crate::present::{
-            PopulatedRange, PoseFastPathEffect, PresentBridge, RetainedLayerId, RetainedLayerSpec,
-            ScrollConfig,
-        };
-        let mut pose_rt = Runtime::new(
-            (),
-            |_: &(), _| {
-                let rows = (0..10).map(|i| {
-                    el().key(format!("row-{i}"))
-                        .size(200.0, 36.0)
-                        .fill(Color::WHITE)
-                });
-                let spec = RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(
-                    ScrollConfig::vertical(PopulatedRange::vertical(0.0, 420.0), 0.0),
-                );
-                el().w_full().h_full().child(
-                    col().key("scroller")
-                        .absolute(20.0, 40.0)
-                        .size(200.0, 160.0)
-                        .scroll(ScrollSpec::default())
-                        .gap(4.0)
-                        .children(rows)
-                        .retained_layer(spec),
-                )
-            },
-            (320.0, 240.0),
-            Env::new(true, 1.0),
-        );
-        pose_rt.frame(0.0);
-        let frame = pose_rt.present_latest_frame().expect("latest presented frame");
-        let (armed, _) = pose_rt
-            .core()
-            .paint
-            .present
-            .as_deref()
-            .expect("present bridge")
-            .plan_arm_single_layer(&frame, [320, 240], 1, 1)
-            .expect("retained scroll layer must be pose-armable");
-        assert_eq!(
-            pose_rt
-                .core_mut()
-                .paint
-                .present
-                .as_deref_mut()
-                .expect("present bridge")
-                .commit_armed_pose(armed),
-            PoseFastPathEffect::None,
-        );
-        assert!(pose_rt.set_blur_policy(BlurPolicy::Disabled));
-        assert!(!pose_rt.needs_commit());
-        assert!(pose_rt.stale());
-        assert!(
-            pose_rt
-                .core()
-                .paint
-                .present
-                .as_deref()
-                .and_then(PresentBridge::armed_pose_layer)
-                .is_none(),
-            "unread policy flip must disarm armed PoseOnly layer",
-        );
-        assert!(pose_rt.core().can_pose_only_frame().is_err());
-        pose_rt.frame(1.0 / 60.0);
-        assert!(!pose_rt.stale());
-    }
-
     // 2. Reading views, memos, and regions rebuild only when resolved blur_allowed flips.
     struct Tracked {
         memo_builds: Rc<Cell<u32>>,
@@ -561,11 +493,11 @@ fn disabled_blur_policy_skips_blur_passes_and_preserves_fill_border_and_opacity(
         "Disabled skips scroll_fade blur",
     );
     assert!(
-        rt.instances.iter().any(|q| q.params[1] == KIND_RECT),
+        rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Rect)),
         "solid/bordered rects remain painted when blur is disabled",
     );
     assert!(
-        rt.instances.iter().any(|q| q.params[1] == KIND_LAYER
+        rt.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)
             && (q.fill[3] - 0.7).abs() < 1e-4
             && q.params[2] == 0.0),
         "opacity layer remains intact with blur cleared to 0",

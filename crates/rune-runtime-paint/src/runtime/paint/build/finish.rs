@@ -13,6 +13,27 @@ use super::*;
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct VideoClock;
 
+/// Resets `PaintState::in_paint_build` on unwind or early return so a panicked paint cannot trap
+/// subsequent caret-blink wakeups in the deferred slot.
+#[doc(hidden)] pub struct PaintBuildGuard(Option<std::rc::Rc<std::cell::Cell<bool>>>);
+
+impl PaintBuildGuard {
+    #[inline]
+    pub(super) fn enter(flag: &std::rc::Rc<std::cell::Cell<bool>>) -> Self {
+        flag.set(true);
+        Self(Some(std::rc::Rc::clone(flag)))
+    }
+    #[inline]
+    pub(super) fn none() -> Self { Self(None) }
+}
+
+impl Drop for PaintBuildGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() { flag.set(false); }
+    }
+}
+
 #[doc(hidden)] pub struct PaintFrameInit {
     #[doc(hidden)] pub video_clock: VideoClock,
     #[doc(hidden)] pub video_signature: u64,
@@ -28,6 +49,7 @@ use super::*;
     #[doc(hidden)] pub flying: bool,
     #[doc(hidden)] pub tree_order: bool,
     #[doc(hidden)] pub default_ring: Option<usize>,
+    #[doc(hidden)] pub build_guard: PaintBuildGuard,
     #[doc(hidden)] pub active_cache: Option<ActiveCache>,
 }
 
@@ -166,7 +188,12 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 );
             }
             if self.paint.spatial.has_open() {
-                self.tag_spatial_node_instances(i, first_instance, in_open_layer || !layers.is_empty() || in_cache || open_cache || own_turn.is_some() || turn_index != 0 || isolate || is_flight || raised);
+                if self.paint.spatial.active_rigid_sid().is_some() && (off_d_rest != [0.0; 2] || pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).in_scroll) {
+                    self.paint.spatial.mark_active_rigid_spilled();
+                    self.disable_keep_for_spatial_retry();
+                } else {
+                    self.tag_spatial_node_instances(i, first_instance, in_open_layer || !layers.is_empty() || in_cache || open_cache || own_turn.is_some() || turn_index != 0 || isolate || is_flight || raised);
+                }
             }
             if self.track_marks {
                 if mark != 0 && self.instances.len() > self.marks.len() {
@@ -205,7 +232,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             let pre_child_clip = clip;
             let child_round = border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             let outer_fade = (fade, fade_origin);
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let own_child_fade = if n.vis.clip.is_some()
                 || n.scroll.is_some()
                 || n.collapsing()
@@ -219,7 +246,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             } else {
                 [0.0f32; 4]
             };
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let (mut scale, mut anchor, mut anchor_to, mut dx, mut dy) = (sc, anchor, anchor_to, pinh.dx, pinh.dy);
             let snap_off = snap_disabled || (turn_index != 0 && !node_turn.is_some_and(|t| t.axis_aligned_scale));
             let mut next_rigid = pinh.rigid;
@@ -228,7 +255,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 _ => None,
             };
             let is_scroll_or_growth = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
-            let needs_cold_setup = origin_contain.is_some() || is_scroll_or_growth || self.tree.has_retained_layer || open_cache;
+            let needs_cold_setup = origin_contain.is_some() || is_scroll_or_growth || open_cache;
             if self.paint.spatial.has_open() && (!layers.is_empty() || ((spatial::has_nonzero_fade(fade) || spatial::has_nonzero_fade(own_child_fade)) && self.paint.spatial.has_soft_fade(self.paint.spatial.cur_sid()))) { self.spill_active_spatial(); }
             let pre_offset = (dx, dy, next_rigid);
             let mut next_cold_opt = if needs_cold_setup {
@@ -240,9 +267,10 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 None
             };
             let mut opened_spatial = self.paint.spatial.is_owner_of_top(i);
-            if self.paint.spatial.frame_enabled && (self.tree.nodes[i].scroll.is_some() || self.tree.nodes[i].scroll_axes.x()) {
-                opened_spatial |= self.try_open_scroll_spatial_scope(super::spatial_scope::SpatialScrollArgs {
-                    i, s, r, presented_bottom_pt: p.rect.edges()[3], sc, anchor, anchor_to, turn_index, snap_off,
+            if self.paint.spatial.frame_enabled && (self.tree.node(i).scroll.is_some() || self.tree.node(i).scroll_axes.x()) {
+                let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene.presented(self.tree.node(i).id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
+                let did_open = self.try_open_scroll_spatial_scope(super::spatial_scope::SpatialScrollArgs {
+                    i, s, r, presented_bottom_pt: vp_bot, sc, anchor, anchor_to, turn_index, snap_off,
                     has_own_turn: own_turn.is_some(), has_cover: cover.is_some(), has_origin_contain: origin_contain.is_some(),
                     in_cache, open_cache, skip_paint, is_flight, raised, loop_drawn, pinh, pcold_buf,
                     next_cold: next_cold_opt.as_mut(), layers: &*layers, pre_offset, dx: &mut dx, dy: &mut dy,
@@ -250,6 +278,8 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     fade_origin: &mut fade_origin, hit_fade: &mut hit_fade, hit_origin: &mut hit_origin,
                     rounded: &mut rounded, outer_fade,
                 });
+                if !did_open && self.paint.spatial.active_rigid_sid().is_some() { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); }
+                opened_spatial |= did_open;
             }
             let (mut cover_offset, mut outer, pc_fade, pc_fade_origin) = {
                 let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
@@ -263,13 +293,13 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     &mut dx, &mut dy, &mut cover_offset, &mut outer,
                 );
             }
-            if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, self.tree.nodes[i].key.as_deref(), pre_child_clip, clip, child_round, own_child_fade, skip_paint, effective_opacity, s); }
+            if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, self.tree.node(i).key.as_deref(), pre_child_clip, clip, child_round, own_child_fade, skip_paint, effective_opacity, s); }
             let full_clip = intersect(hit_clip, clip);
             inherit_fade(&mut hit_fade, &mut hit_origin, full_clip, fade_origin, fade);
             if node_turn.is_some() {
                 self.store_unturned_drawn_cold(i, n_nodes, r, s, direct_shape_turn.is_some(), full_clip);
             }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
             let pc_group_rect = pcold.group_rect;
             let pc_snap_parent_left_moving = pcold.snap_parent.is_some_and(|sp| sp.left_moving());
@@ -293,10 +323,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                             && nc.in_scroll == pcold.in_scroll
                     })
                     && pixel_snap::frames(&n.vis)
-                    && (self.tree.nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i))
-                        || self.scene.exiting().iter().any(|&eid| {
-                            self.tree.node_index.get(&eid).is_some_and(|&ci| self.tree.nodes[ci].parent() == Some(i))
-                        }))
+                    && tree_has_any_child(&self.tree, &self.scene, i, None)
             });
             let fast_cold_base = next_cold_opt.is_none() && cover.is_none() && pcold_buf.is_none() && pinh.cold == parent_cold;
             let keep_default_cold = fast_cold_base
@@ -378,7 +405,11 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 } else {
                     let mut nc = *pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
                     nc.snap_parent = None;
-                    let cleared_idx = self.paint.store_inh_cold(parent_cold, nc);
+                    let hint = match self.paint.cleared_snap_parent_cold {
+                        Some((_, prev_cleared)) if prev_cleared != 0 => prev_cleared,
+                        _ => parent_cold,
+                    };
+                    let cleared_idx = inh::store_inh_cold_in(&mut self.paint.inh_cold, hint, &nc, true);
                     self.paint.cleared_snap_parent_cold = Some((parent_cold, cleared_idx));
                     cleared_idx
                 };
@@ -492,15 +523,10 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                     || (scale_motion == ScaleMotion::Still
                         && !pos_gliding
                         && press_off_by == [0.0; 2]
-                        && !self.paint.pixel_snap.or_init().node_gliding(self.tree.nodes[i].id)
+                        && !self.paint.pixel_snap.or_init().node_gliding(self.tree.node(i).id)
                         && !pc_snap_parent_left_moving
                         && self.paint.pixel_snap.or_init().layer_settled(snap_layer));
-                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised && !opened_spatial && !(self.tree.nodes[i].vis_flags.hit() && self.paint.spatial.cur_sid_of(i) != 0), Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity, unclamped_r3, sc }));
-            }
-            if (!self.paint.keep.or_init().recording || self.paint.keep.or_init().in_lifted)
-                && self.tree.has_retained_layer
-            {
-                self.record_retained_chrome_span_cold(i, first_instance, layers);
+                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised && !opened_spatial && !(self.tree.node(i).vis_flags.hit() && self.paint.spatial.cur_sid_of(i) != 0), Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity, unclamped_r3, sc }));
             }
     }
 
@@ -514,12 +540,12 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
     ) -> (f32, bool, Option<crate::color_matrix::ColorMatrix>) {
         let eff_brightness = self.node_eff_brightness(i, pcold.brightness);
         let smart_invert_exempt = if self.host.system_invert_colors {
-            self.tree.nodes[i].vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
+            self.tree.node(i).vis.cold.get().and_then(|c| c.ignores_invert_colors).unwrap_or(pcold.smart_invert_exempt)
         } else {
             false
         };
         let eff_color_matrix = {
-            let resolved = self.tree.nodes[i].vis.resolve_color_matrix(pcold.color_matrix);
+            let resolved = self.tree.node(i).vis.resolve_color_matrix(pcold.color_matrix);
             if smart_invert_exempt != pcold.smart_invert_exempt {
                 let inv = crate::color_matrix::ColorMatrix::invert(1.0);
                 match resolved {
@@ -540,7 +566,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
     /// `press_brightness`) multiplied onto `inherited` and clamped `>= 0.0`.
     #[inline]
     fn node_eff_brightness(&self, i: usize, inherited: f32) -> f32 {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let has_tracks = self.scene.store().track_len() > 0;
         let mut own_b = if has_tracks {
             self.scene.get(n.id, P_BRIGHTNESS).unwrap_or(n.vis.brightness)

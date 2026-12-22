@@ -738,15 +738,22 @@ pub(crate) fn srgb_encode_straight(v: f32) -> u8 {
     SRGB.encode(v, 255)
 }
 
+/// Borrows the precomputed sRGB transfer LUTs once for batched per-pixel encoding.
+#[cfg(any(test, feature = "icc", all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+#[inline(always)]
+pub(crate) fn srgb_table() -> &'static srgb::Srgb {
+    &SRGB
+}
+
 /// Encodes a linear-light sample in `[0.0, 1.0]` to its nearest sRGB byte using the precomputed
 /// transfer LUT, clamping finite values and mapping non-finite (`NaN`/`±Inf`) samples to `0`.
-#[cfg(any(test, feature = "icc", all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
+#[cfg(any(test, feature = "icc"))]
 #[inline]
 pub(crate) fn srgb_encode_linear(v: f32) -> u8 {
     if !v.is_finite() {
         return 0;
     }
-    SRGB.encode(v.clamp(0.0, 1.0), 255)
+    srgb_table().encode_linear_clamped(v)
 }
 
 #[cfg(test)]

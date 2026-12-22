@@ -3,16 +3,21 @@
 
 use std::collections::BTreeMap;
 
-use wasmparser::{KnownCustom, Name, Operator, Parser, Payload, Validator};
+use wasmparser::{
+    ElementItems, ElementKind, ExternalKind, KnownCustom, Name, Operator, Parser, Payload,
+    Validator, WasmFeatures,
+};
 
-use crate::split::abi::SPLIT_POINTS_SECTION;
+use crate::split::abi::{MAIN_IMPORT_MODULE, SPLIT_POINTS_SECTION};
 use crate::split::graph::{Owner, build_split_plan};
-use crate::split::names::TRAMPOLINE_NAME_PREFIX;
+use crate::split::plan::PlannedElemTarget;
+use crate::split::names::{TRAMPOLINE_NAME_PREFIX, WRAPPER_NAME_PREFIX};
+use crate::split::bridge::encode_ranked_export_name;
 use crate::split::patch::{
     encode_sleb128_i32_padded5, encode_uleb128_u32_padded5, write_custom_section, write_section,
     write_sleb128_i64, write_str, write_uleb128_u32,
 };
-use crate::split::reloc::parse_wasm_module;
+use crate::split::reloc::{ParsedElemItem, parse_wasm_module};
 use crate::split::split_wasm_bytes;
 
 fn push_body(
@@ -418,4 +423,553 @@ fn pre_opt_emits_remapped_name_section_with_trampoline_prefix_and_fallback_and_n
     assert!(alpha_names.values().any(|n| n == "split_alpha"));
     assert!(alpha_names.values().any(|n| n == "chunk_poll"));
     assert!(alpha_names.values().any(|n| n == "chunk_poll_helper"));
+}
+
+#[derive(Default)]
+struct CompactModule {
+    exports: BTreeMap<String, (ExternalKind, u32)>,
+    imports: Vec<(String, String)>,
+    global_init_gets: Vec<Vec<u32>>,
+    code_global_gets: Vec<Vec<u32>>,
+    func_names: BTreeMap<u32, String>,
+    global_names: BTreeMap<u32, String>,
+}
+
+fn inspect_compact(bytes: &[u8]) -> CompactModule {
+    Validator::new().validate_all(bytes).expect("valid wasm");
+    let mut out = CompactModule::default();
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.expect("parse wasm") {
+            Payload::ImportSection(r) => {
+                for imp in r {
+                    let imp = imp.expect("imp");
+                    out.imports.push((imp.module.to_string(), imp.name.to_string()));
+                }
+            }
+            Payload::GlobalSection(r) => {
+                for g in r {
+                    let g = g.expect("global");
+                    let gets = g.init_expr.get_operators_reader().into_iter().filter_map(|op| {
+                        match op.expect("op") {
+                            Operator::GlobalGet { global_index } => Some(global_index),
+                            _ => None,
+                        }
+                    }).collect();
+                    out.global_init_gets.push(gets);
+                }
+            }
+            Payload::ExportSection(r) => {
+                for exp in r {
+                    let exp = exp.expect("exp");
+                    out.exports.insert(exp.name.to_string(), (exp.kind, exp.index));
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let gets = body.get_operators_reader().expect("ops").into_iter().filter_map(|op| {
+                    match op.expect("op") {
+                        Operator::GlobalGet { global_index } => Some(global_index),
+                        _ => None,
+                    }
+                }).collect();
+                out.code_global_gets.push(gets);
+            }
+            Payload::CustomSection(c) => {
+                if let KnownCustom::Name(reader) = c.as_known() {
+                    for sub in reader {
+                        match sub.expect("name sub") {
+                            Name::Function(map) => for n in map {
+                                let n = n.expect("fn name");
+                                out.func_names.insert(n.index, n.name.to_string());
+                            },
+                            Name::Global(map) => for n in map {
+                                let n = n.expect("global name");
+                                out.global_names.insert(n.index, n.name.to_string());
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn push_linking_symtab(wasm: &mut Vec<u8>, symtab: &[u8]) {
+    let mut linking = Vec::new();
+    write_uleb128_u32(2, &mut linking);
+    linking.push(8);
+    write_uleb128_u32(symtab.len() as u32, &mut linking);
+    linking.extend_from_slice(symtab);
+    write_custom_section("linking", &linking, wasm);
+}
+
+fn push_func_sym(symtab: &mut Vec<u8>, flags: u32, idx: u32, name: Option<&str>) {
+    symtab.push(0);
+    write_uleb128_u32(flags, symtab);
+    write_uleb128_u32(idx, symtab);
+    if let Some(n) = name {
+        write_str(n, symtab);
+    }
+}
+
+#[test]
+fn compact_host_and_generic_wrappers_are_index_invariant_and_avoid_collisions() {
+    let host_name = encode_ranked_export_name("_h", 0);
+    let gen_name = encode_ranked_export_name("_w", 0);
+    let tbl_gen_name = encode_ranked_export_name("_w", 1);
+    assert_eq!((host_name.as_str(), gen_name.as_str(), tbl_gen_name.as_str()), ("_h0", "_w0", "_w1"));
+    for (prefix, name) in [("_h", &host_name), ("_w", &gen_name), ("_w", &tbl_gen_name)] {
+        assert!(name.len() == 3 && name.starts_with(prefix), "{name}");
+        assert!(name.as_bytes()[2..].iter().all(u8::is_ascii_alphanumeric), "{name}");
+    }
+
+    let build = |prepend_unrelated: bool, collide: bool| -> Vec<u8> {
+        let shift = u32::from(prepend_unrelated);
+        let (imp_desc, imp_ping) = (shift, shift + 1);
+        let (entry, alpha, gen_shim, tbl_shim) = (shift + 2, shift + 3, shift + 4, shift + 5);
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        // ord 0: ty 0 = () -> (), ty 1 = (i32) -> i32
+        write_section(1, &[0x02, 0x60, 0x00, 0x00, 0x60, 0x01, 0x7F, 0x01, 0x7F], &mut wasm);
+        let mut imp = vec![2 + shift as u8];
+        if prepend_unrelated {
+            write_str("env", &mut imp);
+            write_str("aaa_extra", &mut imp);
+            imp.extend_from_slice(&[0x00, 0x00]);
+        }
+        write_str("__wbindgen_placeholder__", &mut imp);
+        write_str("__wbindgen_describe_generic_import", &mut imp);
+        imp.extend_from_slice(&[0x00, 0x01]);
+        write_str("env", &mut imp);
+        write_str("ping", &mut imp);
+        imp.extend_from_slice(&[0x00, 0x00]);
+        write_section(2, &imp, &mut wasm); // ord 1
+        write_section(3, &[0x04, 0x00, 0x00, 0x01, 0x01], &mut wasm); // ord 2
+        write_section(4, &[0x01, 0x70, 0x00, 0x04], &mut wasm); // ord 3
+        let mut exp = vec![1 + if collide { 2 } else { 0 }];
+        write_str("main_entry", &mut exp);
+        exp.extend_from_slice(&[0x00, entry as u8]);
+        if collide {
+            for name in [&host_name, &gen_name] {
+                write_str(name, &mut exp);
+                exp.extend_from_slice(&[0x00, entry as u8]);
+            }
+        }
+        write_section(7, &exp, &mut wasm); // ord 4
+        write_section(9, &[0x01, 0x00, 0x41, 0x01, 0x0B, 0x01, tbl_shim as u8], &mut wasm); // ord 5
+        let (mut code, mut relocs) = (vec![0x04], Vec::new());
+        {
+            let mut b = vec![0x00];
+            if prepend_unrelated {
+                b.extend_from_slice(&[0x10, 0x00]);
+            }
+            b.push(0x10);
+            let o_a = b.len();
+            b.extend_from_slice(&encode_uleb128_u32_padded5(alpha));
+            b.push(0x41);
+            let o_t = b.len();
+            b.extend_from_slice(&encode_sleb128_i32_padded5(1));
+            b.extend_from_slice(&[0x1A, 0x0B]);
+            push_body(&mut code, &mut relocs, &b, &[(0, o_a, alpha, None), (1, o_t, tbl_shim, None)]);
+        }
+        {
+            let mut b = vec![0x00, 0x10];
+            let o_p = b.len();
+            b.extend_from_slice(&encode_uleb128_u32_padded5(imp_ping));
+            b.extend_from_slice(&[0x41, 0x01, 0x10]);
+            let o_g = b.len();
+            b.extend_from_slice(&encode_uleb128_u32_padded5(gen_shim));
+            b.extend_from_slice(&[0x1A, 0x0B]);
+            push_body(&mut code, &mut relocs, &b, &[(0, o_p, imp_ping, None), (0, o_g, gen_shim, None)]);
+        }
+        for _ in 0..2 {
+            let mut b = vec![0x00, 0x20, 0x00, 0x10];
+            let o_d = b.len();
+            b.extend_from_slice(&encode_uleb128_u32_padded5(imp_desc));
+            b.push(0x0B);
+            push_body(&mut code, &mut relocs, &b, &[(0, o_d, imp_desc, None)]);
+        }
+        write_section(10, &code, &mut wasm); // ord 6
+        let mut symtab = vec![6 + shift as u8];
+        if prepend_unrelated {
+            push_func_sym(&mut symtab, 0x10 | 0x40, 0, Some("aaa_extra"));
+        }
+        push_func_sym(&mut symtab, 0x10 | 0x40, imp_desc, Some("__wbindgen_describe_generic_import"));
+        push_func_sym(&mut symtab, 0x10 | 0x40, imp_ping, Some("ping"));
+        for (idx, name) in [(entry, "main_entry"), (alpha, "split_alpha"), (gen_shim, "my_gen_shim"), (tbl_shim, "tbl_only_shim")] {
+            push_func_sym(&mut symtab, 0, idx, Some(name));
+        }
+        push_linking_symtab(&mut wasm, &symtab);
+        write_custom_section("reloc.CODE", &encode_reloc_section(6, &relocs), &mut wasm);
+        write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut wasm);
+        wasm
+    };
+
+    let out0 = split_wasm_bytes(&build(false, false), true).expect("split baseline");
+    let out1 = split_wasm_bytes(&build(true, false), true).expect("split shifted");
+    let main0 = inspect_compact(&out0.files["main.wasm"]);
+    let main1 = inspect_compact(&out1.files["main.wasm"]);
+    assert!(main0.exports.contains_key(&host_name) && main0.exports.contains_key(&gen_name));
+    assert!(main1.exports.contains_key(&host_name) && main1.exports.contains_key(&gen_name));
+    assert!(!main0.exports.keys().any(|k| k.starts_with("__rune_host_") || k.starts_with("__rune_gen_")));
+    for expected in [&host_name, &gen_name, &tbl_gen_name] {
+        let wrap = format!("{WRAPPER_NAME_PREFIX}{expected}");
+        assert!(main0.func_names.values().any(|n| n == &wrap), "missing wrapper name {wrap}");
+    }
+    assert!(!main0.func_names.values().any(|n| n.contains("__rune_host_") || n.contains("__rune_gen_")));
+    assert_eq!(out0.manifest.chunks[0].file, out1.manifest.chunks[0].file, "unchanged chunk hash must stay stable");
+    assert_eq!(out0.files[&out0.manifest.chunks[0].file], out1.files[&out1.manifest.chunks[0].file]);
+    let alpha0 = inspect_compact(&out0.files[&out0.manifest.chunks[0].file]);
+    assert!(alpha0.imports.contains(&(MAIN_IMPORT_MODULE.into(), host_name.clone())));
+    assert!(alpha0.imports.contains(&(MAIN_IMPORT_MODULE.into(), gen_name.clone())));
+
+    let out_c = split_wasm_bytes(&build(false, true), false).expect("split collided");
+    let alpha_c = inspect_compact(&out_c.files[&out_c.manifest.chunks[0].file]);
+    assert!(alpha_c.imports.contains(&(MAIN_IMPORT_MODULE.into(), format!("{host_name}_1"))));
+    assert!(alpha_c.imports.contains(&(MAIN_IMPORT_MODULE.into(), format!("{gen_name}_1"))));
+}
+
+#[test]
+fn prunes_unreferenced_split_guard_globals_and_remaps_kept_indices() {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x01, 0x60, 0x00, 0x01, 0x7F], &mut wasm); // ord 0: () -> i32
+    let mut imp = vec![0x01];
+    write_str("env", &mut imp);
+    write_str("imp_g", &mut imp);
+    imp.extend_from_slice(&[0x03, 0x7F, 0x00]); // global 0: imported imm i32
+    write_section(2, &imp, &mut wasm); // ord 1
+    write_section(3, &[0x02, 0x00, 0x00], &mut wasm); // ord 2: main_entry(0), split_alpha(1)
+    write_section(4, &[0x01, 0x70, 0x00, 0x02], &mut wasm); // ord 3
+    // Defined globals 1..=7 (all constants < 64 for 1-byte unsigned SLEB128).
+    let globs = [
+        0x07,
+        0x7F, 0x00, 0x41, 11, 0x0B, // 1: dead guard -> pruned
+        0x7F, 0x00, 0x41, 22, 0x0B, // 2: guard read by main_entry -> kept (out 1)
+        0x7F, 0x00, 0x41, 33, 0x0B, // 3: guard read by global 4 init -> kept (out 2)
+        0x7F, 0x00, 0x23, 0x03, 0x0B, // 4: real_g = global.get 3 -> kept (out 3, init get 2)
+        0x7F, 0x01, 0x41, 55, 0x0B, // 5: after_g (relocated) -> kept (out 4)
+        0x7F, 0x00, 0x41, 60, 0x0B, // 6: dead guard -> pruned
+        0x7F, 0x00, 0x41, 61, 0x0B, // 7: guard read by split_alpha -> kept (out 5)
+    ];
+    write_section(6, &globs, &mut wasm); // ord 4
+    let mut exp = vec![0x08];
+    write_str("main_entry", &mut exp);
+    exp.extend_from_slice(&[0x00, 0x00]);
+    for (name, idx) in [
+        ("__rune_split_guard_dead_a", 1u8),
+        ("__rune_split_guard_live", 2),
+        ("__rune_split_guard_chain", 3),
+        ("real_g", 4),
+        ("after_g", 5),
+        ("__rune_split_guard_dead_b", 6),
+        ("__rune_split_guard_chunk", 7),
+    ] {
+        write_str(name, &mut exp);
+        exp.extend_from_slice(&[0x03, idx]);
+    }
+    write_section(7, &exp, &mut wasm); // ord 5
+    let (mut code, mut relocs) = (vec![0x02], Vec::new());
+    {
+        let mut b = vec![0x00, 0x23, 0x02, 0x23];
+        let g5_off = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(5));
+        b.extend_from_slice(&[0x6A, 0x10]);
+        let call_off = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(1));
+        b.extend_from_slice(&[0x6A, 0x0B]);
+        push_body(&mut code, &mut relocs, &b, &[(7, g5_off, 2, None), (0, call_off, 1, None)]);
+    }
+    push_body(&mut code, &mut relocs, &[0x00, 0x23, 0x07, 0x0B], &[]);
+    write_section(10, &code, &mut wasm); // ord 6
+    let mut symtab = vec![0x03];
+    push_func_sym(&mut symtab, 0, 0, Some("main_entry"));
+    push_func_sym(&mut symtab, 0, 1, Some("split_alpha"));
+    symtab.push(2); // SYMTAB_GLOBAL
+    write_uleb128_u32(0, &mut symtab);
+    write_uleb128_u32(5, &mut symtab);
+    write_str("after_g", &mut symtab);
+    push_linking_symtab(&mut wasm, &symtab);
+    write_custom_section("reloc.CODE", &encode_reloc_section(6, &relocs), &mut wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut wasm);
+
+    let plan = build_split_plan(&parse_wasm_module(&wasm).expect("parse")).expect("plan");
+    assert_eq!(plan.main.defined_globals, vec![2, 3, 4, 5, 7]);
+    let out = split_wasm_bytes(&wasm, true).expect("split guards");
+    let main = inspect_compact(&out.files["main.wasm"]);
+    assert_eq!(main.global_init_gets.len(), 5);
+    assert_eq!(main.global_init_gets[2], vec![2]);
+    assert_eq!(main.exports.get("real_g"), Some(&(ExternalKind::Global, 3)));
+    assert_eq!(main.exports.get("after_g"), Some(&(ExternalKind::Global, 4)));
+    let chunk_g = encode_ranked_export_name("_g", 0);
+    assert_eq!(main.exports.get(&chunk_g), Some(&(ExternalKind::Global, 5)));
+    assert!(!main.exports.keys().any(|k| k.starts_with("__rune_split_guard_")));
+    assert_eq!(main.code_global_gets[0], vec![1, 4]);
+    assert_eq!(main.global_names.get(&3).map(String::as_str), Some("real_g"));
+    assert_eq!(main.global_names.get(&4).map(String::as_str), Some("after_g"));
+    assert!(!main.global_names.values().any(|n| n.starts_with("__rune_split_guard_dead")));
+    let alpha = inspect_compact(&out.files[&out.manifest.chunks[0].file]);
+    assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), chunk_g)));
+}
+
+#[test]
+fn dynamic_data_offset_pins_preceding_guard_globals_and_prunes_trailing() {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut wasm); // ord 0: () -> ()
+    let mut imp = vec![0x01];
+    write_str("env", &mut imp);
+    write_str("base", &mut imp);
+    imp.extend_from_slice(&[0x03, 0x7F, 0x00]); // global 0: imported imm i32
+    write_section(2, &imp, &mut wasm); // ord 1
+    write_section(3, &[0x02, 0x00, 0x00], &mut wasm); // ord 2
+    write_section(4, &[0x01, 0x70, 0x00, 0x02], &mut wasm); // ord 3
+    write_section(5, &[0x01, 0x00, 0x01], &mut wasm); // ord 4
+    let globs = [
+        0x03,
+        0x7F, 0x00, 0x41, 11, 0x0B, // 1: dead guard before dynamic ref -> pinned
+        0x7F, 0x00, 0x23, 0x00, 0x0B, // 2: dyn_off = global.get 0 (non-const) -> kept at 2
+        0x7F, 0x00, 0x41, 33, 0x0B, // 3: dead guard after dynamic ref -> pruned
+    ];
+    write_section(6, &globs, &mut wasm); // ord 5
+    let mut exp = vec![0x04];
+    write_str("main_entry", &mut exp);
+    exp.extend_from_slice(&[0x00, 0x00]);
+    for (name, idx) in [("__rune_split_guard_before", 1u8), ("dyn_off", 2), ("__rune_split_guard_after", 3)] {
+        write_str(name, &mut exp);
+        exp.extend_from_slice(&[0x03, idx]);
+    }
+    write_section(7, &exp, &mut wasm); // ord 6
+    let (mut code, mut relocs) = (vec![0x02], Vec::new());
+    let mut b = vec![0x00, 0x10];
+    let o = b.len();
+    b.extend_from_slice(&encode_uleb128_u32_padded5(1));
+    b.push(0x0B);
+    push_body(&mut code, &mut relocs, &b, &[(0, o, 1, None)]);
+    push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]);
+    write_section(10, &code, &mut wasm); // ord 7
+    write_section(11, &[0x01, 0x00, 0x23, 0x02, 0x0B, 0x01, 0x42], &mut wasm); // ord 8
+    let mut symtab = vec![0x02];
+    push_func_sym(&mut symtab, 0, 0, Some("main_entry"));
+    push_func_sym(&mut symtab, 0, 1, Some("split_alpha"));
+    push_linking_symtab(&mut wasm, &symtab);
+    write_custom_section("reloc.CODE", &encode_reloc_section(7, &relocs), &mut wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut wasm);
+
+    let plan = build_split_plan(&parse_wasm_module(&wasm).expect("parse")).expect("plan");
+    assert_eq!(plan.main.defined_globals, vec![1, 2]);
+    let out = split_wasm_bytes(&wasm, false).expect("split dynamic");
+    let main = inspect_compact(&out.files["main.wasm"]);
+    assert_eq!(main.global_init_gets.len(), 2);
+    assert_eq!(main.exports.get("dyn_off"), Some(&(ExternalKind::Global, 2)));
+}
+fn push_data_sym(symtab: &mut Vec<u8>, name: &str, seg: u32, off: u32, size: u32) {
+    symtab.push(1);
+    write_uleb128_u32(0, symtab);
+    write_str(name, symtab);
+    write_uleb128_u32(seg, symtab);
+    write_uleb128_u32(off, symtab);
+    write_uleb128_u32(size, symtab);
+}
+
+#[test]
+fn orphan_active_data_closes_relocs_and_registers_main_host_and_trampoline() {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x01, 0x60, 0x00, 0x01, 0x7F], &mut wasm); // ord 0: () -> i32
+    let mut imp = vec![0x01];
+    write_str("env", &mut imp);
+    write_str("orphan_host", &mut imp);
+    imp.extend_from_slice(&[0x00, 0x00]); // func 0
+    write_section(2, &imp, &mut wasm); // ord 1
+    write_section(3, &[0x05, 0x00, 0x00, 0x00, 0x00, 0x00], &mut wasm); // ord 2: 1..=5
+    write_section(4, &[0x01, 0x70, 0x00, 0x02], &mut wasm); // ord 3: table 0
+    write_section(5, &[0x01, 0x00, 0x01], &mut wasm); // ord 4: memory 0
+    let mut exp = vec![0x01];
+    write_str("main_entry", &mut exp);
+    exp.extend_from_slice(&[0x00, 0x01]);
+    write_section(7, &exp, &mut wasm); // ord 5
+    write_section(9, &[0x01, 0x00, 0x41, 0x01, 0x0B, 0x01, 0x04], &mut wasm); // ord 6: slot 1 -> chunk_cb
+
+    let (mut code, mut crelocs) = (vec![0x05], Vec::new());
+    push_body(&mut code, &mut crelocs, &[0x00, 0x41, 0x01, 0x0B], &[]); // 1: main_entry (no split call)
+    {
+        // 2: split_alpha -> call chunk_fn(3), call chunk_stay(5), load chunk_data(6), ref chunk_cb(4)
+        let mut b = vec![0x00, 0x10];
+        let o3 = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(3));
+        b.push(0x10);
+        let o5 = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(5));
+        b.extend_from_slice(&[0x6A, 0x41]);
+        let od = b.len();
+        b.extend_from_slice(&encode_sleb128_i32_padded5(2048));
+        b.extend_from_slice(&[0x28, 0x02, 0x00, 0x6A, 0x41]);
+        let ot = b.len();
+        b.extend_from_slice(&encode_sleb128_i32_padded5(1));
+        b.extend_from_slice(&[0x6A, 0x0B]);
+        push_body(&mut code, &mut crelocs, &b, &[(0, o3, 3, None), (0, o5, 5, None), (4, od, 6, Some(0)), (1, ot, 4, None)]);
+    }
+    push_body(&mut code, &mut crelocs, &[0x00, 0x41, 0x0B, 0x0B], &[]); // 3: chunk_fn
+    for (addr, sym) in [(3072i32, 7u32), (4096, 8)] {
+        let mut b = vec![0x00, 0x41];
+        let o = b.len();
+        b.extend_from_slice(&encode_sleb128_i32_padded5(addr));
+        b.extend_from_slice(&[0x28, 0x02, 0x00, 0x0B]);
+        push_body(&mut code, &mut crelocs, &b, &[(4, o, sym, Some(0))]); // 4: chunk_cb, 5: chunk_stay
+    }
+    write_section(10, &code, &mut wasm); // ord 7
+
+    let mut data = vec![0x04, 0x00, 0x41];
+    write_sleb128_i64(1024, &mut data);
+    data.push(0x0B);
+    write_uleb128_u32(24, &mut data);
+    let s0 = data.len() as u32;
+    data.extend_from_slice(&[0xAA; 24]);
+    for (off, val) in [(2048i64, 11u32), (3072, 22), (4096, 33)] {
+        data.extend_from_slice(&[0x00, 0x41]);
+        write_sleb128_i64(off, &mut data);
+        data.extend_from_slice(&[0x0B, 0x04]);
+        data.extend_from_slice(&val.to_le_bytes());
+    }
+    write_section(11, &data, &mut wasm); // ord 8
+    let drelocs = [
+        (26u8, s0, 3, None), (26, s0 + 4, 0, None), (26, s0 + 8, 2, None),
+        (8, s0 + 12, 3, Some(0)), (2, s0 + 16, 4, None), (5, s0 + 20, 6, Some(0)),
+    ];
+    let mut symtab = vec![9];
+    push_func_sym(&mut symtab, 0x10 | 0x40, 0, Some("orphan_host"));
+    for (idx, name) in [(1, "main_entry"), (2, "split_alpha"), (3, "chunk_fn"), (4, "chunk_cb"), (5, "chunk_stay")] {
+        push_func_sym(&mut symtab, 0, idx, Some(name));
+    }
+    push_data_sym(&mut symtab, "chunk_data", 1, 0, 4);
+    push_data_sym(&mut symtab, "chain_data", 2, 0, 4);
+    push_data_sym(&mut symtab, "stay_data", 3, 0, 4);
+    push_linking_symtab(&mut wasm, &symtab);
+    write_custom_section("reloc.CODE", &encode_reloc_section(7, &crelocs), &mut wasm);
+    write_custom_section("reloc.DATA", &encode_reloc_section(8, &drelocs), &mut wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut wasm);
+    Validator::new().validate_all(&wasm).expect("valid orphan fixture");
+
+    let plan = build_split_plan(&parse_wasm_module(&wasm).expect("parse")).expect("plan");
+    assert!(plan.main.defined_funcs.contains(&3) && plan.main.defined_funcs.contains(&4));
+    assert!(!plan.main.defined_funcs.contains(&2) && !plan.main.defined_funcs.contains(&5));
+    assert_eq!(plan.main.data_segments, vec![0, 1, 2]);
+    assert!(plan.main.imported_funcs.iter().any(|i| i.input_func_idx == 0));
+    assert!(plan.main.trampolines.iter().any(|&(f, _)| f == 2));
+    assert!(plan.chunks[0].defined_funcs.contains(&2) && plan.chunks[0].defined_funcs.contains(&5));
+    assert!(!plan.chunks[0].defined_funcs.contains(&3) && !plan.chunks[0].defined_funcs.contains(&4));
+    assert_eq!(plan.chunks[0].data_segments, vec![3]);
+    let bridge = plan.chunks[0].imported_funcs.iter().find(|i| i.input_func_idx == 3).expect("chunk_fn bridge");
+    assert_eq!(bridge.module, MAIN_IMPORT_MODULE);
+
+    let out = split_wasm_bytes(&wasm, true).expect("split orphan fixture");
+    let main = inspect_compact(&out.files["main.wasm"]);
+    let alpha = inspect_compact(&out.files[&out.manifest.chunks[0].file]);
+    assert!(main.imports.contains(&("env".into(), "orphan_host".into())));
+    assert!(alpha.imports.contains(&(MAIN_IMPORT_MODULE.into(), bridge.name.clone())));
+    let find_fn = |want: &str| *main.func_names.iter().find(|(_, n)| n.as_str() == want).expect(want).0;
+    let (chunk_fn_out, tramp_out) = (find_fn("chunk_fn"), find_fn(&format!("{TRAMPOLINE_NAME_PREFIX}split_alpha")));
+    let (mut code_start, mut def_idx, mut chunk_fn_off, mut seg0) = (0usize, 0u32, 0u32, Vec::new());
+    for payload in Parser::new(0).parse_all(&out.files["main.wasm"]) {
+        match payload.expect("parse main") {
+            Payload::CodeSectionStart { range, .. } => code_start = range.start,
+            Payload::CodeSectionEntry(body) => {
+                if 1 + def_idx == chunk_fn_out { chunk_fn_off = (body.range().start - code_start) as u32; }
+                def_idx += 1;
+            }
+            Payload::DataSection(r) => seg0 = r.into_iter().next().unwrap().unwrap().data.to_vec(),
+            _ => {}
+        }
+    }
+    let word = |o: usize| u32::from_le_bytes(seg0[o..o + 4].try_into().unwrap());
+    assert_eq!((word(0), word(4), word(8), word(12), word(16), word(20)), (chunk_fn_out, 0, tramp_out, chunk_fn_off, 1, 2048));
+    assert!(chunk_fn_off > 0);
+}
+
+#[test]
+fn element_expressions_preserve_slots_clear_overwrites_and_advance_dispatch_base() {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x01, 0x60, 0x00, 0x01, 0x7F], &mut wasm); // ord 0: () -> i32
+    let mut imp = vec![0x01];
+    write_str("env", &mut imp);
+    write_str("imp_fn", &mut imp);
+    imp.extend_from_slice(&[0x03, 0x70, 0x00]); // global 0: imported imm funcref
+    write_section(2, &imp, &mut wasm); // ord 1
+    write_section(3, &[0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], &mut wasm); // ord 2: 0..=5
+    write_section(4, &[0x01, 0x70, 0x00, 0x01], &mut wasm); // ord 3: initial 1 (< max_end 7)
+    write_section(6, &[0x02, 0x70, 0x00, 0xD2, 0x04, 0x0B, 0x70, 0x00, 0x23, 0x01, 0x0B], &mut wasm); // ord 4: g1=ref 4, g2=get 1
+    let mut exp = vec![0x01];
+    write_str("main_entry", &mut exp);
+    exp.extend_from_slice(&[0x00, 0x00]);
+    write_section(7, &exp, &mut wasm); // ord 5
+    // Seg 0 @ slot 1: [ref.null, global.get 2, global.get 0, ref.func 2, ref.func 3, ref.func 5]
+    // Seg 1 @ slot 6: [ref.null] (clears cleared_cb while leaving max_end = 7)
+    let elem = [
+        0x02,
+        0x04, 0x41, 0x01, 0x0B, 0x06,
+        0xD0, 0x70, 0x0B, 0x23, 0x02, 0x0B, 0x23, 0x00, 0x0B,
+        0xD2, 0x02, 0x0B, 0xD2, 0x03, 0x0B, 0xD2, 0x05, 0x0B,
+        0x04, 0x41, 0x06, 0x0B, 0x01, 0xD0, 0x70, 0x0B,
+    ];
+    write_section(9, &elem, &mut wasm); // ord 6
+    let (mut code, mut relocs) = (vec![0x06], Vec::new());
+    for sym in [3u32, 2] {
+        let mut b = vec![0x00, 0x41];
+        let o = b.len();
+        b.extend_from_slice(&encode_sleb128_i32_padded5(0));
+        b.push(0x0B);
+        push_body(&mut code, &mut relocs, &b, &[(1, o, sym, None)]); // 0: main_entry, 1: split_alpha
+    }
+    for v in 20u8..24 { push_body(&mut code, &mut relocs, &[0x00, 0x41, v, 0x0B], &[]); }
+    write_section(10, &code, &mut wasm); // ord 7
+    let mut symtab = vec![6];
+    for (i, n) in [(0, "main_entry"), (1, "split_alpha"), (2, "chunk_cb"), (3, "main_cb"), (4, "glob_cb"), (5, "cleared_cb")] {
+        push_func_sym(&mut symtab, 0, i, Some(n));
+    }
+    push_linking_symtab(&mut wasm, &symtab);
+    write_custom_section("reloc.CODE", &encode_reloc_section(7, &relocs), &mut wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut wasm);
+    Validator::new_with_features(WasmFeatures::all()).validate_all(&wasm).expect("valid elem-expr fixture");
+
+    let parsed = parse_wasm_module(&wasm).expect("parse elem-expr");
+    use ParsedElemItem::{Func, Null, Other};
+    assert_eq!(parsed.elements[0].funcs, vec![Null, Func(4), Other, Func(2), Func(3), Func(5)]);
+    assert_eq!(parsed.elements[1].funcs, vec![Null]);
+    let plan = build_split_plan(&parsed).expect("plan elem-expr");
+    assert_eq!(plan.main.active_elements, vec![(2, PlannedElemTarget::Func(4)), (5, PlannedElemTarget::Func(3))]);
+    assert_eq!(plan.dispatch_slots[&1], 7);
+    assert!(!plan.main.defined_funcs.contains(&5));
+    assert_eq!(plan.chunks[0].active_elements, vec![(4, PlannedElemTarget::Func(2)), (7, PlannedElemTarget::Func(1))]);
+
+    let out = split_wasm_bytes(&wasm, false).expect("split elem-expr");
+    let read_slots_and_export_i32 = |bytes: &[u8], export_name: &str| {
+        Validator::new().validate_all(bytes).expect("valid emitted wasm");
+        let (mut slots, mut target, mut def_idx, mut val) = (Vec::new(), None, 0u32, None);
+        for p in Parser::new(0).parse_all(bytes) {
+            match p.expect("parse") {
+                Payload::ExportSection(r) => for e in r {
+                    let e = e.expect("exp");
+                    if e.kind == ExternalKind::Func && e.name == export_name { target = Some(e.index); }
+                },
+                Payload::ElementSection(r) => for e in r {
+                    let e = e.expect("elem");
+                    if let (ElementKind::Active { offset_expr, .. }, ElementItems::Functions(fs)) = (e.kind, e.items) {
+                        let base = match offset_expr.get_operators_reader().read().unwrap() { Operator::I32Const { value } => value as u32, _ => unreachable!() };
+                        for (i, _) in fs.into_iter().enumerate() { slots.push(base + i as u32); }
+                    }
+                },
+                Payload::CodeSectionEntry(body) => {
+                    if target == Some(def_idx) {
+                        for op in body.get_operators_reader().unwrap() {
+                            if let Operator::I32Const { value } = op.unwrap() { val = Some(value); break; }
+                        }
+                    }
+                    def_idx += 1;
+                }
+                _ => {}
+            }
+        }
+        (slots, val)
+    };
+    assert_eq!(read_slots_and_export_i32(&out.files["main.wasm"], "main_entry"), (vec![2, 5], Some(5)));
+    assert_eq!(read_slots_and_export_i32(&out.files[&out.manifest.chunks[0].file], "split_alpha"), (vec![4, 7], Some(4)));
 }

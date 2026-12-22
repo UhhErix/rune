@@ -5,6 +5,7 @@ use super::*;
 #[doc(hidden)] pub mod companion;
 #[doc(hidden)] pub mod overscan;
 #[doc(hidden)] pub mod residency;
+#[doc(hidden)] pub mod text_release;
 #[doc(hidden)] pub use companion::CompanionStore;
 pub use companion::{
     is_live_commit, runtime_commit_generation, runtime_slot, runtime_slot_with_trim,
@@ -265,12 +266,14 @@ impl RuntimeCore {
         self.tree.local_overrides = HashMap::default();
         shrink_vec(&mut self.tree.root_origins, 64);
         shrink_vec(&mut self.tree.topo, 64);
+        self.kbd.swap_topo = Vec::new();
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
         let before_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
         self.tree.on_identity_nodes_gen(before_gen, self.tree.nodes_gen());
         self.tree.built = false;
+        self.tree.has_released_text_layouts = false;
         self.instances = Vec::new();
         self.marks = Vec::new();
         self.surfaces = Vec::new();
@@ -280,6 +283,8 @@ impl RuntimeCore {
         hooks::clear_stroke_cache();
         self.paint.release_hidden();
         self.hit.release_hidden();
+        #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+        self.edit.group_bands.rest();
         self.commit.clear_memo();
         self.commit.layout = LayoutEngine::with_capacity(0);
         self.commit.rest();
@@ -318,6 +323,11 @@ impl RuntimeCore {
         self.hit.rest();
         if let Some(scope) = self.kbd.modal_scope.as_mut() {
             scope.rest();
+        }
+        if idle_rest {
+            self.kbd.swap_topo = Vec::new();
+        } else {
+            shrink_clear(&mut self.kbd.swap_topo, 64);
         }
         self.scroll.rest(idle_rest);
         if idle_rest {
@@ -544,6 +554,7 @@ impl RuntimeCore {
         self.tree.rest(true, Some(&self.commit.memo));
         self.defer_idle_eager_scroll_overscan();
         self.evict_offscreen_text(paint_state::REST_EVICT_VIEWPORTS, std::time::Duration::MAX);
+        self.release_offscreen_text_layouts();
         if self.text.rest_held_only() {
             hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
             self.invalidate();
@@ -607,7 +618,20 @@ impl RuntimeCore {
                 Some(crate::render::Kind::LayerEnd) => { if layer_depth == 0 { return; } layer_depth -= 1; }
                 Some(crate::render::Kind::Image) => {
                     let page_f = inst.params[0];
-                    if (layer_depth > 0 || inst.pixel_bounds(vp_w, vp_h) != [0; 4])
+                    let sid = inst.spatial_id();
+                    let on_screen = layer_depth > 0
+                        || if sid == 0 {
+                            inst.pixel_bounds(vp_w, vp_h) != [0; 4]
+                        } else if let Some(sn) = self.paint.spatial.nodes().get(usize::from(sid)) {
+                            let mut win = *inst;
+                            win.rect[0] += sn.offset[0];
+                            win.rect[1] += sn.offset[1];
+                            win.clip = intersect(crate::runtime::paint::spatial::translate_clip(win.clip, sn.offset), sn.clip);
+                            win.pixel_bounds(vp_w, vp_h) != [0; 4]
+                        } else {
+                            true
+                        };
+                    if on_screen
                         && page_f.is_finite() && page_f >= 0.0 && page_f.fract() == 0.0
                         && inst.uv[0].is_finite() && inst.uv[1].is_finite() && inst.uv[2] > 0.0 && inst.uv[3] > 0.0
                     {

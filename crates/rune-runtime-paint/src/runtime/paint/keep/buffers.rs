@@ -222,6 +222,57 @@ impl PaintKeep {
         found
     }
 
+    /// Records a verbatim-copied byte-identical instance span `(dst, src, len)` from `self.instances`,
+    /// coalescing contiguous runs and staying `0 B` when the prior frame has no matching spatial chunks.
+    #[inline]
+    #[doc(hidden)] pub fn record_clean_inst_span(&mut self, dst: usize, src: usize, len: usize) {
+        if len == 0 || self.prev_instances_stamp == (0, 0, 0, 0) {
+            return;
+        }
+        let (Ok(d), Ok(s), Ok(l)) = (u32::try_from(dst), u32::try_from(src), u32::try_from(len)) else {
+            return;
+        };
+        if d.checked_add(l).is_none() || s.checked_add(l).is_none() {
+            return;
+        }
+        if let Some(last) = self.clean_inst_spans.last_mut() {
+            if last.0 + last.2 == d && last.1 + last.2 == s {
+                last.2 += l;
+                return;
+            }
+            if d < last.0 + last.2 {
+                self.invalidate_clean_inst_spans_from(dst);
+            }
+        }
+        self.clean_inst_spans.push((d, s, l));
+    }
+
+    /// Truncates or drops any recorded verbatim-copy instance span overlapping `from..`.
+    #[inline]
+    #[doc(hidden)] pub fn invalidate_clean_inst_spans_from(&mut self, from: usize) {
+        if self.clean_inst_spans.is_empty() {
+            return;
+        }
+        let from_u = u32::try_from(from).unwrap_or(u32::MAX);
+        while let Some(last) = self.clean_inst_spans.last_mut() {
+            if last.0 + last.2 <= from_u {
+                break;
+            }
+            if last.0 < from_u {
+                last.2 = from_u - last.0;
+                break;
+            }
+            self.clean_inst_spans.pop();
+        }
+    }
+
+    /// Clears recorded verbatim-copy instance spans and disables skipping for the current frame.
+    #[inline(always)]
+    #[doc(hidden)] pub fn clear_clean_inst_spans(&mut self) {
+        self.clean_inst_spans.clear();
+        self.prev_instances_stamp = (0, 0, 0, 0);
+    }
+
     /// Read-only view of the previous paint frame's swapped hit/help/drawn/inherited buffers.
     #[inline]
     #[doc(hidden)] pub fn prev_hit_geom(&self) -> PrevHitGeom<'_> {
@@ -243,8 +294,20 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
     /// Before a paint clears them: last paint's output and side tables become the record copies
     /// come from.
     fn keep_swap(&mut self) {
+        let prev_inst_stamp = self.instances_digest_key();
+        let sp_stamp = if self.paint.spatial.is_active() && !self.paint.spatial.has_layer_effects_in_chunks {
+            self.paint.spatial.draw_chunks_stamp
+        } else {
+            (0, 0, 0, 0)
+        };
         let had_markers = self.paint.has_compositor_markers;
         let k = self.paint.keep.or_insert();
+        k.prev_instances_stamp = if prev_inst_stamp != (0, 0, 0, 0) && prev_inst_stamp == sp_stamp {
+            prev_inst_stamp
+        } else {
+            (0, 0, 0, 0)
+        };
+        k.clean_inst_spans.clear();
         k.page_track.swap(&self.text.atlas);
         k.has_marks = had_markers;
         k.prev_has_outlines = k.has_outlines;
@@ -286,6 +349,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap(&mut self.paint.inh_mods, &mut k.inh_mods); self.paint.inh_mods.clear();
         let mod_need = k.inh_mods.len().max(usize::from(!self.tree.nodes.is_empty()));
         reserve_twin_headroom(&mut self.paint.inh_mods, mod_need, 32);
+        k.prev_inh_mods_mutated = self.paint.inh_mods_anim_base.is_some();
         self.paint.inh_mods_anim_base = None;
         swap_twin(&mut k.shift_origins, &mut k.prev_shift_origins, true, 32);
         swap_twin(&mut k.pages, &mut k.prev_pages, true, 64);
@@ -298,6 +362,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap(&mut k.cur_bank_stamps, &mut k.prev_bank_stamps);
         k.cur_bank_stamps.clear();
         k.swapped_from_bank = false;
+        k.bank.on_swap();
         let n_nodes = self.tree.nodes.len();
         #[cfg(any(test, feature = "test-helpers"))]
         let (kept_recs, kept_shift) = (k.recs.len().min(n_nodes), k.shift.len().min(n_nodes));
@@ -316,7 +381,6 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.open_starts.clear();
         k.has_lifted = false;
         k.in_lifted = false;
-        k.retained.swap();
         k.clip_remap.clear();
         k.clip_remap.resize(k.inh_clips.len(), 0);
         k.cold_remap.clear();
@@ -353,7 +417,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
             for &cid in self.motion.stacks.keys() {
                 let Some(&ci) = self.tree.node_index.get(&cid) else { continue };
                 if ci >= n { continue; }
-                let cn = &self.tree.nodes[ci];
+                let cn = self.tree.node(ci);
                 if cn.virtual_list()
                     && cn.growth.is_some()
                     && let Some(v) = self.commit.virtuals.get(cn.path.as_str())
@@ -375,6 +439,9 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
     /// `Scene` presented rect shifted strictly by `(0.0, -delta_origin)` with unchanged epoch
     /// and non-rect presentation state.
     fn reconcile_virtual_origin_steps(&mut self, n: usize, same_topo: bool) {
+        if self.paint.spatial.frame_enabled && !self.paint.spatial.rigid.prev_scopes.is_empty() {
+            crate::runtime::paint::build::spatial_scope::reconcile_rigid_scopes(self, n, same_topo);
+        }
         let span = crate::el::virtual_list::SCENE_ORIGIN_SPAN;
         let k = self.paint.keep.or_insert();
         if k.cur_virtual_origins.is_empty() || k.prev_virtual_origins.is_empty() || k.prev_scene_stamps.is_empty() {
@@ -396,7 +463,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
             let Some(&list_idx) = self.tree.node_index.get(&cid) else { continue };
             if list_idx >= n { continue; }
             let mut list_end = list_idx + 1;
-            while list_end < n && self.tree.nodes[list_end].parent().is_some_and(|p| p >= list_idx) {
+            while list_end < n && self.tree.node(list_end).parent().is_some_and(|p| p >= list_idx) {
                 list_end += 1;
             }
             k.stepped_virtual_origins.push((list_idx as u32, list_end as u32, delta_origin));
@@ -436,7 +503,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
                 if ou >= k.prev.len() || ou >= k.prev_scene_stamps.len() || ou >= k.inh.len() {
                     continue;
                 }
-                let node = &self.tree.nodes[j];
+                let node = self.tree.node(j);
                 if node.virtual_list()
                     || node.vis_flags.no_pixel_snap()
                     || k.inh[ou].snap_off()

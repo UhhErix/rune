@@ -26,6 +26,8 @@ use super::*;
         let rt = host.app.rt_mut();
         let dark = crate::platform::preferences::window_dark(&window, host.args.theme.as_deref());
         rt.set_system_dark(dark);
+        #[cfg(target_os = "macos")]
+        rt.set_system_accent(crate::platform::accent::current_for_scheme(host.color_scheme, dark));
         let (w, h) = (
             init.size.0 as f32 / init.scale,
             init.size.1 as f32 / init.scale,
@@ -45,10 +47,10 @@ use super::*;
     }
     host.idle = true;
     host.app.set_live_visible(init.visible);
-    *crate::sync::lock_unpoisoned(&host.native_handle.native.window) = Arc::downgrade(&window);
-    host.native_handle.set_shown(init.visible);
     #[cfg(target_os = "windows")]
     host.native_handle.set_win32_hwnd(&window);
+    *crate::sync::lock_unpoisoned(&host.native_handle.native.window) = Arc::downgrade(&window);
+    host.native_handle.set_shown(init.visible);
     #[cfg(target_os = "linux")]
     if let Some(app_id) = host.app_id.as_deref() {
         crate::window::shell_hooks::taskbar_register_window_app_id(u64::from(window.id()), app_id);

@@ -222,6 +222,7 @@ use queue::{handler_name_for, stall_path};
     #[doc(hidden)] pub chain: Option<Vec<types::NodePath>>,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
+    #[doc(hidden)] pub sub_detent: bool,
 }
 
 // `Drag` and `DragRepeat` sit inline (`NodePath` + `Drag` + `PointerButton`, 188 B payload);
@@ -248,6 +249,7 @@ const _: () = assert!(std::mem::size_of::<Action>() <= 192);
     #[doc(hidden)] pub gesture: crate::machine::Attempt,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
+    #[doc(hidden)] pub sub_detent: bool,
 }
 
 fn invoke_drag(
@@ -363,7 +365,8 @@ impl RuntimeCore {
         // paragraphs only on the action's target subtree or focused node. Typing at the caret
         // needs none, and unrelated off-target `by_line` blocks stay on background `fill_text`.
         if reads_text_layout(&action)
-            && (!self.paint.text_rows.is_empty()
+            && (self.tree.has_released_text_layouts
+                || !self.paint.text_rows.is_empty()
                 || self
                     .tree
                     .fresh_input_indices()

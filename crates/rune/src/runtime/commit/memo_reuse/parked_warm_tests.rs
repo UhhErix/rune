@@ -254,18 +254,6 @@ fn scroll_chrome_and_scroll_x_children_park_and_splice_cleanly() {
     struct NoopChrome;
     impl ScrollChromeDriver for NoopChrome {
         fn on_normal_scroll(&self, _at: ScrollPos, _scrolled: bool, _instant: bool, _now: f64) {}
-        fn snapshot_vertical_native(&self, _now: f64) -> Option<crate::present::VerticalNativeBarSnapshot> {
-            None
-        }
-        fn commit_pose_scroll(
-            &self,
-            _at: ScrollPos,
-            _slot_local_rect: [f32; 4],
-            _thumb_local_rect: [f32; 4],
-            _overlay: bool,
-            _now: f64,
-        ) {
-        }
     }
 
     struct State {
@@ -355,6 +343,7 @@ fn scroll_chrome_and_scroll_x_children_park_and_splice_cleanly() {
 
 #[test]
 fn virtual_window_region_parks_splices_with_zero_row_builds_and_fails_closed() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         use_region: bool,
         tab: usize,
@@ -565,6 +554,7 @@ fn rest_flushes_parked_bytes_live_cores_and_parked_path_ids() {
 }
 #[test]
 fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         use_region: bool,
         tab: usize,

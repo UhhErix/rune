@@ -186,9 +186,9 @@ impl Host {
         self.retire.clear();
         self.app.release_compositor_gpu();
         #[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
-        { self.app.rt_mut().paint.set_native_materials(false); self.app.rt_mut().paint.set_native_dot_cycles(false); }
+        { self.app.rt_mut().paint.set_native_materials(false); self.app.rt_mut().paint.set_native_dot_cycles(false); self.app.rt_mut().paint.set_native_carets(false); }
         #[cfg(target_os = "macos")]
-        if let Some(w) = &mut self.win { w.native.dot_cycles.detach_all(); }
+        if let Some(w) = &mut self.win { w.native.dot_cycles.detach_all(); w.native.carets.detach_all(); }
         #[cfg(any(test, feature = "test-hooks", all(target_os = "windows", feature = "windows-system-material")))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
 
@@ -279,9 +279,7 @@ impl Host {
         let mut discarded_after_presented = Vec::new();
         self.after_presented.on_surface_replaced(&mut discarded_after_presented);
         #[cfg(target_os = "macos")]
-        if !self.app.rt().has_pending_present_confirmations()
-            && let Some(log) = w.native.present_log.as_ref()
-        {
+        if let Some(log) = w.native.present_log.as_ref() {
             log.clear_callbacks();
         }
         #[cfg(target_os = "windows")]
@@ -501,9 +499,6 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease_for_drop();
-        self.shutdown_retained_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.flush_wayland_external_links(None);
         self.notify_window_released();

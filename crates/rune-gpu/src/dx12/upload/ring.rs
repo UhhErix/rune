@@ -344,14 +344,30 @@ struct UploadRingInner {
     total_uploads: u64,
 }
 
+struct ZeroBufferSlot {
+    resource: ID3D12Resource,
+    /// `true` until the submission that records the one-time `256 KiB` zero-fill copy and
+    /// `COPY_DEST -> COPY_SOURCE` barrier succeeds through `ExecuteCommandLists`.
+    needs_init: Arc<AtomicBool>,
+}
+
 /// Persistently mapped `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64` serial.
 pub struct UploadRing {
     inner: Mutex<UploadRingInner>,
+    /// Lazily created `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer explicitly zero-filled once before
+    /// its first GPU read and then used read-only for buffer and texture zero-initialization.
+    zero_buffer: Mutex<Option<ZeroBufferSlot>>,
+    /// Fast-path mirror indicating a cached `zero_buffer` still needs its one-time zero-fill
+    /// (updated strictly under `zero_buffer` so steady-state submits avoid locking).
+    zero_buffer_uninit: AtomicBool,
     /// Mirrors `!inner.staged.is_empty()` (updated strictly under `inner`).
     has_staged: AtomicBool,
     /// Mirrors `!inner.active.is_empty() || !inner.in_flight.is_empty()` (updated strictly under
     /// `inner`) so steady-state submits and reaps without uploads skip locking `inner`.
     has_active_or_in_flight: AtomicBool,
+    /// Mirrors `!inner.in_flight.is_empty() || inner.active.iter().any(|s| s.serial > 0)` (updated
+    /// strictly under `inner`) so idle trim ignores unsubmitted (`serial == 0`) active slabs.
+    has_in_flight: AtomicBool,
     #[cfg(test)]
     last_barrier_calls: AtomicUsize,
     #[cfg(test)]
@@ -369,8 +385,11 @@ impl UploadRing {
                 total_map_calls: 0,
                 total_uploads: 0,
             }),
+            zero_buffer: Mutex::new(None),
+            zero_buffer_uninit: AtomicBool::new(false),
             has_staged: AtomicBool::new(false),
             has_active_or_in_flight: AtomicBool::new(false),
+            has_in_flight: AtomicBool::new(false),
             #[cfg(test)]
             last_barrier_calls: AtomicUsize::new(0),
             #[cfg(test)]
@@ -378,13 +397,114 @@ impl UploadRing {
         })
     }
 
+    /// Returns a cloned handle to the shared `ZERO_BUFFER_CHUNK`-byte `DEFAULT` buffer and its
+    /// per-allocation `needs_init` flag, lazily creating it once per ring.
+    pub(super) fn get_or_create_zero_buffer(
+        &self,
+        device: &ID3D12Device,
+    ) -> Result<(ID3D12Resource, Arc<AtomicBool>), Dx12Error> {
+        let mut guard = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.as_ref() {
+            return Ok((slot.resource.clone(), Arc::clone(&slot.needs_init)));
+        }
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: super::zero::ZERO_BUFFER_CHUNK,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut raw: Option<ID3D12Resource> = None;
+        // SAFETY: committed `DEFAULT` buffer created with `D3D12_HEAP_FLAG_NONE` (D3D12 notes
+        // omitting `CREATE_NOT_ZEROED` is only "almost always" zeroed, so callers still explicitly
+        // zero-fill via `init_zero_buffer_if_needed` + `COPY_DEST -> COPY_SOURCE` barrier before
+        // the first GPU read). Initial state `D3D12_RESOURCE_STATE_COMMON` avoids
+        // `CREATERESOURCE_STATE_IGNORED` (#1328), and buffers decay back to `COMMON` at the end of
+        // every `ExecuteCommandLists` call.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut raw,
+            )
+        }
+        .map_err(|e| Dx12Error::from_win("CreateCommittedResource(ZeroBuffer)", &e))?;
+        let resource = raw.ok_or_else(|| Dx12Error::OutOfMemory("null ZeroBuffer".into()))?;
+        let needs_init = Arc::new(AtomicBool::new(true));
+        *guard = Some(ZeroBufferSlot {
+            resource: resource.clone(),
+            needs_init: Arc::clone(&needs_init),
+        });
+        self.zero_buffer_uninit.store(true, Ordering::Release);
+        Ok((resource, needs_init))
+    }
+
+    /// Returns `(resource, needs_init)` when a cached `DEFAULT` zero buffer exists and still
+    /// needs its one-time zero-fill (neither committed nor already staged in `shadow`).
+    pub(crate) fn uninit_zero_buffer(
+        &self,
+        shadow: &LazyInitShadow,
+    ) -> Option<(ID3D12Resource, Arc<AtomicBool>)> {
+        if !self.zero_buffer_uninit.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = guard.as_ref() else {
+            self.zero_buffer_uninit.store(false, Ordering::Release);
+            return None;
+        };
+        if !slot.needs_init.load(Ordering::Acquire) {
+            self.zero_buffer_uninit.store(false, Ordering::Release);
+            return None;
+        }
+        if shadow.has_pending_zero_init(&slot.needs_init) {
+            return None;
+        }
+        Some((slot.resource.clone(), Arc::clone(&slot.needs_init)))
+    }
+
+    /// Clears the fast-path uninitialized flag after `LazyInitShadowGuard::commit` when `flag`
+    /// still identifies the cached zero buffer.
+    pub(crate) fn clear_zero_buffer_uninit_if_matches(&self, flag: &Arc<AtomicBool>) {
+        let guard = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|slot| Arc::ptr_eq(&slot.needs_init, flag)) {
+            self.zero_buffer_uninit.store(false, Ordering::Release);
+        }
+    }
+
+    /// Drops the cached `DEFAULT` zero buffer outside its mutex (used on device loss).
+    pub(crate) fn release_zero_buffer(&self) {
+        let dropped = {
+            let mut guard = self.zero_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            self.zero_buffer_uninit.store(false, Ordering::Release);
+            guard.take()
+        };
+        drop(dropped);
+    }
+
     #[inline]
     pub(crate) fn has_staged(&self) -> bool { self.has_staged.load(Ordering::Acquire) }
+
+    #[inline]
+    pub(crate) fn has_in_flight(&self) -> bool { self.has_in_flight.load(Ordering::Acquire) }
 
     #[inline]
     fn sync_active_or_in_flight(&self, inner: &UploadRingInner) {
         self.has_active_or_in_flight
             .store(!inner.active.is_empty() || !inner.in_flight.is_empty(), Ordering::Release);
+        self.has_in_flight.store(
+            !inner.in_flight.is_empty() || inner.active.iter().any(|s| s.serial > 0),
+            Ordering::Release,
+        );
     }
 
     pub(crate) fn alloc_upload_slice(
@@ -535,13 +655,92 @@ impl UploadRing {
         }
         let mut slice = self.alloc_upload_slice(device, data.len() as u64, 4)?;
         slice.copy_from_slice(data);
+        self.enqueue_checked_buffer_slice(&sync, dst, offset, slice)
+    }
+
+    /// Releases an [`UploadSlice`] guaranteed never to have been referenced by any command list or
+    /// staged copy: transient slabs are removed from `active` and dropped strictly outside
+    /// `self.inner`, and tail allocations on pooled slabs rewind `cursor`.
+    pub(crate) fn reclaim_unused_slice(&self, slice: UploadSlice) {
+        let slab_arc = Arc::clone(&slice.slab);
+        let slice_offset = slice.upload_ref.offset;
+        let slice_end = slice_offset.saturating_add(slice.upload_ref.size);
+        let mut dropped: Option<UploadSlab> = None;
         {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // `slab_arc` keeps `UploadSlabInner` and its `ID3D12Resource` alive while `guard` is
+            // held; dropping `slice` here only decrements `active_leases` atomically.
+            drop(slice);
+            if let Some(pos) = guard.active.iter().position(|s| Arc::ptr_eq(&s.inner, &slab_arc)) {
+                let slab = &mut guard.active[pos];
+                if slab.transient && slab.inner.active_leases.load(Ordering::Acquire) == 0 {
+                    dropped = Some(guard.active.swap_remove(pos));
+                    self.sync_active_or_in_flight(&guard);
+                } else if !slab.transient && slab.cursor == slice_end {
+                    slab.cursor = slice_offset;
+                }
+            }
+        }
+        drop(dropped);
+        drop(slab_arc);
+    }
+
+    /// Commits a caller-filled [`UploadSlice`] into `dst` at drop time without allocating or
+    /// copying for `DEFAULT`/`READBACK` buffers. `UPLOAD`-heap destinations copy directly under
+    /// `host_write_lock` because D3D12 forbids `CopyBufferRegion` into `GENERIC_READ` upload heaps,
+    /// then immediately reclaim the unused staging slice.
+    pub(crate) fn commit_buffer_write_slice(
+        &self,
+        device: &ID3D12Device,
+        sync: &Dx12SyncState,
+        dst: &Dx12Buffer,
+        offset: u64,
+        slice: UploadSlice,
+    ) -> Result<(), Dx12Error> {
+        let size = slice.upload_ref.size;
+        let Some(end) = offset.checked_add(size) else {
+            self.reclaim_unused_slice(slice);
+            return Err(Dx12Error::InvalidArgument("write_buffer offset overflow".into()));
+        };
+        if end > dst.size() {
+            self.reclaim_unused_slice(slice);
+            return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
+        }
+        if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
+            let res = if dst.mapped_ptr.is_some() {
+                self.stage_buffer_write(device, dst, offset, &slice)
+            } else {
+                Err(Dx12Error::InvalidArgument(
+                    "cannot write_buffer into an unmapped UPLOAD buffer".into(),
+                ))
+            };
+            self.reclaim_unused_slice(slice);
+            return res;
+        }
+        self.enqueue_checked_buffer_slice(sync, dst, offset, slice)
+    }
+
+    fn enqueue_checked_buffer_slice(
+        &self,
+        sync: &Dx12SyncState,
+        dst: &Dx12Buffer,
+        offset: u64,
+        slice: UploadSlice,
+    ) -> Result<(), Dx12Error> {
+        let size = slice.upload_ref.size;
+        let rejected = {
             let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let upcoming = sync.fence.last_submitted().saturating_add(1);
-            ensure_buffer_submittable(dst, upcoming)?;
-            self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, data.len() as u64);
-        }
-        Ok(())
+            match ensure_buffer_submittable(dst, upcoming) {
+                Ok(()) => {
+                    self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, size);
+                    return Ok(());
+                }
+                Err(err) => err,
+            }
+        };
+        self.reclaim_unused_slice(slice);
+        Err(rejected)
     }
 
     /// Stages a texture upload for the requested `aspect` and aligns multi-layer array slice
@@ -665,6 +864,7 @@ impl UploadRing {
             "CreateCommandAllocator(upload)",
             "CreateCommandList(upload)",
         )?;
+        let mut commands = 0u32;
         // Run texture lazy-init clears first (they emit their own direct transitions on `list`) so
         // every remaining `COPY_DEST` transition can be collected and emitted in one batch.
         for copy in &staged_guard.copies {
@@ -679,9 +879,9 @@ impl UploadRing {
                 origin.z..origin.z.saturating_add(size.depth_or_array_layers).min(dst.array_layer_count)
             };
             for layer in layers {
-                ensure_subresource_initialized_direct(
+                commands = commands.saturating_add(ensure_subresource_initialized_direct(
                     device, self, list, dst, mip_level, layer, skip_clear, lazy_shadow, &mut scratch.retained,
-                )?;
+                )?);
             }
         }
         scratch.raw_barriers.clear();
@@ -731,12 +931,15 @@ impl UploadRing {
                 StagedCopy::Buffer { slice, dst, dst_offset, size } => {
                     let (dst_offset, size) = (*dst_offset, *size);
                     if lazy_shadow.buffer_needs_zero(dst) {
-                        zero_buffer_uncovered(device, self, list, dst, dst_offset, size, &mut scratch.retained)?;
+                        commands = commands.saturating_add(zero_buffer_uncovered(
+                            device, self, list, dst, dst_offset, size, lazy_shadow, &mut scratch.retained,
+                        )?);
                         lazy_shadow.mark_buffer_zeroed(dst);
                     }
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
                     // SAFETY: valid buffer copy region; `slice` stays pinned in `staged_guard`.
                     unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, src, src_offset, size) };
+                    commands = commands.saturating_add(1);
                     scratch.retained.buffers.push(dst.clone());
                 }
                 StagedCopy::Texture { slice, dst, mip_level, plane, origin, size, row_pitch, slice_bytes, format } => {
@@ -772,6 +975,7 @@ impl UploadRing {
                         unsafe {
                             list.CopyTextureRegion(&dst_loc, origin.x, origin.y, origin.z, &src_loc, None);
                         }
+                        commands = commands.saturating_add(1);
                     } else {
                         let end_layer = origin
                             .z
@@ -808,12 +1012,13 @@ impl UploadRing {
                                 list.CopyTextureRegion(&dst_loc, origin.x, origin.y, 0, &src_loc, None);
                             }
                         }
+                        commands = commands.saturating_add(end_layer.saturating_sub(origin.z));
                     }
                     scratch.retained.textures.push(dst.clone());
                 }
             }
         }
-        preamble.add_commands(staged_guard.copies.len() as u32);
+        preamble.add_commands(commands);
         Ok(Some(staged_guard))
     }
 
@@ -865,12 +1070,16 @@ impl UploadRing {
     }
 
     /// Drops excess completed recycled slabs beyond [`TRIM_RETAIN_SLABS`] outside `self.inner`.
-    pub(crate) fn trim(&self) {
+    pub(crate) fn trim(&self) { self.trim_to(TRIM_RETAIN_SLABS); }
+
+    /// Drops excess completed recycled slabs beyond `retain` strictly outside `self.inner`.
+    pub(crate) fn trim_to(&self, retain: usize) {
         let mut dropped: SmallBuf<UploadSlab, 4> = SmallBuf::new();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let excess = guard.recycled.len().saturating_sub(TRIM_RETAIN_SLABS);
+        let excess = guard.recycled.len().saturating_sub(retain);
         if excess > 4 { dropped.reserve(excess); }
         for slab in guard.recycled.drain(..excess) { dropped.push(slab); }
+        if guard.recycled.is_empty() { guard.recycled.shrink_to_fit(); }
         drop(guard); drop(dropped);
     }
 

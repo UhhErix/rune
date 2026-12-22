@@ -4,16 +4,9 @@ use super::*;
 #[allow(unused_imports)]
 use crate::runtime::web::ext::*;
 
-/// Paired sibling credential input in the same form/scope, exposed beside the focused field
-/// inside the browser bridge's hidden `<form>` so password managers can detect login forms
-/// and fill username/email and password fields simultaneously.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[doc(hidden)] pub struct CredentialPeer {
-    pub key: String,
-    pub secure: bool,
-    pub autofill: &'static str,
-    pub html_type: &'static str,
-}
+mod mirror;
+#[doc(hidden)]
+pub use self::mirror::*;
 
 /// Which hidden browser text proxy mode the web bridge should activate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,13 +52,7 @@ use crate::runtime::web::ext::*;
                 return Some(crate::Ime::Preedit(String::new(), None, Vec::new()));
             }
             let utf16 = |k: &str| event[k].as_u64().and_then(|n| usize::try_from(n).ok());
-            let cursor = match utf16("start").zip(utf16("end")) {
-                Some((s, e)) => match byte_at(&text, s).zip(byte_at(&text, e)) {
-                    Some((a, b)) => Some((a.min(b), a.max(b))),
-                    None => Some((text.len(), text.len())),
-                },
-                None => Some((text.len(), text.len())),
-            };
+            let cursor = preedit_cursor(&text, utf16("start"), utf16("end"));
             Some(crate::Ime::Preedit(text, cursor, Vec::new()))
         }
         "commit" => {
@@ -116,203 +103,6 @@ pub use rune_runtime::runtime::web::hooks::WebActivate;
     }
 }
 
-/// Host actions required to reconcile the browser DOM text proxy with [`Mirror`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[doc(hidden)] pub struct WebSyncStep { pub cancel_ime: bool, pub sync_mirror: bool }
-
-impl WebSyncStep {
-    /// Combines a `web_edit_context` diff with any pending host IME reset so `cancelIme` runs first.
-    #[inline]
-    #[doc(hidden)] pub const fn finalize_live(changed: bool, mirror_cancel: bool, reset: bool) -> Self {
-        let cancel_ime = mirror_cancel || reset;
-        Self { cancel_ime, sync_mirror: changed || cancel_ime }
-    }
-}
-
-/// The last context sent to the DOM. Secure text never enters this cache.
-#[derive(Default)]
-#[doc(hidden)] pub struct Mirror {
-    pub key: String,
-    pub app_ime: bool,
-    pub text: String,
-    /// UTF-8 byte offset in the model; DOM offsets are UTF-16 relative to this window.
-    pub base: usize,
-    pub anchor: u32,
-    pub focus: u32,
-    pub secure: bool,
-    pub single_line: bool,
-    pub input_mode: crate::InputMode,
-    pub enter_key_hint: Option<crate::EnterKeyHint>,
-    pub autofill: Option<crate::Autofill>,
-    pub autocapitalize: Option<crate::Autocapitalize>,
-    pub autocorrect: Option<bool>,
-    pub peer: Option<CredentialPeer>,
-    pub test_id: String,
-    /// True after the browser mutates the hidden input outside a Rust sync (a DOM edit or a
-    /// deferred composition sync), so the next diff resyncs even if the model matches the cache.
-    #[doc(hidden)] pub stale: bool,
-    /// True while the mirrored built-in field has an open composition (`bridge.js` `h.composing`).
-    #[doc(hidden)] pub composing: bool,
-    /// Set by `web_edit_context` when `cancelIme` must precede the fast-path `sync()` call.
-    pending_cancel_ime: bool,
-    /// True when `ime_reset` came solely from an empty preedit, or `text` reaches `edit.text.len()`.
-    empty_preedit_reset: bool,
-    at_end: bool,
-    /// True when the model selection extends before `base` or past `base + text.len()`.
-    clamped_start: bool,
-    clamped_end: bool,
-}
-
-/// UTF-16 units of surrounding context mirrored on each side of the target range.
-const CONTEXT_UNITS: usize = 512;
-/// Maximum selected span (in UTF-16 units) mirrored in full. Longer selections mirror only a
-/// bounded window around `edit.focus` with `anchor` clamped to the window edge so DOM mirror
-/// updates and `setSelectionRange` stay bounded regardless of selection length.
-#[doc(hidden)] pub const MAX_MIRROR_SELECTION_UTF16: usize = CONTEXT_UNITS * 4;
-/// UTF-16 units a window may grow by at each end to take in the rest of a line it cuts.
-const LINE_MORE: usize = 2048;
-
-fn exceeds_utf16(s: &str, limit: usize) -> bool {
-    if s.len() <= limit { return false; }
-    let mut units = 0;
-    for ch in s.chars() {
-        units += ch.len_utf16();
-        if units > limit { return true; }
-    }
-    false
-}
-
-fn context_bounds(edit: &crate::TextEdit) -> (usize, usize, usize, usize) {
-    let (a, b) = edit.range();
-    let (raw_anchor, raw_focus) = if edit.anchor <= edit.focus { (a, b) } else { (b, a) };
-    let (win_a, win_b) = if exceeds_utf16(&edit.text[a..b], MAX_MIRROR_SELECTION_UTF16) {
-        (raw_focus, raw_focus)
-    } else {
-        (a, b)
-    };
-    let mut start = win_a;
-    let mut units = 0;
-    for (i, ch) in edit.text[..win_a].char_indices().rev() {
-        if units + ch.len_utf16() > CONTEXT_UNITS { break; }
-        units += ch.len_utf16();
-        start = i;
-    }
-    let mut end = win_b;
-    let mut units = 0;
-    for ch in edit.text[win_b..].chars() {
-        if units + ch.len_utf16() > CONTEXT_UNITS { break; }
-        units += ch.len_utf16();
-        end += ch.len_utf8();
-    }
-    (start, end, raw_anchor, raw_focus)
-}
-
-/// Read at most 512 UTF-16 units on each side, without scanning the document prefix.
-/// When the selection exceeds [`MAX_MIRROR_SELECTION_UTF16`], mirrors only around `edit.focus`
-/// and clamps the returned `anchor` UTF-16 offset to `0` or `text`'s UTF-16 length.
-#[doc(hidden)] pub fn context_window(edit: &crate::TextEdit) -> (usize, &str, u32, u32) {
-    let (start, end, raw_anchor, raw_focus) = context_bounds(edit);
-    let clamped_anchor = raw_anchor.clamp(start, end);
-    let anchor = edit.text[start..clamped_anchor].encode_utf16().count() as u32;
-    let focus = edit.text[start..raw_focus].encode_utf16().count() as u32;
-    (start, &edit.text[start..end], anchor, focus)
-}
-
-/// Expands [`context_bounds`] to whole lines at either end where the line it cuts ends within
-/// [`LINE_MORE`] more units, then clamps `raw_anchor` into the resulting window so a clamped
-/// selection stays pinned to the window's edge (and clears the clamp flag if line expansion
-/// reached `raw_anchor`).
-fn mirror_window(edit: &crate::TextEdit) -> (usize, &str, u32, u32, bool, bool) {
-    let (start, end, raw_anchor, raw_focus) = context_bounds(edit);
-    let s = edit.text.as_str();
-    // Only as far back and on as could be taken in (4 bytes a unit at most).
-    let from = s.floor_char_boundary(start.saturating_sub(LINE_MORE * 4));
-    let head = match s[from..start].rfind('\n') {
-        Some(p) => from + p + 1,
-        None if from == 0 => 0,
-        None => start,
-    };
-    let to = s.ceil_char_boundary((end + LINE_MORE * 4).min(s.len()));
-    let tail = match s[end..to].find('\n') {
-        Some(p) => end + p,
-        None if to == s.len() => to,
-        None => end,
-    };
-    let units = |a: usize, b: usize| s[a..b].encode_utf16().count();
-    let head = if units(head, start) <= LINE_MORE { head } else { start };
-    let tail = if units(end, tail) <= LINE_MORE { tail } else { end };
-    let clamped_start = raw_anchor < head;
-    let clamped_end = raw_anchor > tail;
-    let clamped_anchor = raw_anchor.clamp(head, tail);
-    (head, &s[head..tail], units(head, clamped_anchor) as u32, units(head, raw_focus) as u32, clamped_start, clamped_end)
-}
-
-impl Mirror {
-    #[doc(hidden)] pub fn invalidate(&mut self) { self.stale = true; }
-
-    #[doc(hidden)] pub fn take_cancel_ime(&mut self) -> bool { std::mem::take(&mut self.pending_cancel_ime) }
-
-    /// True when the active selection extends beyond the mirrored text window on either side.
-    #[inline]
-    #[doc(hidden)] pub const fn is_clamped(&self) -> bool { self.clamped_start || self.clamped_end }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn update(&mut self, key: &str, edit: Option<&crate::TextEdit>) -> bool {
-        self.update_step(key, edit, false, crate::InputMode::Text, None, None, None, None, None, "", false, false).sync_mirror
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn update_step(
-        &mut self, key: &str, edit: Option<&crate::TextEdit>, single_line: bool,
-        input_mode: crate::InputMode, enter_key_hint: Option<crate::EnterKeyHint>,
-        autofill: Option<crate::Autofill>, autocapitalize: Option<crate::Autocapitalize>,
-        autocorrect: Option<bool>, peer: Option<CredentialPeer>, test_id: &str,
-        app_ime: bool, reset: bool,
-    ) -> WebSyncStep {
-        self.pending_cancel_ime = false; self.empty_preedit_reset = false;
-        let secure = edit.is_some_and(|e| e.is_secure());
-        let now_composing = !key.is_empty() && !secure && edit.is_some_and(|e| e.is_composing());
-        let was_composing = self.composing;
-        let same_target = (!key.is_empty() && self.key == key && !self.app_ime && !app_ime)
-            || (key.is_empty() && self.key.is_empty() && self.app_ime && app_ime);
-        let (base, text, anchor, focus, at_end, clamped_start, clamped_end) = edit.filter(|_| !secure).map(|e| { let (b, t, a, f, cs, ce) = mirror_window(e); (b, t, a, f, b + t.len() == e.text.len(), cs, ce) }).unwrap_or((0, "", 0, 0, false, false, false));
-        let text_same = self.base == base && self.text == text && self.at_end == at_end && self.clamped_start == clamped_start && self.clamped_end == clamped_end && self.secure == secure
-            && self.single_line == single_line && self.input_mode == input_mode && self.autofill == autofill;
-        let meta_same = self.enter_key_hint == enter_key_hint && self.autocapitalize == autocapitalize
-            && self.autocorrect == autocorrect && self.peer == peer && self.test_id == test_id;
-        // Keep an active same-target composition intact while its backing buffer/element matches.
-        if same_target && now_composing && !reset && text_same {
-            self.composing = true;
-            return WebSyncStep::default();
-        }
-        let target_changed = !same_target && (self.key != key || self.app_ime != app_ime);
-        let cancel_ime = reset || (same_target && was_composing && !now_composing)
-            || (same_target && (was_composing || now_composing) && !text_same)
-            || (target_changed && was_composing);
-        if !cancel_ime && !self.stale && !target_changed && text_same && meta_same && self.anchor == anchor && self.focus == focus {
-            self.composing = false;
-            return WebSyncStep::default();
-        }
-        self.stale = false; self.composing = false;
-        self.key.clear(); self.key.push_str(key); self.app_ime = app_ime;
-        self.text.clear(); self.text.push_str(text); self.at_end = at_end; self.clamped_start = clamped_start; self.clamped_end = clamped_end;
-        self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
-        self.single_line = single_line; self.input_mode = input_mode; self.enter_key_hint = enter_key_hint;
-        self.autofill = autofill; self.autocapitalize = autocapitalize; self.autocorrect = autocorrect;
-        self.peer = peer; self.test_id.clear(); self.test_id.push_str(test_id);
-        WebSyncStep { cancel_ime, sync_mirror: true }
-    }
-}
-
-/// Reject offsets in the middle of a surrogate pair, rather than corrupting the Rust string.
-#[doc(hidden)] pub fn byte_at(text: &str, utf16: usize) -> Option<usize> {
-    let mut units = 0;
-    for (byte, ch) in text.char_indices() {
-        if units == utf16 { return Some(byte); }
-        units += ch.len_utf16();
-    }
-    (units == utf16).then_some(text.len())
-}
 
 #[allow(dead_code)]
 #[doc(hidden)]
@@ -405,14 +195,14 @@ impl WebRuntimeCoreExt for RuntimeCore {
     /// Finds the paired credential sibling (username/email <-> password) in the same form or
     /// dialog scope so the browser bridge can keep both inside its hidden `<form>`.
     fn web_credential_peer(&self, focused_idx: usize) -> Option<CredentialPeer> {
-        let focused = self.tree.nodes.get(focused_idx)?.input.as_deref()?;
+        let focused = self.tree.get_node(focused_idx)?.input.as_deref()?;
         if matches!(focused.autofill, Some(crate::Autofill::Off | crate::Autofill::OneTimeCode)) {
             return None;
         }
         let scope = self.credential_scope(focused_idx);
         let eligible = |j: usize| -> Option<&crate::el::InputSpec> {
             if j == focused_idx { return None; }
-            let node = &self.tree.nodes[j];
+            let node = self.tree.node(j);
             if node.inert() || self.node_disabled(j) || self.is_node_read_only(j) { return None; }
             if self.credential_scope(j) != scope { return None; }
             let inp = node.input.as_deref()?;
@@ -422,49 +212,52 @@ impl WebRuntimeCoreExt for RuntimeCore {
             Some(inp)
         };
         if focused.edit.is_secure() {
-            let mut best: Option<(u8, usize, CredentialPeer)> = None;
-            for j in 0..self.tree.nodes.len() {
-                let Some(inp) = eligible(j) else { continue };
-                if inp.edit.is_secure() { continue; }
+            let mut best: Option<(u8, CredentialPeer)> = None;
+            let mut seen_focused = false;
+            super::a11y::helpers::core_for_each_preorder_all(self, |j| {
+                if j == focused_idx { seen_focused = true; return; }
+                let Some(inp) = eligible(j) else { return };
+                if inp.edit.is_secure() { return; }
                 let (prio, autofill, html_type) = match (inp.autofill, inp.input_mode) {
                     (Some(crate::Autofill::Username), crate::InputMode::Email) => (0, "username", "email"),
                     (Some(crate::Autofill::Username), _) => (0, "username", "text"),
                     (Some(crate::Autofill::Email), _) => (1, "email", "email"),
                     (None, crate::InputMode::Email) => (2, "username", "email"),
-                    _ => continue,
+                    _ => return,
                 };
                 let prefer = match &best {
                     None => true,
-                    Some((bp, bi, _)) => prio < *bp || (prio == *bp && j < focused_idx && (*bi > focused_idx || j > *bi)),
+                    Some((bp, _)) => prio < *bp || (prio == *bp && !seen_focused),
                 };
                 if prefer {
-                    best = Some((prio, j, CredentialPeer {
-                        key: self.tree.nodes[j].path.to_string(),
+                    best = Some((prio, CredentialPeer {
+                        key: self.tree.node(j).path.to_string(),
                         secure: false,
                         autofill,
                         html_type,
                     }));
                 }
-            }
-            best.map(|(_, _, p)| p)
+            });
+            best.map(|(_, p)| p)
         } else {
             let is_login_id = matches!(focused.autofill, Some(crate::Autofill::Username | crate::Autofill::Email))
                 || focused.input_mode == crate::InputMode::Email;
             if !is_login_id { return None; }
-            let mut first = None;
-            for j in 0..self.tree.nodes.len() {
-                let Some(inp) = eligible(j) else { continue };
-                if !inp.edit.is_secure() { continue; }
+            let (mut first, mut after, mut seen_focused) = (None, None, false);
+            super::a11y::helpers::core_for_each_preorder_all(self, |j| {
+                if after.is_some() { return; }
+                if j == focused_idx { seen_focused = true; return; }
+                let Some(inp) = eligible(j) else { return };
+                if !inp.edit.is_secure() { return; }
                 let peer = CredentialPeer {
-                    key: self.tree.nodes[j].path.to_string(),
+                    key: self.tree.node(j).path.to_string(),
                     secure: true,
                     autofill: inp.autofill.map_or("current-password", crate::Autofill::as_html),
                     html_type: "password",
                 };
-                if j > focused_idx { return Some(peer); }
-                if first.is_none() { first = Some(peer); }
-            }
-            first
+                if seen_focused { after = Some(peer); } else if first.is_none() { first = Some(peer); }
+            });
+            after.or(first)
         }
     }
 
@@ -661,7 +454,7 @@ impl WebRuntimeCoreExt for RuntimeCore {
         let Some(peer_idx) = self.tree.find_path(key, |_| true) else { return };
         if self.node_disabled(peer_idx) || self.is_node_read_only(peer_idx) { return; }
         let Some((access, change, selection_change, single_line, revealed_override, line_home_end_override, input_budget)) =
-            self.tree.nodes[peer_idx].input.as_deref().and_then(|i| {
+            self.tree.node(peer_idx).input.as_deref().and_then(|i| {
                 if i.edit.is_secure() != secure { return None; }
                 Some((
                     i.access.clone()?,
@@ -760,8 +553,9 @@ impl WebRuntimeCoreExt for RuntimeCore {
             let mirror_matches = mirror.key == key && !mirror.app_ime && mirror.base == base && mirror.text == expected;
             let mut preserve_noop_clamp = false;
             if kind == "edit" || kind == "preedit" {
-                let Some((a, b)) = number("start").zip(number("end"))
-                    .and_then(|(s, e)| byte_at(expected, s).zip(byte_at(expected, e))).filter(|&(a, b)| a <= b)
+                let Some((start_u16, a, b)) = number("start").zip(number("end"))
+                    .and_then(|(s, e)| Some((s, byte_at(expected, s)?, byte_at(expected, e)?)))
+                    .filter(|&(_, a, b)| a <= b)
                 else {
                     if kind == "preedit" || composing_before {
                         edit.cancel_composition(); invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(false);
@@ -804,7 +598,9 @@ impl WebRuntimeCoreExt for RuntimeCore {
                             mirror_composing = Some(false);
                         } else {
                             if soft_reset { reset_ime = Some(false); empty_reset = Some(false); }
-                            edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
+                            let rel = |k: &str| number(k).and_then(|u| u.checked_sub(start_u16));
+                            let cursor = preedit_cursor(text, rel("anchor"), rel("focus"));
+                            edit.ime(&Ime::Preedit(text.to_owned(), cursor, Vec::new()));
                             mirror_composing = Some(true);
                         }
                         return EditOutcome::default();
@@ -910,15 +706,15 @@ impl WebRuntimeHelpers for RuntimeCore {
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[idx].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| {
-            let n = &self.tree.nodes[p];
+        std::iter::successors(self.tree.node(idx).parent(), |&p| self.tree.node(p).parent()).find(|&p| {
+            let n = self.tree.node(p);
             n.role() == "form" || n.role() == "dialog" || n.role() == "alertdialog"
         })
     }
 
     fn focused_input_test_id(&self) -> &str {
         self.focused_index()
-            .and_then(|idx| self.tree.nodes.get(idx))
+            .and_then(|idx| self.tree.get_node(idx))
             .filter(|n| n.role() != "combobox")
             .and_then(|n| n.a11y.more.as_deref())
             .and_then(|m| m.test_id.as_deref())

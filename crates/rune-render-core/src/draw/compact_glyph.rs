@@ -13,12 +13,18 @@
 //! and fitting 4x under WebGL2 / GLES 3.0's 16 KiB `MAX_UNIFORM_BLOCK_SIZE` floor.
 
 pub mod build;
+pub(crate) mod chunks;
 pub mod gpu;
 pub mod pipeline;
 mod plan;
 mod prepare;
+mod released_spatial;
+#[cfg(test)]
+mod chunk_tests;
 #[cfg(test)]
 mod lcd_fade_tests;
+#[cfg(test)]
+mod released_spatial_tests;
 #[cfg(test)]
 mod tests;
 

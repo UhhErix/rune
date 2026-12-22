@@ -162,6 +162,19 @@ impl Inh {
 /// `PaintKeep::inh_cold`) behind `Inh::cold`.
 #[derive(Clone, Copy, PartialEq)]
 #[doc(hidden)] pub struct InhCold {
+    /// The nearest hover group's rect in points (x0, y0, x1, y1): where a pointer hovers it.
+    /// Placed first alongside `snap_parent` / `group_hidden` / `in_scroll` so derived `PartialEq`
+    /// short-circuits before scanning rarer default fields (e.g. `color_matrix`).
+    #[doc(hidden)] pub group_rect: [f32; 4],
+    /// The parent's edges, for centring.
+    #[doc(hidden)] pub snap_parent: Option<state::pixel_snap::Parent>,
+    /// True when an ancestor's `El::group_opacity` is below its hovered level, so hits while
+    /// `effective_opacity <= 0.001` stay clipped to `group_rect`.
+    #[doc(hidden)] pub group_hidden: bool,
+    /// True inside an ancestor scroll viewport until reset by a stuck vertical header, anchored
+    /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
+    /// grid as reflowed subtrees.
+    #[doc(hidden)] pub in_scroll: bool,
     /// `El::stuck_fade`: how much of a stuck header's first child (its title) shows.
     #[doc(hidden)] pub first_fade: f32,
     #[doc(hidden)] pub fade: [f32; 4],
@@ -185,11 +198,6 @@ impl Inh {
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
     #[doc(hidden)] pub pressed: f32,
     #[doc(hidden)] pub press_to: Option<Color>,
-    /// The nearest hover group's rect in points (x0, y0, x1, y1): where a pointer hovers it.
-    #[doc(hidden)] pub group_rect: [f32; 4],
-    /// True when an ancestor's `El::group_opacity` is below its hovered level, so hits while
-    /// `effective_opacity <= 0.001` stay clipped to `group_rect`.
-    #[doc(hidden)] pub group_hidden: bool,
     /// `(scale, anchor, anchor_to)` of ancestors whose scales hold still from the root down.
     #[doc(hidden)] pub still: (f32, [f32; 2], [f32; 2]),
     /// `(scale, anchor, anchor_to)` of ancestors whose scales the app holds or drives.
@@ -229,10 +237,6 @@ impl Inh {
     #[doc(hidden)] pub exact_anchor_to_y: f64,
     /// True when `exact_anchor_y` / `exact_anchor_to_y` hold a scaled ancestor's pivot in scroll.
     #[doc(hidden)] pub has_exact_anchor: bool,
-    /// True inside an ancestor scroll viewport until reset by a stuck vertical header, anchored
-    /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
-    /// grid as reflowed subtrees.
-    #[doc(hidden)] pub in_scroll: bool,
     /// Active continuous rigid-translation correction (device px) inherited from an enclosing
     /// moving/settling scroll viewport or growth stack (`shift = rigid + rigid_corr`).
     #[doc(hidden)] pub rigid_corr: [f32; 2],
@@ -240,8 +244,6 @@ impl Inh {
     #[doc(hidden)] pub rigid_gliding: [bool; 2],
     /// Nearest scaled snap layer above or here, as an index plus one (0: none).
     #[doc(hidden)] pub snap_layer: u32,
-    /// The parent's edges, for centring.
-    #[doc(hidden)] pub snap_parent: Option<state::pixel_snap::Parent>,
     /// Presented bottom edge (device px) of an enclosing streaming growth row, so bordered cards
     /// marked with `El::growth_card` keep their rounded bottom border intact while growing.
     #[doc(hidden)] pub growth_bottom: Option<f32>,
@@ -298,6 +300,24 @@ impl InhCold {
         screen_units: crate::el::ScreenScale::NONE,
         clip_spill: None,
     };
+
+    /// Fast inline pre-filter for `PartialEq`: `false` guarantees `*self != *other` (using `==`
+    /// so `-0.0` and `NaN` match IEEE semantics). Checks `y0`/`x0` of `group_rect`, scroll/hover
+    /// flags, and `snap_parent` presence and resting origin before calling full `PartialEq`.
+    #[inline(always)]
+    #[doc(hidden)] pub fn may_eq(&self, other: &Self) -> bool {
+        self.group_rect[1] == other.group_rect[1]
+            && self.group_rect[0] == other.group_rect[0]
+            && self.in_scroll == other.in_scroll
+            && self.group_hidden == other.group_hidden
+            && match (&self.snap_parent, &other.snap_parent) {
+                (Some(a), Some(b)) => {
+                    a.rest.exact[1] == b.rest.exact[1] && a.rest.exact[0] == b.rest.exact[0]
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
 
     /// `El::paint_contained` at `o` (points): children snap against it, rounded on its own.
     #[inline]
@@ -648,12 +668,126 @@ fn clip_pair_bits_eq(a: ([f32; 4], [f32; 4]), b: ([f32; 4], [f32; 4])) -> bool {
     mods.len() as u32
 }
 
+/// Interns `cold` into `inh_cold` (1-based), returning `0` for `InhCold::DEFAULT` when
+/// `check_default` is true and reusing `parent_cold` or a matching slot in the 8-entry tail
+/// window. Takes `&InhCold` so the struct is copied only when pushing a new slot.
+#[inline(always)]
+#[doc(hidden)] pub fn store_inh_cold_in(
+    inh_cold: &mut Vec<InhCold>,
+    parent_cold: u32,
+    cold: &InhCold,
+    check_default: bool,
+) -> u32 {
+    if check_default {
+        if cold.may_eq(&InhCold::DEFAULT) && *cold == InhCold::DEFAULT {
+            return 0;
+        }
+    } else {
+        debug_assert!(*cold != InhCold::DEFAULT, "caller guaranteed non-default InhCold");
+    }
+    if parent_cold != 0
+        && inh_cold.get(parent_cold as usize - 1).is_some_and(|p| cold.may_eq(p) && p == cold)
+    {
+        return parent_cold;
+    }
+    let start = inh_cold.len().saturating_sub(8);
+    for (off, entry) in inh_cold[start..].iter().enumerate().rev() {
+        let id = (start + off) as u32 + 1;
+        if id != parent_cold && cold.may_eq(entry) && entry == cold {
+            return id;
+        }
+    }
+    inh_cold.push(*cold);
+    inh_cold.len() as u32
+}
+
 #[path = "inh/keys.rs"]
 mod keys;
 
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use keys::inh_key;
 #[doc(hidden)] pub use keys::{
-    inh_key_from_base, inh_keys, mix_growth_bottom, mix_rigid_glide, rigid_glide_mask,
+    inh_base_key, inh_key_from_base, inh_keys, mix_eff_opacity, mix_growth_bottom,
+    mix_rigid_glide, rigid_glide_mask,
 };
 #[doc(hidden)] pub use super::state::StickyFrameTable;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap_parent(x: f32, y: f32) -> state::pixel_snap::Parent {
+        let rest = state::pixel_snap::Rest { exact: [x, y, x + 10.0, y + 10.0], at: [0.0; 4] };
+        state::pixel_snap::Parent { rest, now: rest, left: [0.0; 4] }
+    }
+
+    #[test]
+    fn may_eq_matches_partial_eq_semantics_including_signed_zero_and_nan() {
+        let base = InhCold {
+            group_rect: [0.0, 0.0, 100.0, 20.0],
+            snap_parent: Some(snap_parent(0.0, 0.0)),
+            ..InhCold::DEFAULT
+        };
+        let neg_zero = InhCold {
+            group_rect: [-0.0, -0.0, 100.0, 20.0],
+            snap_parent: Some(snap_parent(-0.0, -0.0)),
+            ..InhCold::DEFAULT
+        };
+        assert!(base == neg_zero && base.may_eq(&neg_zero));
+
+        for other in [
+            InhCold { group_rect: [0.0, 1.0, 100.0, 20.0], ..base },
+            InhCold { group_rect: [1.0, 0.0, 100.0, 20.0], ..base },
+            InhCold { in_scroll: true, ..base },
+            InhCold { group_hidden: true, ..base },
+            InhCold { snap_parent: None, ..base },
+            InhCold { snap_parent: Some(snap_parent(0.0, 1.0)), ..base },
+            InhCold { snap_parent: Some(snap_parent(1.0, 0.0)), ..base },
+        ] {
+            assert!(!base.may_eq(&other) && base != other);
+        }
+
+        for other in [
+            InhCold { group_rect: [0.0, 0.0, 101.0, 20.0], ..base },
+            InhCold { blur: 2.0, ..base },
+            InhCold { blur: f32::NAN, ..base },
+        ] {
+            assert!(base.may_eq(&other) && base != other);
+        }
+
+        let nan_gr = InhCold { group_rect: [0.0, f32::NAN, 100.0, 20.0], ..base };
+        let nan_gr_copy = nan_gr;
+        let nan_sp = InhCold { snap_parent: Some(snap_parent(f32::NAN, 0.0)), ..base };
+        let nan_sp_copy = nan_sp;
+        assert!(!nan_gr.may_eq(&nan_gr_copy) && nan_gr != nan_gr_copy);
+        assert!(!nan_sp.may_eq(&nan_sp_copy) && nan_sp != nan_sp_copy);
+    }
+
+    #[test]
+    fn store_inh_cold_in_dedups_default_parent_and_tail_window() {
+        let mut table = Vec::new();
+        assert_eq!(store_inh_cold_in(&mut table, 0, &InhCold::DEFAULT, true), 0);
+        let neg_default = InhCold { blur: -0.0, ..InhCold::DEFAULT };
+        assert_eq!(store_inh_cold_in(&mut table, 0, &neg_default, true), 0);
+        assert!(table.is_empty());
+
+        let first = InhCold { group_rect: [0.0, 10.0, 100.0, 20.0], ..InhCold::DEFAULT };
+        assert_eq!(store_inh_cold_in(&mut table, 0, &first, true), 1);
+        assert_eq!(store_inh_cold_in(&mut table, 1, &first, false), 1);
+        assert_eq!(store_inh_cold_in(&mut table, 0, &first, false), 1);
+
+        for row in 1u32..=8 {
+            let entry = InhCold {
+                group_rect: [0.0, row as f32 * 20.0, 100.0, 20.0],
+                ..InhCold::DEFAULT
+            };
+            assert_eq!(store_inh_cold_in(&mut table, 0, &entry, false), row + 1);
+        }
+        assert_eq!(store_inh_cold_in(&mut table, 1, &first, false), 1);
+        let last = InhCold { group_rect: [0.0, 160.0, 100.0, 20.0], ..InhCold::DEFAULT };
+        assert_eq!(store_inh_cold_in(&mut table, 8, &last, false), 9);
+        assert_eq!(store_inh_cold_in(&mut table, 99, &last, false), 9);
+        assert_eq!(store_inh_cold_in(&mut table, 0, &first, false), 10);
+        assert_eq!(table.len(), 10);
+    }
+}

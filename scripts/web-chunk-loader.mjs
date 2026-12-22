@@ -7,12 +7,13 @@ export const SPLIT_LOAD_GLOBAL = '__runeSplitLoad';
 export const SPLIT_PREFETCH_GLOBAL = '__runeSplitPrefetch';
 export const SPLIT_CHUNKS_GLOBAL = '__runeSplitChunks';
 export const BUILD_ID_GLOBAL = '__runeBuildId';
-export const MAIN_IMPORT_MODULE = '__rune_main';
-export const SHARED_IMPORT_MODULE = '__rune_shared';
+export const MAIN_IMPORT_MODULE = 'm';
+export const SHARED_IMPORT_MODULE = 'h';
 export const BUILD_ID_SECTION = 'rune_build_id';
 export const DEFAULT_TIMEOUT_MS = 30_000;
 
 const SPLIT_MANIFEST = null;
+const publishedBuildIds = new WeakMap();
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 
@@ -119,7 +120,7 @@ export function readBuildIdFromBytes(raw) {
 }
 
 /**
- * Builds the `__rune_main` import namespace from `main`'s WebAssembly exports,
+ * Builds the `m` (`main`) import namespace from `main`'s WebAssembly exports,
  * forwarding `memory`, `__indirect_function_table`, `__stack_pointer`, and all
  * exported cross-module functions, globals, and shims.
  */
@@ -379,14 +380,14 @@ export function createSplitLoader(options = {}) {
     });
 
     function publishBuildId(buildId) {
-        if (destroyed) return;
-        publishedBuildId = buildId;
-        if (target) {
-            try {
-                target[BUILD_ID_GLOBAL] = buildId;
-            } catch {
-                // Ignore non-writable global objects.
-            }
+        if (destroyed || !target) return;
+        try {
+            if (target[SPLIT_LOAD_GLOBAL] !== fn) return;
+            publishedBuildId = buildId;
+            publishedBuildIds.set(fn, buildId);
+            target[BUILD_ID_GLOBAL] = buildId;
+        } catch {
+            // Ignore non-writable global objects.
         }
     }
 
@@ -846,7 +847,15 @@ export function createSplitLoader(options = {}) {
     const chunksFn = () => chunks();
     if (target) {
         try {
+            const prev = target[SPLIT_LOAD_GLOBAL];
             target[SPLIT_LOAD_GLOBAL] = fn;
+            if (target[SPLIT_LOAD_GLOBAL] === fn && prev !== fn && typeof prev === 'function') {
+                const prevId = publishedBuildIds.get(prev);
+                if (prevId !== undefined && target[BUILD_ID_GLOBAL] === prevId) {
+                    delete target[BUILD_ID_GLOBAL];
+                }
+                publishedBuildIds.delete(prev);
+            }
             target[SPLIT_PREFETCH_GLOBAL] = prefetchFn;
             target[SPLIT_CHUNKS_GLOBAL] = chunksFn;
         } catch {
@@ -867,7 +876,8 @@ export function createSplitLoader(options = {}) {
         }
         if (target) {
             try {
-                if (target[SPLIT_LOAD_GLOBAL] === fn) {
+                const isActive = target[SPLIT_LOAD_GLOBAL] === fn;
+                if (isActive) {
                     delete target[SPLIT_LOAD_GLOBAL];
                 }
                 if (target[SPLIT_PREFETCH_GLOBAL] === prefetchFn) {
@@ -876,13 +886,14 @@ export function createSplitLoader(options = {}) {
                 if (target[SPLIT_CHUNKS_GLOBAL] === chunksFn) {
                     delete target[SPLIT_CHUNKS_GLOBAL];
                 }
-                if (publishedBuildId !== null && target[BUILD_ID_GLOBAL] === publishedBuildId) {
+                if (isActive && publishedBuildId !== null && target[BUILD_ID_GLOBAL] === publishedBuildId) {
                     delete target[BUILD_ID_GLOBAL];
                 }
             } catch {
                 // Ignore non-writable global objects.
             }
         }
+        publishedBuildIds.delete(fn);
         publishedBuildId = null;
     }
 

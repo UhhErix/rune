@@ -7,7 +7,7 @@ use crate::el::Shell;
 #[cfg(target_os = "android")]
 use crate::frame::clock::FrameClock;
 #[cfg(target_os = "android")]
-use crate::platform::android::surface::AndroidSurface;
+use crate::platform::android::surface::{AndroidSurface, ChoreographerTarget};
 #[cfg(target_os = "android")]
 use crate::platform::embed::EmbedFrame;
 use crate::runtime::{Env, Waker};
@@ -129,6 +129,10 @@ impl TypedPage {
             core.host.file_dialogs = true;
             core.host.user_presence_host = true;
             core.host.text_menus = true;
+        }
+        #[cfg(any(target_os = "android", test))]
+        {
+            core.host.share_sheets = true;
         }
         let now = crate::time::now();
         core.wall_start = Some(now);
@@ -581,7 +585,7 @@ impl TypedPage {
         surface: &mut AndroidSurface,
         env: StackEnv,
         wake: &Waker,
-        target: Option<crate::time::Instant>,
+        target: ChoreographerTarget,
         refresh_hz: Option<f64>,
     ) -> Result<EmbedFrame, String> {
         self.ensure_runtime_inner(env, wake);
@@ -677,7 +681,7 @@ impl TypedPage {
         surface: &mut crate::platform::android::surface::cpu::CpuSurface,
         env: StackEnv,
         wake: &Waker,
-        target: Option<crate::time::Instant>,
+        target: ChoreographerTarget,
         refresh_hz: Option<f64>,
     ) -> Result<EmbedFrame, String> {
         self.ensure_runtime_inner(env, wake);

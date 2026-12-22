@@ -375,7 +375,7 @@ impl RuntimeCore {
                 motion,
                 color_motion,
                 follow_edge,
-                cold: follow_cold,
+                cold: follow_cold.into(),
                 ..Tx::default()
             };
             if self.tree.built
@@ -383,18 +383,7 @@ impl RuntimeCore {
                     .cold()
                     .is_some_and(|cold| !cold.text_flights.is_empty() || !cold.launches.is_empty())
             {
-                let tracing = self.tracing();
-                self.motion.capture_flights(
-                    &self.tree,
-                    self.tree.geom(&self.commit.layout),
-                    &mut self.paint,
-                    &mut self.text,
-                    self.env.scale,
-                    self.viewport,
-                    self.t,
-                    tracing,
-                    &mut follow_tx,
-                );
+                self.capture_flights_from_tx(&mut follow_tx);
             }
             self.commit.set_state_unchanged(false);
             let why = CommitWhy::DIRTY | if self.settled { CommitWhy::SETTLE } else { 0 };

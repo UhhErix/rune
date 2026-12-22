@@ -1,8 +1,9 @@
 //! Memory-bounded scaled decoding for large rasters:
 //! - Row-streamed linear-light area resampling for non-interlaced PNGs (avoids allocating a
 //!   full-size source RGBA buffer, so 50–200 MP PNGs decode within the default 256 MiB cap).
-//! - Direct RGB8 JPEG decoding via `rune-jpeg` when downscaling, avoiding a full-size RGBA8
-//!   intermediate buffer while applying APP2 ICC and EXIF orientation on the small output.
+//! - Row-streamed RGB8 JPEG decoding via `rune-jpeg` directly into `RowDownsampler` when
+//!   downscaling, avoiding a full-size source buffer while applying APP2 ICC per row before
+//!   linear-light resampling and EXIF orientation on the small output.
 //! - Web preflight resize-target computation so `createImageBitmap` can decode directly to the
 //!   target box on `wasm32`.
 
@@ -519,9 +520,9 @@ pub(crate) fn decode_png_scaled(
     }))
 }
 
-/// Direct RGB8 scaled JPEG decode via `rune-jpeg`, resampling directly to RGBA8 at `(target_w,
-/// target_h)`, applying APP2 ICC and EXIF orientation on the small output buffer, and polling
-/// `alive` mid-decode.
+/// Row-streamed RGB8 scaled JPEG decode via `rune-jpeg`, resampling directly into RGBA8 at
+/// `(target_w, target_h)`, applying APP2 ICC per row before resampling, applying EXIF orientation
+/// on the small output buffer, and polling `alive` every 64 rows.
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
 pub(crate) fn decode_jpeg_scaled(
     bytes: &[u8],
@@ -562,11 +563,16 @@ pub(crate) fn web_resize_target(
 /// Computes the SVG rasterization longest-side target for `resize`, covering both axes on
 /// `SurfaceFit::Fill` / `SurfaceFit::Stretch` and fitting inside the target box on
 /// `SurfaceFit::Fit`.
-fn svg_target_px(bytes: &[u8], target: crate::mips::ResizeTarget, limits: ImageLimits) -> u32 {
+fn svg_target_px(
+    bytes: &[u8],
+    target: crate::mips::ResizeTarget,
+    limits: ImageLimits,
+    fonts: &crate::cache::SvgFontSnapshot,
+) -> u32 {
     if !target.preserve_intrinsic {
         return target.max_px();
     }
-    let Ok((iw, ih)) = crate::svg::svg_preflight_dimensions(bytes, limits) else {
+    let Ok((iw, ih)) = crate::cache::svg_fonts::preflight_dimensions(bytes, limits, fonts) else {
         return target.max_px();
     };
     if iw == 0 || ih == 0 {
@@ -590,11 +596,12 @@ pub(crate) fn decode_svg_resized_alive(
     bytes: &[u8],
     target: crate::mips::ResizeTarget,
     limits: ImageLimits,
+    fonts: &crate::cache::SvgFontSnapshot,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<crate::Decoded, ImageError>> {
-    let svg_px = svg_target_px(bytes, target, limits);
+    let svg_px = svg_target_px(bytes, target, limits, fonts);
     let (mut w, mut h, intrinsic, mut rgba) =
-        match crate::svg::svg_rgba_with_size_and_limits(bytes, svg_px, limits) {
+        match crate::cache::svg_fonts::rgba_with_size_and_limits(bytes, svg_px, limits, fonts) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };

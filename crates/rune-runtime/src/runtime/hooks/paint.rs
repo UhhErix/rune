@@ -46,7 +46,7 @@ pub use slot_ops::{
     has_node_caches, headless_geom_only, idle_fast_base_eligible, idle_fast_snapshot, idle_stamp,
     image_resume_pending, invalidate_idle, invalidate_idle_and_can_reuse_keep_same_frame,
     invalidate_keep_and_idle, invalidate_resident_cache_idle, invalidate_upload_prefix,
-    keep_built_srgb_blend, keep_retained_bytes, keep_subtree_end_for_gen, last_frame_exec_path,
+    keep_built_srgb_blend, keep_rec_has_instances, keep_retained_bytes, keep_subtree_end_for_gen, last_frame_exec_path,
     last_frame_paint_passes, note_atlas_miss_glyphs, note_same_id_topo,
     on_animated_images_paused_changed, on_identity_nodes_gen, paint_keep_stats,
     record_pixels_build_skip, record_quiet_idle_skip, record_quiet_loop_skip,
@@ -63,30 +63,10 @@ pub use slot_ops::{idle_skip_counts, keep_track_reasons};
 pub use subtables::native_view_paint_hook_registered;
 #[doc(hidden)]
 pub use subtables::{
-    DEFAULT_ICON_PAINT_HOOKS, DEFAULT_NATIVE_VIEW_CONTROL, DEFAULT_RETAINED_PRESENT_HOOKS,
-    DEFAULT_VECTOR_PAINT_HOOKS, IconPaintHooks, NativeViewPaintControl, RetainedPresentHooks,
-    VectorPaintHooks, can_pose_only_frame, ensure_present_bridge,
-    finish_retained_pose_wheel_burst, has_active_retained_layers, has_presenter, icon_paint,
-    invalidate_pose_for_programmatic_scroll, lazy_pose_arm_viewport, note_wheel_rejected_for_pose,
-    present_clock_s, present_event_time_s, present_pose_telemetry, register_icon_bootstrap,
+    DEFAULT_ICON_PAINT_HOOKS, DEFAULT_NATIVE_VIEW_CONTROL, DEFAULT_VECTOR_PAINT_HOOKS,
+    IconPaintHooks, NativeViewPaintControl, VectorPaintHooks, icon_paint, register_icon_bootstrap,
     register_icon_paint, register_native_view_bootstrap, register_native_view_control,
-    register_native_view_paint, register_retained_present, register_retained_present_bootstrap,
-    register_vector_bootstrap, register_vector_paint,
-    request_lazy_pose_arm_for_passthrough_wheel, request_lazy_pose_arm_for_touch_coast,
-    retained_scroll_observers_settled, route_programmatic_scroll_to_retained_pose,
-    route_touch_scroll_to_retained_pose, route_wheel_notch_to_retained_pose,
-    route_wheel_to_retained_pose, step_retained_pose_only, step_retained_present_after_motion,
-    sync_captured_drawn_rects_latest, sync_presented_scroll_chrome_for_input,
-    sync_retained_present_for_upload, vector_paint, verify_armed_virtual_window_live_for_slide,
-    armed_pose_idle_unchanged, can_pose_only_frame_ignoring_poll, can_pre_poll_for_pose,
-    clear_retained_pose_chrome_watch, dirty_images_safe_for_pose_only, has_busy_retained_layers,
-    has_continuous_pose_blocker, has_pending_present_confirmations,
-    has_uncomposited_retained_frame, invalidate_armed_pose_from_host,
-    last_composited_present_frame_id, pre_poll_for_pose, prepare_pose_arm_staging,
-    reconcile_retired_pose_frame,
-    record_pose_gate_rejection, retained_present_animating, retained_present_wake_deadline,
-    retire_and_reconcile_failed_pose, step_retained_pose_only_with_driver,
-    viewport_allows_pose_only_scroll, wants_pending_pose_arm,
+    register_native_view_paint, register_vector_bootstrap, register_vector_paint, vector_paint,
 };
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 #[doc(hidden)]
@@ -211,7 +191,6 @@ pub struct PaintHooks {
     #[doc(hidden)] pub fill_text_near_for: fn(&mut RuntimeCore, &Action),
     #[doc(hidden)] pub fill_text_near_node: fn(&mut RuntimeCore, usize),
     #[doc(hidden)] pub step_retired_text: fn(&mut RuntimeCore, bool) -> bool,
-    #[doc(hidden)] pub sync_scroll_observers_before_build: fn(&mut RuntimeCore, &mut dyn AppDriver, bool, bool, &mut u16, &mut Option<f64>, &mut bool) -> bool,
     #[doc(hidden)] pub push_shadow: fn(&mut Vec<Instance>, &Shadow, Color, &Caster),
     #[doc(hidden)] pub rest: fn(&mut PaintState, usize, usize, [usize; 5], usize, usize, bool, &types::TreeState),
     #[doc(hidden)] pub clear_isolated_caches: fn(&mut PaintState),
@@ -317,7 +296,6 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     fill_text_near_for: |_, _| {},
     fill_text_near_node: |_, _| {},
     step_retired_text: |_, _| false,
-    sync_scroll_observers_before_build: |_, _, _, _, _, _, _| false,
     push_shadow: |_, _, _, _| {},
     rest: |_, _, _, _, _, _, _, _| {},
     clear_isolated_caches: |_| {},
@@ -455,7 +433,6 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn fill_text_near_node(rt: &mut RuntimeCore, target: usize) { (table().fill_text_near_node)(rt, target) }
 #[inline] #[doc(hidden)] pub fn step_retired_text(rt: &mut RuntimeCore, quiet_skip: bool) -> bool { (table().step_retired_text)(rt, quiet_skip) }
 #[allow(clippy::too_many_arguments)]
-#[inline] #[doc(hidden)] pub fn sync_scroll_observers_before_build(rt: &mut RuntimeCore, app: &mut dyn AppDriver, completions_queued: bool, observer_snaps: bool, sources: &mut u16, waits: &mut Option<f64>, animating: &mut bool) -> bool { (table().sync_scroll_observers_before_build)(rt, app, completions_queued, observer_snaps, sources, waits, animating) }
 #[inline] #[doc(hidden)] pub fn push_shadow(out: &mut Vec<Instance>, sh: &Shadow, color: Color, cast: &Caster) { (table().push_shadow)(out, sh, color, cast) }
 #[allow(clippy::too_many_arguments)]
 fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {

@@ -174,7 +174,7 @@ fn streaming_sibling_update_preserves_reused_text_layouts_and_skips_lay_out_text
     let _ = take_lay_out_text_calls();
     rt.update(|s, _| s.tick += 1);
     rt.frame(1.0 / 60.0);
-    assert_eq!(take_lay_out_text_calls(), 1, "only the 1 streaming sibling should run lay_out_text");
+    assert_eq!(take_lay_out_text_calls(), 0, "reused rows and the Taffy-measured wrapped streaming sibling should skip lay_out_text");
     assert_eq!(rt.paint_keep_mismatches(), 0);
     assert!(Rc::ptr_eq(node_by_key(&rt, "trunc_0").text_layout().unwrap().single().unwrap(), &trunc0_before));
     assert!(Rc::ptr_eq(node_by_key(&rt, "wrap_0").text_layout().unwrap().single().unwrap(), &wrap0_before));
@@ -890,4 +890,68 @@ fn can_keep_reused_text_layout_and_take_moved_direct_invariants() {
     assert!(sec_slot.is_moved_stub() && sec_slot.text_layout().is_none());
     assert!(moved_sec.text_layout().is_none(), "Node::take_moved must clear text_layout on secure nodes");
     assert!(moved_sec.elided.is_none(), "Node::take_moved must clear elided on secure nodes");
+}
+
+#[test]
+fn take_moved_inner_preserves_secure_clearing_and_clears_rare_run_layout() {
+    #[derive(Clone)]
+    struct S {
+        edit: TextEdit,
+        run: Run,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .w(240.0)
+            .child(text("Wrapped plain text").key("plain").w_full().wrap())
+            .child(text("Secret value").key("sec").secure())
+            .child(text("A").key("run_0").font(style).advance_in(&s.run, 0))
+            .child(text("B").key("run_1").font(style).advance_in(&s.run, 1))
+            .child(text_input(&s.edit, style).key("sec_inp").w(180.0))
+    }
+
+    let mut rt = Runtime::new(
+        S { edit: TextEdit::new("pw").secure(), run: Run::new("AB") },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.core().tree.has_secure_nodes);
+
+    let plain = node_by_key(&rt, "plain");
+    let sec = node_by_key(&rt, "sec");
+    let sec_inp = node_by_key(&rt, "sec_inp");
+    assert!(!plain.is_secure());
+    assert!(sec.is_secure());
+    assert!(sec_inp.is_secure());
+
+    let mut plain_slot = plain.clone();
+    let moved_plain = Node::take_moved_inner(&mut plain_slot, false);
+    assert!(plain_slot.is_moved_stub() && moved_plain.text_layout().is_some());
+
+    let mut run_slot = node_by_key(&rt, "run_0").clone();
+    assert!(run_slot.run_layout.is_some());
+    let moved_run = Node::take_moved_inner(&mut run_slot, false);
+    assert!(run_slot.is_moved_stub() && moved_run.text_layout().is_some());
+    assert!(moved_run.run_layout.is_none());
+
+    let mut sec_run = node_by_key(&rt, "run_0").clone();
+    sec_run.cold_mut().a11y.secure = true;
+    let moved_sec_run = Node::take_moved_inner(&mut sec_run, true);
+    assert!(moved_sec_run.text_layout().is_none() && moved_sec_run.run_layout.is_none());
+
+    let mut sec_slot = sec.clone();
+    let moved_sec = Node::take_moved_inner(&mut sec_slot, true);
+    assert!(moved_sec.text_layout().is_none() && moved_sec.elided.is_none());
+
+    let mut red_slot = plain.clone();
+    red_slot.text_mut().unwrap().redacted = true;
+    assert!(red_slot.is_secure());
+    let moved_red = Node::take_moved_inner(&mut red_slot, true);
+    assert!(moved_red.text_layout().is_none() && moved_red.elided.is_none());
+
+    rt.set_viewport((260.0, 200.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().tree.has_secure_nodes);
 }

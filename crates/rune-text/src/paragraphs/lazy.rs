@@ -296,10 +296,10 @@ impl TextSystem {
             h.finish()
         };
         if let Some(m) = self.ascii.get(&key) { return m.clone(); }
-        let sample: String = (0x21u8..0x7f).flat_map(|b| [b as char, ' ']).collect();
+        const SAMPLE_ASCII: &str = "! \" # $ % & ' ( ) * + , - . / 0 1 2 3 4 5 6 7 8 9 : ; < = > ? @ A B C D E F G H I J K L M N O P Q R S T U V W X Y Z [ \\ ] ^ _ ` a b c d e f g h i j k l m n o p q r s t u v w x y z { | } ~ ";
         let base_in = TextInput { wrap_anywhere, element_features, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain("", &[], style) };
         self.engine_scratch.shaper.clear_last_ascii_table();
-        let l = self.layout_input(&TextInput { content: &sample, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
+        let l = self.layout_input(&TextInput { content: SAMPLE_ASCII, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
         let raw_table = self.engine_scratch.shaper.take_last_ascii_table()
             .filter(|(_, px_scale)| px_scale.is_finite() && *px_scale > 0.0);
         let sample_features: Option<Box<[rune_font::Feature]>> = raw_table
@@ -336,7 +336,7 @@ impl TextSystem {
                     let sm = l.shaped.span_metrics.first()?;
                     AsciiShapePlan::new(table, px_scale, sm.letter_spacing, sm.word_spacing, face)
                 });
-            let (mut advance, mut plan_ok, mut seen, sb) = ([f32::NAN; 95], plan.is_some(), 0usize, sample.as_bytes());
+            let (mut advance, mut plan_ok, mut seen, sb) = ([f32::NAN; 95], plan.is_some(), 0usize, SAMPLE_ASCII.as_bytes());
             for cluster in run.clusters() {
                 let r = cluster.text_range();
                 let b = *sb.get(r.start)?;
@@ -615,7 +615,8 @@ impl TextSystem {
         let (mut moved, mut shaped_any, mut split_any, mut all_single_line) = (false, false, false, true);
         let mut unclean_added = 0u32;
         let can_mark_clean = !meta.has_widgets && meta.text_indent == 0.0 && meta.line_layouts.is_empty() && self.font_state.script_fallbacks.is_empty() && !self.has_measurer();
-        let can_share_fill = !meta.has_widgets && meta.hanging_indent.is_none() && !lazy.byte_order;
+        // A row's own leading whitespace sets its hanging indent, so equal rows still lay out alike.
+        let can_share_fill = !meta.has_widgets && matches!(meta.hanging_indent, HangingIndent::None | HangingIndent::LeadingWhitespace { .. }) && !lazy.byte_order;
         let can_share_wrapped = can_share_fill && prev_exact_int_y && lazy.ascii.height.is_finite() && lazy.ascii.height.fract() == 0.0 && meta.max_width.is_some_and(|w| w.is_finite() && w > 0.0);
         let mut reuse_slots: [Option<FillReuseSlot>; 4] = [const { None }; 4];
         let mut spans_scratch: Vec<Span> = Vec::new();
@@ -626,7 +627,7 @@ impl TextSystem {
                 split_any = true;
                 let old_para_len = paragraphs.len();
                 let old_widths = paragraphs[k].widths;
-                let lines = split::split_run(lazy, meta.max_width, meta.align, paragraphs, k, shifts.delta_at(k), rows, self.shaped_epoch, self.font_state.family_features_hash, meta.lazy_unique);
+                let lines = split::split_run(lazy, meta.max_width, meta.align, meta.hanging_indent, paragraphs, k, shifts.delta_at(k), rows, self.shaped_epoch, self.font_state.family_features_hash, meta.lazy_unique);
                 let added = lines.len();
                 debug_assert!(added >= 1);
                 update_top2_for_replace(&mut w_top2, old_widths[0], lines.iter().map(|q| q.widths[0]));

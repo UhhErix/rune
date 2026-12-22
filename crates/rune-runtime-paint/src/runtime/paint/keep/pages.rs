@@ -149,6 +149,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         let preserve_keep = k.on
             && k.recording
+            && !k.off_once
             && k.scan_flags.len() == n
             && k.own_at.len() == n
             && k.end.len() == n
@@ -169,7 +170,6 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         k.open_starts.clear();
         k.has_lifted = false;
         k.in_lifted = false;
-        k.retained.clear_cur();
         k.clip_remap.fill(0);
         k.cold_remap.fill(0);
         k.shifted_cold_remap.fill(shift::ShiftedColdEntry::default());
@@ -178,12 +178,16 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         k.sticky_remap.fill(0);
         k.cur_nodes_gen = None;
         k.cur_bank_stamps.clear();
+        k.bank.on_retry();
         if !preserve_keep {
             k.cur_max_id = 0;
+        } else if !k.cur_scene_stamps.is_empty() {
+            k.cur_scene_stamps.fill(buffers::SceneStamp::NONE);
         }
         k.hi = 0;
         k.kept = 0;
         k.unshifted_kept = 0;
+        k.clear_clean_inst_spans();
         k.reset_pass_telemetry();
         k.record_retained_retry();
         k.base_cache = None;
@@ -230,7 +234,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
             && !bridge.fallback_fresh_ids.is_empty()
         {
             for i in 0..n {
-                let is_retried = self.tree.nodes[i]
+                let is_retried = self.tree.node(i)
                     .cold
                     .get()
                     .and_then(|c| c.retained_layer.as_deref())
@@ -238,9 +242,21 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
                         bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == spec.id)
                     });
                 if is_retried {
-                    let end = (keep.end[i] as usize).min(n).max(i + 1);
-                    for f in &mut keep.scan_flags[i..end] {
-                        *f &= !SCAN_CLEAN;
+                    if self.tree.topo_is_synced() {
+                        let root_present = self.tree.is_present(i);
+                        let mut cur = self.tree.walk_preorder_skip(i);
+                        while let Some(j) = cur.next() {
+                            if root_present && self.tree.is_exiting(j) {
+                                cur.skip_subtree(j);
+                                continue;
+                            }
+                            keep.scan_flags[j] &= !SCAN_CLEAN;
+                        }
+                    } else {
+                        let end = (keep.end[i] as usize).min(n).max(i + 1);
+                        for f in &mut keep.scan_flags[i..end] {
+                            *f &= !SCAN_CLEAN;
+                        }
                     }
                     keep.scan_flags[i] |= RETRY_DIRTY;
                     any_dirty = true;
@@ -248,11 +264,11 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
             }
         }
         if any_dirty {
-            for i in (0..n).rev() {
+            let mut rev = crate::runtime::paint::helpers::RevAllSlots::new(&self.tree);
+            while let Some(i) = rev.next(&self.tree) {
                 if (keep.scan_flags[i] & RETRY_DIRTY) != 0 {
                     keep.scan_flags[i] &= !RETRY_DIRTY;
-                    if let Some(p) = self.tree.nodes[i].parent() {
-                        debug_assert!(p < i);
+                    if let Some(p) = self.tree.node(i).parent() {
                         keep.scan_flags[p] = (keep.scan_flags[p] & !SCAN_CLEAN) | RETRY_DIRTY;
                     }
                 }

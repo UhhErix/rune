@@ -22,19 +22,39 @@ impl LightRenderer {
     ) -> bool {
         let any_emit = scene.prims.iter().any(|p| p.flags() & FLAG_EMISSIVE != 0) || scene.emission.is_some();
         if scene.lights.is_empty() && !(any_emit && scene.settings.gi.is_some()) {
+            self.release_gi_targets();
+            if self.prims.shrink_if_oversized(device, 0, PRIM_MIN_BYTES) {
+                self.rebind_prims(device);
+                self.scene_bg.clear();
+                self.comp_bg.clear();
+                self.t.uploads.a = None;
+            }
             return false;
         }
         let s = &scene.settings;
-        if self.prims.ensure(device, scene.prims.len()) {
+        let used_bytes = (scene.prims.len() as u64).saturating_mul(std::mem::size_of::<Prim>() as u64);
+        let mut prims_replaced = self.prims.shrink_if_oversized(device, used_bytes, PRIM_MIN_BYTES);
+        prims_replaced |= self.prims.ensure(device, scene.prims.len());
+        if prims_replaced {
             self.rebind_prims(device);
+            self.scene_bg.clear();
+            self.comp_bg.clear();
+            self.t.uploads.a = None;
         }
-        if !scene.prims.is_empty() {
-            self.staging.write_buffer(self.prims.buffer(), 0, bytemuck::cast_slice(scene.prims));
-        }
+        self.t.uploads.sync_lost(self.staging.lost());
+        targets::upload_slice_if_changed(
+            &self.staging,
+            self.prims.buffer(),
+            bytemuck::cast_slice(scene.prims),
+            &mut self.t.uploads.a,
+        );
         let nl = scene.lights.len().min(MAX_LIGHTS);
-        if nl > 0 {
-            self.staging.write_buffer(&self.lights, 0, bytemuck::cast_slice(&scene.lights[..nl]));
-        }
+        targets::upload_slice_if_changed(
+            &self.staging,
+            &self.lights,
+            bytemuck::cast_slice(&scene.lights[..nl]),
+            &mut self.t.uploads.b,
+        );
         let zmax = scene.prims.iter().filter(|p| p.flags() & FLAG_OCCLUDER != 0).fold(0.0f32, |m, p| m.max(p.z[1]));
         let shafts = scene.lights.iter().any(|l| l.extra[0] > 0.0);
         let gi = s.gi.filter(|g| any_emit || (g.bounce > 0.0 && nl > 0));
@@ -49,7 +69,11 @@ impl LightRenderer {
             self.gi_targets(device);
             if self.inspect {
                 self.own_targets(device);
+            } else {
+                self.release_own_targets();
             }
+        } else {
+            self.release_gi_targets();
         }
         self.timed = self.timing() && self.timestamps;
         if self.timed && self.query.is_none() {
@@ -68,7 +92,8 @@ impl LightRenderer {
             bg: [s.background_gloss, s.background_roughness, s.contact_ao, s.rim],
             ext: [s.albedo_floor, g.emission, packed.headroom, 0.0],
         };
-        self.staging.write_buffer(&self.frame, 0, bytemuck::bytes_of(&fu.to_words()));
+        let words = fu.to_words();
+        self.t.uploads.write_uniform(&self.staging, &self.uniforms, bytemuck::bytes_of(&words));
         self.staging.flush(encoder);
 
         let query = self.query.as_ref().filter(|_| self.timed);
@@ -207,7 +232,7 @@ impl LightRenderer {
                 device,
                 &self.comp_bgl,
                 [
-                    self.frame.as_entire_binding(),
+                    frame_binding(&self.uniforms),
                     self.prims.as_entire_binding(),
                     self.lights.as_entire_binding(),
                     tv(base),

@@ -284,6 +284,9 @@ fn derived_nowrap_row_eligible(
     {
         return true;
     }
+    if n.has_inline_transition() || n.has_inline_frame_motion() {
+        return true;
+    }
     if let Some(c) = n.cold.get() {
         if c.transition.is_some() || c.static_scale != 1.0 {
             return true;

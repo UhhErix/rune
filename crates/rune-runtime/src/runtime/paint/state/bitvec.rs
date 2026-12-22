@@ -155,6 +155,50 @@ impl BitVec {
         BitVecOnes { words: &self.words, word_idx: 0, cur: 0 }
     }
 
+    /// Collects sorted, disjoint, half-open `[start, end)` runs of set bits strictly below
+    /// `max_end` into `out` (after clearing `out`). Returns `false` and clears `out` if more than
+    /// `max_runs` runs exist.
+    #[doc(hidden)] pub fn collect_one_runs(&self, max_end: usize, max_runs: usize, out: &mut Vec<(u32, u32)>) -> bool {
+        out.clear();
+        let limit = self.len.min(max_end);
+        if limit == 0 {
+            return true;
+        }
+        let n_words = limit.div_ceil(64);
+        let rem_bits = limit & 63;
+        for (wi, &word) in self.words[..n_words].iter().enumerate() {
+            let mut rem = if rem_bits != 0 && wi + 1 == n_words {
+                word & ((1u64 << rem_bits) - 1)
+            } else {
+                word
+            };
+            if rem == 0 {
+                continue;
+            }
+            let base = (wi << 6) as u32;
+            while rem != 0 {
+                let lo = rem.trailing_zeros();
+                let shifted = rem >> lo;
+                let run = shifted.trailing_ones();
+                let start = base + lo;
+                let end = start + run;
+                let next = lo + run;
+                rem = if next == 64 { 0 } else { (shifted >> run) << next };
+                if let Some(last) = out.last_mut()
+                    && last.1 == start
+                {
+                    last.1 = end;
+                } else if out.len() < max_runs {
+                    out.push((start, end));
+                } else {
+                    out.clear();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     #[inline]
     #[doc(hidden)] pub fn extend_bools_into(&self, out: &mut Vec<bool>) {
         out.reserve(self.len);
@@ -299,13 +343,60 @@ impl PaintState {
     }
 
     /// Materializes `row_dy`, `row_h`, and `row_mask` for `n_nodes` on the first active growth
-    /// stack in the frame; stays empty (`len == 0`, unallocated until first use) otherwise.
+    /// stack in the frame; marks `growth_dirty_overflow` so untracked callers fail closed.
     #[inline]
     #[doc(hidden)] pub fn ensure_growth_rows(&mut self, n_nodes: usize) {
+        self.growth_dirty_nodes.clear();
+        self.growth_dirty_overflow = true;
+        self.ensure_growth_rows_tracked(n_nodes);
+    }
+
+    /// Like [`Self::ensure_growth_rows`], preserving sparse `growth_dirty_nodes` tracking for
+    /// callers that record every non-default write via [`Self::mark_growth_dirty`].
+    #[inline]
+    #[doc(hidden)] pub fn ensure_growth_rows_tracked(&mut self, n_nodes: usize) {
         if self.row_dy.is_empty() && n_nodes > 0 {
             self.row_dy.resize(n_nodes, 0.0);
             self.row_h.resize(n_nodes, -1.0);
             self.row_mask.resize(n_nodes, -1.0);
+        }
+    }
+
+    /// Records `i` as having a non-default growth-row buffer entry this frame, spilling to
+    /// `growth_dirty_overflow` once the sparse cap is exceeded.
+    #[inline]
+    #[doc(hidden)] pub fn mark_growth_dirty(&mut self, i: usize) {
+        if self.growth_dirty_overflow {
+            return;
+        }
+        let Ok(idx) = u32::try_from(i) else {
+            self.growth_dirty_nodes.clear();
+            self.growth_dirty_overflow = true;
+            return;
+        };
+        if self.growth_dirty_nodes.last().copied() == Some(idx) {
+            return;
+        }
+        if self.growth_dirty_nodes.len() < super::SPARSE_GROWTH_DIRTY_LIMIT * 2 {
+            self.growth_dirty_nodes.push(idx);
+        } else {
+            self.growth_dirty_nodes.clear();
+            self.growth_dirty_overflow = true;
+        }
+    }
+
+    /// Sorts and deduplicates `growth_dirty_nodes`, spilling when distinct nodes exceed
+    /// [`super::SPARSE_GROWTH_DIRTY_LIMIT`].
+    #[inline]
+    #[doc(hidden)] pub fn finish_growth_dirty(&mut self) {
+        if self.growth_dirty_overflow || self.growth_dirty_nodes.is_empty() {
+            return;
+        }
+        rune_core::sort::sort_u32(&mut self.growth_dirty_nodes);
+        self.growth_dirty_nodes.dedup();
+        if self.growth_dirty_nodes.len() > super::SPARSE_GROWTH_DIRTY_LIMIT {
+            self.growth_dirty_nodes.clear();
+            self.growth_dirty_overflow = true;
         }
     }
 

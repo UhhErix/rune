@@ -289,23 +289,47 @@ fn query_dwm_grid(now: std::time::Instant) -> Option<crate::window::poll_pace::V
     paint_wake::repaint_owed(hwnd)
 }
 
-/// Raises D3D12's "D3D Background Thread"s, once, from idle priority to below normal, on a thread of
-/// its own. D3D12 starts them at idle priority (base 1) for the driver's shader work, and a thread
-/// has to run to end: on a busy machine they sat Ready, never scheduled, after the process was
-/// ended (a kill, the uninstaller closing running copies), keeping it alive for seconds, once
-/// 106 s. Called once a first GPU frame is done; a second pass 2 s later takes any D3D12 started
-/// since. Returns how many it raised.
+/// Raises D3D12's "D3D Background Thread"s, once, from idle priority to below normal, on the
+/// shared `rune_core::task` pool (falling back to a `rune-unidle` OS thread if dispatch fails).
+/// D3D12 starts them at idle priority (base 1) for the driver's shader work, and a thread has to
+/// run to end: on a busy machine they sat Ready, never scheduled, after the process was ended (a
+/// kill, the uninstaller closing running copies), keeping it alive for seconds, once 106 s. Called
+/// once a first GPU frame is done; a second pass is scheduled 2 s later via
+/// `rune_core::task::spawn_after` to catch any D3D12 started since without parking a thread in
+/// `sleep`.
 #[doc(hidden)] pub fn unidle_d3d_threads_soon() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        std::thread::Builder::new()
-            .name("rune-unidle".into())
-            .spawn(|| {
-                unidle_d3d_threads();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                unidle_d3d_threads();
-            })
-            .ok();
+        const NAME: &str = "rune-unidle";
+        const DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+        if rune_core::task::spawn(NAME, || {
+            unidle_d3d_threads();
+        })
+        .is_err()
+        {
+            std::thread::Builder::new()
+                .name(NAME.into())
+                .spawn(|| {
+                    unidle_d3d_threads();
+                    std::thread::sleep(DELAY);
+                    unidle_d3d_threads();
+                })
+                .ok();
+            return;
+        }
+        if rune_core::task::spawn_after(NAME, DELAY, || {
+            unidle_d3d_threads();
+        })
+        .is_err()
+        {
+            std::thread::Builder::new()
+                .name(NAME.into())
+                .spawn(|| {
+                    std::thread::sleep(DELAY);
+                    unidle_d3d_threads();
+                })
+                .ok();
+        }
     });
 }
 
@@ -345,15 +369,31 @@ fn query_dwm_grid(now: std::time::Instant) -> Option<crate::window::poll_pace::V
 
 /// Raises this process's threads whose name passes `named` and whose priority is under `floor` to
 /// `floor` (a `THREAD_PRIORITY_*`); returns how many. Walks only this process's threads.
-#[allow(unsafe_code)]
 pub fn raise_threads(named: impl Fn(&str) -> bool, floor: i32) -> usize {
+    raise_threads_inner(Some(&named), floor)
+}
+
+/// Raises this process's threads whose priority is under `floor` (a `THREAD_PRIORITY_*`) to
+/// `floor` without querying thread descriptions (so unnamed or inaccessible-description threads
+/// are never skipped and no `GetThreadDescription` / UTF-16 allocation runs); returns how many.
+/// Walks only this process's threads.
+pub(crate) fn raise_all_threads(floor: i32) -> usize {
+    raise_threads_inner(None, floor)
+}
+
+#[allow(unsafe_code)]
+fn raise_threads_inner(named: Option<&dyn Fn(&str) -> bool>, floor: i32) -> usize {
     use rune_win32::Win32::System::Threading::{GetThreadPriority, SetThreadPriority};
+    // `THREAD_PRIORITY_ERROR_RETURN` (`MAXLONG` in `winbase.h`; not exported by `rune-win32`).
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
     let mut raised = 0;
     for_each_own_thread(|thread| {
         // SAFETY: a thread handle `for_each_own_thread` opened for querying and setting.
         unsafe {
-            if GetThreadPriority(thread) < floor
-                && thread_name(thread).is_some_and(|n| named(&n))
+            let prio = GetThreadPriority(thread);
+            if prio != THREAD_PRIORITY_ERROR_RETURN
+                && prio < floor
+                && named.is_none_or(|pred| thread_name(thread).is_some_and(|n| pred(&n)))
                 && SetThreadPriority(thread, floor) != 0
             {
                 raised += 1;

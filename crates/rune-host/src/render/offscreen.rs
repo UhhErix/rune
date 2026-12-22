@@ -22,113 +22,7 @@ impl super::Renderer {
         target: &Offscreen,
         rt: &mut crate::Runtime<S>,
     ) {
-        let _ = self.render_runtime_core_to_offscreen(device, queue, target, rt.core_mut(), |_| {});
-    }
-
-    /// Arms and draws the single-layer GPU pose fast path into `target` through the reconciled
-    /// default UI pass (`StagedPoseOp::ArmAndDraw`).
-    #[doc(hidden)]
-    pub fn arm_retained_pose_to_offscreen<S: 'static>(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        target: &Offscreen,
-        rt: &mut crate::Runtime<S>,
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        let size = (target.width, target.height);
-        let core = rt.core_mut();
-        self.upload_images(device, queue, &mut core.images);
-        #[cfg(feature = "native-surface")]
-        super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, core, size);
-        let (atlas_epoch, binding_epoch) = self.pose_epochs();
-        let (plan, base_stream_rev) = {
-            let bridge = core
-                .paint
-                .present
-                .as_deref()
-                .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?;
-            let frame = bridge
-                .latest_frame()
-                .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?;
-            let (_, plan) = bridge.plan_arm_single_layer(
-                &frame,
-                [size.0, size.1],
-                atlas_epoch,
-                binding_epoch,
-            )?;
-            (plan, bridge.base_stream_rev())
-        };
-        self.stage_pose_op_if_latched(
-            device,
-            super::pose::StagedPoseOp::ArmAndDraw {
-                plan,
-                base_stream_rev,
-            },
-        );
-        let clear = core.clear_color_for([size.0 as f32, size.1 as f32]);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        crate::compose::draw_default_ui(
-            self,
-            device,
-            queue,
-            &mut encoder,
-            &target.view,
-            core,
-            size,
-            clear,
-        );
-        target.copy(&mut encoder);
-        let _ = self.submit(queue, encoder);
-        self.sync_confirmed_tiled_residency(&mut core.text.atlas);
-        if !self.is_pose_armed() {
-            return Err(crate::present::PoseRejectReason::SubmitFailed);
-        }
-        Ok(plan)
-    }
-
-    /// Steps one `PoseOnly` runtime frame, encodes its 16-byte content projection + bounded
-    /// scroll-chrome instance writes into `target`, submits, and settles telemetry.
-    #[doc(hidden)]
-    pub fn step_retained_pose_to_offscreen<S: 'static>(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        target: &Offscreen,
-        rt: &mut crate::Runtime<S>,
-    ) -> Result<
-        (crate::present::PosePlan, crate::present::PoseSubmit),
-        crate::present::PoseRejectReason,
-    > {
-        rt.core().can_pose_only_frame()?;
-        let size = (target.width, target.height);
-        let (atlas_epoch, binding_epoch) = self.pose_epochs();
-        let plan =
-            rt.core_mut()
-                .step_retained_pose_only([size.0, size.1], atlas_epoch, binding_epoch)?;
-        let clear = rt.core().clear_color_for([size.0 as f32, size.1 as f32]);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let Some(submit) =
-            self.draw_pose_only_with_stats(device, queue, &mut encoder, &target.view, clear, plan)
-        else {
-            self.disarm_pose();
-            rt.core_mut().retire_and_reconcile_failed_pose(
-                plan.encoded_frame_id,
-                crate::present::PoseRejectReason::SubmitFailed,
-            );
-            for id in rt.core_mut().take_after_presented() {
-                rt.core_mut().answer_after_presented(id, crate::PresentedOutcome::Discarded);
-            }
-            return Err(crate::present::PoseRejectReason::SubmitFailed);
-        };
-        target.copy(&mut encoder);
-        let _ = self.submit(queue, encoder);
-        if let Some(bridge) = rt.core_mut().paint.present.as_deref_mut() {
-            bridge.note_pose_submit_succeeded_with_stats(plan.encoded_frame_id, submit);
-        }
-        for id in rt.core_mut().take_after_presented() {
-            rt.core_mut().answer_after_presented(id, crate::PresentedOutcome::Presented(None));
-        }
-        Ok((plan, submit))
+        let _ = self.render_runtime_core_to_offscreen(device, queue, target, rt.core_mut(), &mut |_| {});
     }
 
     #[inline(always)]
@@ -140,16 +34,22 @@ impl super::Renderer {
         rt: &mut crate::Runtime<S>,
         before_submit: impl FnOnce(&mut rune_gpu::CommandEncoder),
     ) -> rune_gpu::SubmissionIndex {
-        self.render_runtime_core_to_offscreen(device, queue, target, rt.core_mut(), before_submit)
+        let mut before_submit = Some(before_submit);
+        self.render_runtime_core_to_offscreen(device, queue, target, rt.core_mut(), &mut |enc| {
+            if let Some(f) = before_submit.take() {
+                f(enc);
+            }
+        })
     }
 
+    #[inline(never)]
     fn render_runtime_core_to_offscreen(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::runtime::RuntimeCore,
-        before_submit: impl FnOnce(&mut rune_gpu::CommandEncoder),
+        before_submit: &mut dyn FnMut(&mut rune_gpu::CommandEncoder),
     ) -> rune_gpu::SubmissionIndex {
         let size = (target.width, target.height);
         self.upload_images(device, queue, &mut rt.images);
@@ -262,6 +162,7 @@ impl super::Renderer {
     /// [`Runtime::frame`](crate::Runtime::frame) before capturing. For live windowed apps, prefer
     /// [`Tx::capture_subtree`](crate::Tx::capture_subtree) which reads back asynchronously without
     /// blocking the UI thread.
+    #[inline(always)]
     pub fn capture_subtree_pixels<S: 'static>(
         &mut self,
         device: &rune_gpu::Device,
@@ -269,8 +170,18 @@ impl super::Renderer {
         rt: &mut crate::Runtime<S>,
         key: &str,
     ) -> Result<crate::Pixels, String> {
+        self.capture_subtree_core_pixels(device, queue, rt.core_mut(), key)
+    }
+
+    #[inline(never)]
+    fn capture_subtree_core_pixels(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        core: &mut crate::runtime::RuntimeCore,
+        key: &str,
+    ) -> Result<crate::Pixels, String> {
         crate::el::used::mark_subtree_capture();
-        let core = rt.core_mut();
         let capture = core.prepare_subtree_capture_bounded(key, self.max_texture_dim())?;
         self.capture_prepared_subtree_pixels(
             device,

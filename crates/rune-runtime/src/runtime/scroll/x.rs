@@ -388,7 +388,7 @@ impl RuntimeCore {
         gesture: Attempt,
         mut ev: crate::WheelEvent,
         phased: bool,
-        start: crate::runtime::gesture_dispatch::WheelStart,
+        start: crate::runtime::gesture_dispatch::WheelStart, sub_detent: bool,
     ) {
         let (x, y) = (ev.x, ev.y);
         if !ev.dx.is_finite() { ev.dx = 0.0; }
@@ -413,7 +413,7 @@ impl RuntimeCore {
             if apply_delta {
                 if self.reduced_motion || self.settled {
                     self.cancel_trackpad_pan_clamped();
-                    self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
+                    self.wheel_scroll_axes(gesture, x, y, ev, phased, start, sub_detent);
                 } else {
                     self.scroll.wheel_lock.sync_gesture(gesture);
                     if let Some((horizontal, dx, dy)) =
@@ -431,7 +431,7 @@ impl RuntimeCore {
             return;
         }
         if apply_delta {
-            self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
+            self.wheel_scroll_axes(gesture, x, y, ev, phased, start, sub_detent);
         }
         if phased && self.uses_host_trackpad() {
             if ev.phase == crate::GesturePhase::Ended {
@@ -450,7 +450,7 @@ impl RuntimeCore {
         y: f32,
         ev: crate::WheelEvent,
         phased: bool,
-        start: crate::runtime::gesture_dispatch::WheelStart,
+        start: crate::runtime::gesture_dispatch::WheelStart, sub_detent: bool,
     ) {
         self.scroll.wheel_lock.sync_gesture(gesture);
         // Without phases, a delta wholly on the other axis is another wheel turning (Shift let
@@ -467,11 +467,11 @@ impl RuntimeCore {
         };
         if horizontal {
             if dx != 0.0 {
-                self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, phased, start);
+                self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, phased, start, sub_detent.then(|| ev.ticks_x.filter(|&t| t != 0.0).or(ev.ticks)).flatten());
             }
         } else if dy != 0.0 {
             if ev.notch {
-                self.wheel_notch_with(x, y, dy, ev.mods, phased, start, self.wheel_curve_for(gesture))
+                self.wheel_notch_with(x, y, dy, ev.mods, phased, start, self.wheel_curve_for(gesture), if sub_detent { ev.ticks } else { None })
             } else {
                 self.wheel_from(x, y, dy, ev.mods, phased, ev.momentum, start)
             }
@@ -493,12 +493,10 @@ impl RuntimeCore {
     ) -> Option<(bool, f32, f32)> {
         let (mut dx, mut dy) = shift_scroll_delta(ev);
         if !phased && let Some((target, mapped_dx)) = self.wheel_x_from_vertical(ev, start) {
-            return Some((
-                self.scroll.wheel_lock.repick(gesture, Some(target)),
-                mapped_dx,
-                0.0,
-            ));
-        }
+            self.clear_blocked_wheel_snaps(ev.x, ev.y, true, start, Some(target), f64::from(ev.dy), true);
+            self.clear_blocked_wheel_snaps(ev.x, ev.y, false, start, Some(target), f64::from(ev.dy), false);
+            return Some((self.scroll.wheel_lock.repick(gesture, Some(target)), mapped_dx, 0.0));
+        } else if !phased && !ev.precise && !ev.mods.ctrl && !ev.mods.shift && ev.dx == 0.0 && ev.dy != 0.0 { self.clear_blocked_wheel_snaps(ev.x, ev.y, true, start, None, f64::from(ev.dy), true); }
         if let Some(h) = self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
             return Some((h, dx, dy));
         }
@@ -518,6 +516,7 @@ impl RuntimeCore {
             }
         }
         let across = self.wheel_x_target(ev.x, ev.y, dx, dy, start);
+        if dx.abs() > dy.abs() { self.clear_blocked_wheel_snaps(ev.x, ev.y, true, start, across, f64::from(dx), false); }
         if dx.abs() > dy.abs() && across.is_none() {
             if let Some(edge) = self.scroll_at_axis_from(ev.x, ev.y, true, start) {
                 let behavior = self.viewport_overscroll(edge, true);
@@ -576,9 +575,6 @@ impl RuntimeCore {
     fn finish_wheel(&mut self, cancelled: bool) {
         let now = self.now_clock();
         self.scroll.wheel_ended_at(now, cancelled);
-        if self.paint.has_active_retained_layers() {
-            self.finish_retained_pose_wheel_burst();
-        }
         self.finish_phased_wheel_snaps();
         if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
             if cancelled {
@@ -610,7 +606,7 @@ impl RuntimeCore {
         notch: bool,
         momentum: bool,
         phased: bool,
-        start: crate::runtime::gesture_dispatch::WheelStart,
+        start: crate::runtime::gesture_dispatch::WheelStart, ticks: Option<f32>,
     ) {
         if phased
             && !notch
@@ -657,7 +653,7 @@ impl RuntimeCore {
             let (base, delta) = (curve.target(), st.x.toward(f64::from(dx)));
             let raw_to = if (base + delta).is_finite() { (base + delta).clamp(0.0, max) } else { base.clamp(0.0, max) };
             let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
-                self.snap_step_target(vi, true, base, raw_to, max, delta.signum(), delta != 0.0)
+                self.snap_wheel_notch_target(vi, id, true, base, delta, max, ticks, now)
             });
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                 self.wheel_input_begins();
@@ -678,12 +674,14 @@ impl RuntimeCore {
                 log_event!(self, "wheel-x-notch {dx:.1}");
                 self.scroll_cancels_press(id);
             }
-            if self.paint.has_active_retained_layers() {
-                self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::UnsupportedSubtree);
-            }
             return;
         }
-        let delta = st.x.toward(f64::from(dx));
+        let raw_delta = st.x.toward(f64::from(dx));
+        let (delta, snap_rem) = if notch {
+            let Some(out) = self.consume_wheel_snap_delta(id, true, raw_delta, ticks, now) else { self.wheel_input_begins(); return; };
+            out
+        } else { (raw_delta, (0.0, 0.0, f64::NEG_INFINITY)) };
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.wheel_input_begins(); return; };
         let next = st.x.offset + delta;
         st.x.offset = if next.is_finite() { next.clamp(0.0, max) } else if before.is_finite() { before.clamp(0.0, max) } else { 0.0 };
         let moved = st.x.offset != before;
@@ -704,31 +702,15 @@ impl RuntimeCore {
         }
         if moved || interrupted_motion {
             self.note_wheel_direct_snap(id, true, before, delta, phased);
+            self.restore_wheel_snap_accum(id, true, snap_rem);
         }
         if moved && notch {
             crate::runtime::hooks::paint::snap_rigid_x(&mut self.paint, id);
         }
         self.wheel_input_begins();
-        let new_offset = self
-            .scroll
-            .scrolls
-            .get(&id)
-            .map_or(rune_motion::Vec2::ZERO, |s| {
-                rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32)
-            });
         log_event!(self, "wheel-x {dx:.1}");
         if moved {
             self.scroll_cancels_press(id);
-        }
-        if self.paint.has_active_retained_layers() {
-            let _ = self.route_wheel_to_retained_pose(
-                id,
-                new_offset,
-                rune_motion::Vec2::new(delta as f32, 0.0),
-                moved,
-            );
-        } else if moved && self.paint.has_presenter() {
-            self.request_lazy_pose_arm_for_passthrough_wheel(id);
         }
     }
 
@@ -763,20 +745,6 @@ impl RuntimeCore {
                 && let Some(st) = self.scroll.scrolls.get_mut(&id)
             {
                 st.x.motion = XMotion::Momentum(v);
-            }
-            if vx != 0.0
-                && let Some(bridge) = self.paint.present.as_deref_mut()
-                && bridge
-                    .pose_state()
-                    .armed_or_pending()
-                    .is_some_and(|armed| armed.root_node != id)
-            {
-                bridge.clear_lazy_pose_arm();
-                let _ = bridge.invalidate_pose(
-                    crate::present::PoseRejectReason::ScrollChainHandoff,
-                    None,
-                    rune_motion::Vec2::ZERO,
-                );
             }
             if vx != 0.0 && self.tracks_hand_scroll_hover() {
                 let now = self.now_clock();

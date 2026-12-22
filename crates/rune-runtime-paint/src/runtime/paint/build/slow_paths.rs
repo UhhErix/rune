@@ -9,6 +9,22 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
+#[inline]
+fn offset_ime_for_spatial(
+    spatial: &crate::runtime::paint::spatial::SpatialTree,
+    s: f32,
+    area: [f32; 4],
+) -> [f32; 4] {
+    let sid = spatial.cur_sid();
+    if sid == 0 || !(s.is_finite() && s > 0.0) {
+        return area;
+    }
+    match spatial.nodes().get(usize::from(sid)) {
+        Some(sn) => [area[0] + sn.offset[0] / s, area[1] + sn.offset[1] / s, area[2], area[3]],
+        None => area,
+    }
+}
+
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct TurnBuildResult {
     #[doc(hidden)] pub node_turn: Option<Turn>,
@@ -46,7 +62,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
         pcold_buf: &mut Option<InhCold>,
     ) {
         let mut c = *self.paint.inh_cold_of(pinh);
-        if node_parent.is_some_and(|pr| pr + 1 == i) {
+        if node_parent.is_some_and(|pr| is_first_child(&self.tree, pr, i)) {
             pinh.opacity *= c.first_fade;
             self.paint.update_inh_mod(pinh, |m| m.paint_opacity *= c.first_fade);
         }
@@ -82,7 +98,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
         pinh: &mut Inh,
         pcold_buf: &mut Option<InhCold>,
     ) -> bool {
-        if let Some(a) = self.tree.nodes[i].above.as_ref() {
+        if let Some(a) = self.tree.node(i).above.as_ref() {
             if a.rect.is_some() {
                 if let Some(raw_target) = a.explicit_target() {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
@@ -242,16 +258,16 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             ([r[0], r[1], w, h], outer_clip),
             gpu_presence_k.unwrap_or(1.0),
         );
-        let node_id = self.tree.nodes[i].id;
-        let own_layer_filter = self.tree.nodes[i].vis.layer_filter();
-        let own_layer_mips = self.tree.nodes[i].vis.layer_mips();
+        let node_id = self.tree.node(i).id;
+        let own_layer_filter = self.tree.node(i).vis.layer_filter();
+        let own_layer_mips = self.tree.node(i).vis.layer_mips();
         let has_layer_sampling = !own_layer_filter.is_linear() || own_layer_mips;
         let direct_turn = match own_turn {
             Some(crate::render::LayerTransform::Rotate { angle, pivot })
                 if !has_layer_sampling && !self.motion.has_retreating_shadows(node_id) =>
             {
-                can_direct_rotate_leaf(
-                    &self.tree.nodes,
+                can_direct_rotate_leaf_in(
+                    &self.tree,
                     i,
                     next,
                     p,
@@ -259,7 +275,6 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                     row_mask,
                     hairline_alpha,
                     &self.scene,
-                    &self.tree.node_index,
                     default_ring == Some(i) || self.forced_default_ring(i),
                 )
                 .map(|kind| (angle, pivot, kind))
@@ -306,7 +321,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                     &mut self.paint,
                     &mut self.instances,
                     layers,
-                    (i, self.tree.nodes[i].key.as_deref(), self.surfaces.len()),
+                    (i, self.tree.node(i).key.as_deref(), self.surfaces.len()),
                     [r[0], r[1], w, h],
                     lt,
                     (clip, fade, fade_origin, rounded),
@@ -343,62 +358,6 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn maybe_open_retained_for_build_cold(
-        &mut self,
-        i: usize,
-        s: f32,
-        r: [f32; 4],
-        r_exact: [f32; 4],
-        parent_rigid: [f32; 2],
-        blur: f32,
-        is_turned: bool,
-        in_cache: bool,
-        lifted: bool,
-        isolate: bool,
-        layer_depth: usize,
-        fallback_baked: Option<super::super::retained::BakedRetainedFallback>,
-        (clip, pinh_clip, fade, fade_origin, rounded, visible, mixed_mask_fade): (
-            &mut [f32; 4],
-            &mut [f32; 4],
-            [f32; 4],
-            [f32; 4],
-            &mut Option<([f32; 4], [f32; 4])>,
-            &mut bool,
-            &mut Option<layers::MixedMaskFade>,
-        ),
-    ) {
-        self.maybe_open_retained_layer(
-            super::super::retained::RetainedOpenArgs {
-                node_index: i,
-                scale: s,
-                r_px: r,
-                r_exact,
-                clip_px: *clip,
-                fade,
-                fade_origin,
-                parent_rigid,
-                has_rounded_clip: rounded.is_some(),
-                is_turned,
-                in_cache,
-                blur,
-                lifted,
-                isolate,
-                layer_depth,
-            },
-            fallback_baked,
-            clip,
-            pinh_clip,
-            rounded,
-            visible,
-        );
-        if self.retained_capture_is_node(i) && *clip == NO_CLIP {
-            *mixed_mask_fade = None;
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn resolve_node_ime_caret_cold(
         &mut self,
         i: usize,
@@ -410,7 +369,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
         node_turn: Option<Turn>,
     ) -> Option<([f32; 4], [f32; 4])> {
         let redacted = self.tree.node_is_secure(i);
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let caret = n
             .input
             .as_ref()
@@ -440,7 +399,12 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                 .is_some_and(|input| !input.edit.is_secure())
                 && !self.is_node_read_only(i)
             {
-                self.ime_area = Some(transform_ime_area(area, node_turn, s));
+                let out = transform_ime_area(area, node_turn, s);
+                self.ime_area = Some(if node_turn.is_none() && area.iter().all(|v| v.is_finite()) {
+                    offset_ime_for_spatial(&self.paint.spatial, s, out)
+                } else {
+                    out
+                });
                 self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
                 self.edit.ime_purpose = crate::ImePurpose::Normal;
             }
@@ -475,7 +439,12 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                 Some(r)
             };
             if let Some(ime_rect) = ime_rect {
-                self.ime_area = Some(transform_ime_px(ime_rect, node_turn, s));
+                let out = transform_ime_px(ime_rect, node_turn, s);
+                self.ime_area = Some(if node_turn.is_none() && ime_rect.iter().all(|v| v.is_finite()) {
+                    offset_ime_for_spatial(&self.paint.spatial, s, out)
+                } else {
+                    out
+                });
                 self.edit.ime_option_as_alt = n.ime_option_as_alt();
                 self.edit.ime_purpose = n.ime_purpose();
             }
@@ -520,18 +489,6 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
         );
     }
 
-    #[cold]
-    #[inline(never)]
-    fn maybe_retry_retained_fallback_cold(
-        &mut self,
-        layers: &mut Vec<(usize, usize, usize)>,
-        active_cache: &mut Option<ActiveCache>,
-        glyph_count: &mut usize,
-    ) -> bool {
-        self.keep_close(None, layers, active_cache, glyph_count);
-        self.close_layers(None, layers, active_cache, glyph_count);
-        self.take_retained_fallback_retry(layers)
-    }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -543,8 +500,6 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
     fn reopen_raised_for_build_cold(&mut self, node_parent: Option<usize>, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &mut Vec<(usize, usize, usize)>, s: f32);
     fn resolve_flight_inh_cold(&mut self, i: usize, node_id: NodeId, node_parent: Option<usize>, flight_in_place: bool, presented_y: f32, s: f32, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>) -> Option<pose::FlightDest>;
     fn apply_node_turn_cold(&mut self, i: usize, next: Option<usize>, p: &rune_motion::Presented, pinh: &Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold: &mut InhCold, arg0: ([f32; 4], f32, f32, f32), own_turn: Option<crate::render::LayerTransform>, gpu_presence_k: Option<f32>, row_mask: f32, hairline_alpha: f32, default_ring: Option<usize>, effective_opacity: f32, paint_own: f32, is_flight: bool, arg1: ( &mut [f32; 4], &mut [f32; 4], &mut [f32; 4], &mut Option<([f32; 4], [f32; 4])>, &mut bool, ), layers: &mut Vec<(usize, usize, usize)>) -> TurnBuildResult;
-    fn maybe_open_retained_for_build_cold(&mut self, i: usize, s: f32, r: [f32; 4], r_exact: [f32; 4], parent_rigid: [f32; 2], blur: f32, is_turned: bool, in_cache: bool, lifted: bool, isolate: bool, layer_depth: usize, fallback_baked: Option<super::super::retained::BakedRetainedFallback>, arg0: ( &mut [f32; 4], &mut [f32; 4], [f32; 4], [f32; 4], &mut Option<([f32; 4], [f32; 4])>, &mut bool, &mut Option<layers::MixedMaskFade>, ));
     fn resolve_node_ime_caret_cold(&mut self, i: usize, r: [f32; 4], sc: f32, s: f32, now: f64, gliding: bool, node_turn: Option<Turn>) -> Option<([f32; 4], [f32; 4])>;
     fn note_marquee_for_build_cold(&mut self, i: usize, s: f32, pinh: &Inh, pcold_buf: Option<&InhCold>, mq_ok: bool, clips: [[f32; 4]; 3]);
-    fn maybe_retry_retained_fallback_cold(&mut self, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize) -> bool;
 }

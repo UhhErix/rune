@@ -168,9 +168,19 @@ impl LayoutStyle {
         self.extra.as_deref().and_then(ColdStyle::grid)
     }
 
+    #[inline]
+    pub(super) fn modify_bm(&mut self, f: impl FnOnce(&mut BoxModelStyle)) {
+        let mut f = Some(f);
+        self.modify_bm_dyn(&mut |bm| {
+            if let Some(func) = f.take() {
+                func(bm);
+            }
+        });
+    }
+
     #[cold]
     #[inline(never)]
-    pub(super) fn modify_bm(&mut self, f: impl FnOnce(&mut BoxModelStyle)) {
+    fn modify_bm_dyn(&mut self, f: &mut dyn FnMut(&mut BoxModelStyle)) {
         if self.extra.is_none() {
             let mut bm = BoxModelStyle::from_inline(self);
             f(&mut bm);
@@ -213,9 +223,19 @@ impl LayoutStyle {
         }
     }
 
+    #[inline]
+    pub(super) fn modify_grid(&mut self, f: impl FnOnce(&mut GridStyle)) {
+        let mut f = Some(f);
+        self.modify_grid_dyn(&mut |g| {
+            if let Some(func) = f.take() {
+                func(g);
+            }
+        });
+    }
+
     #[cold]
     #[inline(never)]
-    pub(super) fn modify_grid(&mut self, f: impl FnOnce(&mut GridStyle)) {
+    fn modify_grid_dyn(&mut self, f: &mut dyn FnMut(&mut GridStyle)) {
         let snap = self.copy_hot();
         let rc = self.extra.get_or_insert_with(|| {
             Rc::new(ColdStyle::Grid(Box::new((
@@ -478,6 +498,43 @@ impl LayoutStyle {
             return false;
         }
         self.bm().is_none_or(BoxModelStyle::ignores_parent_width)
+    }
+
+    /// Returns `(pct, max_w)` when `size.width` is a positive finite `Percent(pct)` (always stored
+    /// inline in `size_vals[0]`), `max_size.width` is a finite non-negative `Length(max_w)`
+    /// (inline `f16` or spilled in `OV_MAX_W`), and no other field on `self` resolves against
+    /// `parent_size.width` (matching [`Self::ignores_parent_width`]).
+    #[inline]
+    pub(crate) fn clamped_percent_width_cap(&self) -> Option<(f32, f32)> {
+        let t = self.len_tags;
+        if (t & 0b11) != 1
+            || ((t >> 4) & 0b11) == 1
+            || ((t >> 8) & 0b11) == 1
+            || (t & 0xF000) != 0
+        {
+            return None;
+        }
+        let max_w = if ((t >> 8) & 0b11) == 0 {
+            if !self.bm().is_none_or(BoxModelStyle::ignores_parent_width) {
+                return None;
+            }
+            unpack_f16(self.f16_vals[F16_MAX_W])
+        } else {
+            let bm = self.bm()?;
+            if !bm.ignores_parent_width() {
+                return None;
+            }
+            let ov = bm.overflow.as_deref()?;
+            if (ov.present & OV_MAX_W) == 0 || ov.max_tags[0] != CompactLength::LENGTH_TAG {
+                return None;
+            }
+            f32::from_bits(ov.max_vals[0])
+        };
+        let pct = f32::from_bits(self.size_vals[IDX_SIZE_W]);
+        if !pct.is_finite() || pct <= 0.0 || !max_w.is_finite() || max_w < 0.0 {
+            return None;
+        }
+        Some((pct, if max_w == 0.0 { 0.0 } else { max_w }))
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]

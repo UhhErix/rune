@@ -41,7 +41,7 @@ fn instance_bytes(inst: &[Instance]) -> &[u8] {
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
     let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), [0.0, 0.0, 0.0, 1.0])
-        .srgb_blend(true);
+        .srgb_blend(true).spatial_nodes(rt.spatial_nodes());
     cpu_boot::paint(&scene, &mut Target::new(&mut px, w, h), 1).expect("cpu_boot paints");
     px
 }
@@ -580,6 +580,7 @@ fn scroll_jump_collapsing_live_height_header_clamps_offset_and_idles() {
 ///    MUST refuse visible reuse (exact parity).
 #[test]
 fn paint_keep_reclip_allows_orthogonal_fade_and_refuses_moving_fade_or_ancestor_rounded() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // 1 & 2: Vertical-only `scroll_fade` viewport with both `live_width` and `live_height`.
     struct FadeS {
         w: Live<f32>,

@@ -97,7 +97,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         || !rt.motion.flying.is_empty()
         || rt.paint.paint_rank.is_some()
         || rt.paint.fast.get().is_some_and(|fast| fast.snapshot.is_some())
-        || if slot == 0 { rt.paint.has_open_retained_capture() } else { !rt.paint.is_capturing_retained() }
+        || slot != 0
         || node_i.sticky.is_some()
         || node_i.scroll.is_some()
         || node_i.cold.get().is_some_and(|c| c.retained_layer.is_some())
@@ -148,7 +148,6 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         inst_lo,
         mut inst_hi,
         mut total_glyphs,
-        cap_budget_rem,
     ) = {
         let pcold = pcold_buf.unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
         let k = rt.paint.keep.or_init();
@@ -167,10 +166,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             false
         };
         let block_atlas_glide = next_gliding && next_subpx && rt.text.draws_outline_glides();
-        let (prev_vp, cur_vp) = match rt.paint.retained_capture_cull_px() {
-            Some(cull) => (cull, cull),
-            None => (k.prev_vp, k.vp),
-        };
+        let (prev_vp, cur_vp) = if rt.paint.spatial.cur_sid() != 0 { let c = rt.paint.spatial.active_cull_vp(k.vp); (c, c) } else { (k.prev_vp, k.vp) };
         let vp_edges = super::super::reclip::changed_edges(prev_vp, cur_vp, prev_vp, cur_vp);
         let clip_edges = super::super::reclip::changed_edges(plan.old_outer_clip, plan.outer_clip, plan.old_outer_paint_clip, plan.outer_paint_clip);
         let (old_group_rect, old_fade_origin, old_paint_fade_origin, old_growth_bottom) = match k.inh.get(k.old[parent] as usize) {
@@ -197,24 +193,13 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         }
         let r0_inst = r0.inst(&k.prev_rec_extras);
         let total_glyphs = r0.glyphs(&k.prev_rec_extras) as usize;
-        let cap_budget_rem = (slot != 0)
-            .then(|| {
-                rt.paint.present.as_deref().and_then(|p| p.open_capture.as_ref()).and_then(|c| {
-                    c.spec.scroll.map(|_| {
-                        rune_present::POSE_MAX_RETAINED_INSTANCES
-                            .saturating_sub(rt.instances.len().saturating_sub(c.inst_start))
-                    })
-                })
-            })
-            .flatten();
         (
             first_origin_bits, first_old_h, first_sticky, block_atlas_glide, prev_vp, cur_vp,
             vp_edges, old_fade_origin, old_paint_fade_origin, old_growth_bottom, check_edges,
-            group_rect_rigid, merged_ranges, r0_inst[0], r0_inst[1], total_glyphs, cap_budget_rem,
+            group_rect_rigid, merged_ranges, r0_inst[0], r0_inst[1], total_glyphs,
         )
     };
     let mut has_marker = r0.has_marker();
-    let mut has_unboxed = false;
     let mut merged_flags = plan.flags;
     let mut end = first_end;
     let mut prev_end = o + (first_end - i);
@@ -274,6 +259,11 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         let next_old_h = k.inh[next_o];
         if !f32_same(next_old_h.dy, first_old_h.dy)
             || !f32_same(next_old_h.rigid[1], first_old_h.rigid[1])
+            || (plan.eff_opacity_base_xor != 0
+                && ((sr_next.extra_flags & HAS_EFF_OPACITY_SENSITIVE) != 0
+                    || (sr_next.flags & INNER_GROUP_HIDDEN) != 0
+                    || next_old_h.opacity.to_bits() != first_old_h.opacity.to_bits()
+                    || next_old_h.mod_id != first_old_h.mod_id))
             || (next_old_h.cold != first_old_h.cold
                 && !shift_cold_indices_compatible(&k.inh_cold, first_old_h.cold, next_old_h.cold))
             || (plan.has_scroll_err && (sr_next.flags & HAS_NON_UNIFORM_SCROLL_CHILD) != 0)
@@ -357,20 +347,6 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             break;
         }
         let next_glyphs = r_next.glyphs(&k.prev_rec_extras) as usize;
-        if slot != 0 {
-            if cap_budget_rem.is_some_and(|rem| r_next_inst[1].saturating_sub(inst_lo) as usize > rem) {
-                break;
-            }
-            rt.paint.keep.or_insert().recs[next].inh = plan.inh_full;
-            if !rt.retained_keep_can_copy(
-                r_next,
-                (next, next_o, next_end),
-                ((sr_next.flags & ANY_SEEN) != 0, sr_next.bounds, sr_next.cull, [plan.ddx_px, plan.ddy_px]),
-            ) {
-                break;
-            }
-            has_unboxed |= (sr_next.flags & HAS_UNBOXED_SHAPE) != 0;
-        }
         merged_ranges = cand;
         inst_hi = r_next_inst[1];
         total_glyphs += next_glyphs;
@@ -390,15 +366,13 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
     let len = end - i;
     let mut merged_plan = plan;
     merged_plan.flags = merged_flags;
-    if slot != 0 && has_unboxed {
-        rt.paint.fast.or_insert().retained_unshiftable_shape = true;
-    }
     let (_, bases) = rt.begin_kept_copy(o);
     if merged_plan.mode == ShiftMode::Visible {
         let (ilo, ihi) = (inst_lo as usize, inst_hi as usize);
         let d_pt = [merged_plan.ddx, merged_plan.ddy];
         let mut found_marker = false;
-        if slot == 0 {
+        debug_assert_eq!(slot, 0);
+        {
             let k = rt.paint.keep.or_init();
             rt.instances.extend_from_slice(&k.instances[ilo..ihi]);
             if merged_plan.shift_x != 0.0 || merged_plan.shift_y != 0.0 || merged_plan.clip_changed {
@@ -426,21 +400,6 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             let [olo, ohi] = merged_ranges[2];
             if ohi > olo {
                 rt.hit.overlay_hits.extend(k.overlay[olo as usize..ohi as usize].iter().map(|&rect| shift_rect(rect, d_pt)));
-            }
-        } else {
-            let (mut sib, mut sib_o) = (i, o);
-            while sib < end {
-                let (ib, hb) = (rt.instances.len(), rt.hit.hits.len());
-                let (r_sib, sib_end) = {
-                    let k = rt.paint.keep.or_init();
-                    (k.prev[sib_o], k.end[sib] as usize)
-                };
-                crate::runtime::paint::retained::keep::copy_prev_slices(rt, r_sib, ib, hb, Some(d_pt));
-                sib_o += sib_end - sib;
-                sib = sib_end;
-            }
-            if merged_plan.shift_x != 0.0 || merged_plan.shift_y != 0.0 || merged_plan.clip_changed {
-                layers::shift_instances(&mut rt.instances[bases[0]..], &merged_plan);
             }
         }
         rt.hit.record_spatial_since(bases[1], bases[2], bases[3], bases[4], bases[5], rt.paint.spatial.cur_sid());
@@ -482,6 +441,15 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         if closed.has_marker() { k.recs[parent].set_has_marker(true); }
         fold_into_parent(&rt.tree.nodes, &mut k.shift, closed, sib, parent);
         sib = k.end[sib] as usize;
+    }
+    if super::super::bank::ENABLED
+        && !k.swapped_from_bank
+        && !k.has_lifted
+        && k.bank.has_prev_guard()
+        && end > i
+        && merged_plan.origin_rebase_y == 0.0
+    {
+        k.bank.record_kept_span(i as u32, end as u32, o as u32, &rt.tree.nodes);
     }
     k.kept += len;
     #[cfg(any(test, feature = "test-helpers"))]

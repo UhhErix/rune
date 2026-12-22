@@ -103,6 +103,8 @@ impl LayersRestFxExt for crate::Renderer {
     }
 
     fn drop_layer_pipelines_impl(&mut self, targets: bool) {
+        self.layers.core_composites.clear();
+        if targets { self.layers.scaled_pad = None; }
         if let Some(fx) = self.layers.fx.layers_mut() {
             fx.pipelines.clear();
             fx.blend_pipelines.clear();
@@ -169,7 +171,8 @@ impl LayersRestFxExt for crate::Renderer {
     /// Drops pooled layer targets, blur pyramids, and format-dependent effect pipelines after a
     /// surface-format or `srgb_blend` switch changed `self.layer_format()` from `old_layer_fmt`.
     fn invalidate_layer_format(&mut self, old_layer_fmt: rune_gpu::TextureFormat) {
-        self.disarm_pose();
+        self.layers.core_composites.clear();
+        self.layers.scaled_pad = None;
         if let Some(h) = super::hooks::get() {
             (h.invalidate_layer_format_layers)(self);
         }
@@ -480,8 +483,8 @@ impl LayersRestFxExt for crate::Renderer {
         if self.backdrop_blur.as_deref().is_some_and(crate::layers_core::BackdropBlurBackend::is_idle) {
             drop(self.backdrop_blur.take());
         }
+        self.trim_scaled_pad_scratch();
         self.shrink_idle_text_textures();
-        self.disarm_pose();
         self.uploads.trim_oversized();
         #[cfg(not(target_arch = "wasm32"))]
         let startup_settled = self.pinned.is_some()
@@ -710,6 +713,7 @@ impl LayersRestPrivFxExt for crate::Renderer {
         // the lightweight `BackdropBlur` shell when a blur was active on screen (two-step contract).
         let had_active_blur = self.has_backdrop_blur();
         self.backdrops.clear();
+        self.layers.scaled_pad = None;
         if let Some(blur) = &mut self.backdrop_blur {
             blur.give_back();
         }
@@ -721,7 +725,6 @@ impl LayersRestPrivFxExt for crate::Renderer {
         if !all {
             self.uploads.trim_oversized();
         }
-        self.disarm_pose();
         self.trim_unused_surfaces();
         #[cfg(not(target_arch = "wasm32"))]
         self.reap_lcd_workers();

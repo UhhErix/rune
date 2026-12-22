@@ -107,9 +107,9 @@ mod dir {
 pub mod segmenter {
     pub use rune_text_types::segmenter::{
         GraphemeIndices, Graphemes, WORD_WINDOW_HALF, WordBoundIndices, ceil_grapheme_boundary,
-        floor_grapheme_boundary, grapheme_indices, graphemes, next_grapheme_boundary,
-        non_complex_word_starts, prev_grapheme_boundary, split_word_bound_indices, word_ends,
-        word_starts_for_lengths, word_window, words,
+        floor_grapheme_boundary, grapheme_indices, graphemes, is_word_segment,
+        next_grapheme_boundary, non_complex_word_starts, prev_grapheme_boundary,
+        split_word_bound_indices, word_ends, word_starts_for_lengths, word_window, words,
     };
 
     #[doc(hidden)]
@@ -221,6 +221,8 @@ pub use measure::{
     primary_extents,
     stream_line_metrics_with, with_families, with_fonts,
 };
+#[doc(hidden)]
+pub use measure::{ContentWidthsBatch, metrics_invalidation_epoch, metrics_scope_stamp, with_content_widths};
 pub use measurer::{
     CaretSide, CaretStop, CustomTextLayout, LineEnd, MeasuredLine, MeasuredText, PlainAlign,
     PlainWrap, TextMeasureRequest, TextMeasurer, TextWidth, VisualCluster,

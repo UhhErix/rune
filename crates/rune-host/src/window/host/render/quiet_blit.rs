@@ -95,7 +95,6 @@ impl EmptyDamageBlitGate {
         && !is_compositor_active(app)
         && !gpu.is_lost()
         && (rt.has_pending_after_presented() || has_in_flight_after_presented)
-        && !rt.wants_pending_pose_arm()
         && !rt.has_pending_input()
         && !rt.keys_queued()
         && !rt.drag_ends_pending()
@@ -124,8 +123,8 @@ impl EmptyDamageBlitGate {
 }
 
 /// Returns `true` when the GPU already holds the exact prepared UI instance baseline for `rt`
-/// with matching target format, fade stops, and no armed `PoseOnly` scroll override, proving
-/// `renderer.draw` can encode directly without running `prepare_gpu_resources_with` or `prepare_ui`.
+/// with matching target format and fade stops, proving `renderer.draw` can encode directly
+/// without running `prepare_gpu_resources_with` or `prepare_ui`.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 #[doc(hidden)] pub fn ui_baseline_ready_for_unchanged_draw(
@@ -135,12 +134,6 @@ impl EmptyDamageBlitGate {
 ) -> bool {
     target_format == renderer.format()
         && renderer.fade_stops() == rt.fade_stops()
-        && rt
-            .paint
-            .present
-            .as_deref()
-            .and_then(crate::present::PresentBridge::armed_pose_layer)
-            .is_none()
         && renderer
             .core
             .matches_prepared_ui_baseline(rt.upload_baseline_paint(false), rt.instances.len())

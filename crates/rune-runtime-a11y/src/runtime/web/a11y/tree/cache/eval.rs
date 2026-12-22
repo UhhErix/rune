@@ -159,8 +159,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         env: &EvalEnv<'_>,
         #[cfg(any(test, feature = "test-helpers"))] stats: &mut MirrorWalkStats,
     ) -> NodeEval {
-        let nodes = &self.tree.nodes;
-        let n = &nodes[i];
+        let n = self.tree.node(i);
         let is_exiting = env.has_exiting && self.subtree_exiting(i);
         let gone = n.inert() || n.hidden() || is_exiting || n.vis.opacity <= 0.01 || n.a11y.hidden || (n.is_secure() && n.input.is_none());
         let page_select = env.is_page && (entering.bits & INH_PAGE_SELECT) != 0
@@ -176,7 +175,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
             if self.commit.virtuals.contains_key(n.path.as_str()) { own_flags |= F_VIRTUAL_LIST; }
             if parent_is_virtual_list
                 && !matches!(n.role(), "group" | "text")
-                && n.a11y.more.as_deref().and_then(|m| m.set).is_none()
+                && n.a11y.set().is_none()
             {
                 own_flags |= F_VIRTUAL;
             }
@@ -221,7 +220,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         {
             pr.geom_hash
         } else {
-            let elided = crate::runtime::commit::inline::is_elided_inline_child(nodes, self.geom(), i);
+            let elided = crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, self.geom(), i);
             #[cfg(any(test, feature = "test-helpers"))] { stats.geom_hashes += 1; }
             self.web_node_geom_hash(i, n, env.is_page, page_select, is_exiting, in_scene, elided)
         };
@@ -264,7 +263,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     fn push_collapsed_placeholders(
         &self,
-        nodes: &[Node],
+        _nodes: &[Node],
         ends: &[usize],
         strict_preorder: bool,
         start: usize,
@@ -280,13 +279,13 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         let fold_desc = !gone && !modal_active;
         let mut extra_desc = 0u32;
         for j in start..next_i {
-            let nj = &nodes[j];
+            let nj = self.tree.node(j);
             let j_up = nj.parent().map_or(0, |p| j.saturating_sub(p) as u32);
             let j_end = if !strict_preorder { ends[j] as u32 } else { (j + 1) as u32 };
             let mut j_flags = if gone { F_SUBTREE_GONE } else { 0 };
             if fold_desc {
                 let ts = nj.text_spec();
-                if nj.input.is_some() || nj.has_help_cut_target() || nj.has_live_range()
+                if nj.input.is_some() || nj.has_help_cut_target() || nj.has_live_range() || nj.has_live_geometry()
                     || ts.is_some_and(|t| t.cold.live.is_some())
                 {
                     j_flags |= F_DYNAMIC;

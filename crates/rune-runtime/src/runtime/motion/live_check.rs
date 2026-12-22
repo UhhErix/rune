@@ -73,6 +73,7 @@ impl RuntimeCore {
         let mut modes = vec![TargetMode::Exact; nodes.len()];
         let inset_win = self.anchor_window_bounds(false);
         let mut deferred: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
+        let mut deferred_roots: HashSet<usize> = HashSet::default();
         let mut span_y: Vec<usize> = Vec::new();
         for i in 0..nodes.len() {
             if nodes[i].deferred_offscreen() {
@@ -82,55 +83,54 @@ impl RuntimeCore {
                 span_y.push(i);
             }
             let Some(a) = nodes[i].above.as_ref() else { continue };
-            if a.rect.is_some() {
-                if a.explicit_target().is_some() {
-                    let b = anchor::boundary_index(nodes, i);
-                    if b.is_none_or(|b| b < i) && deferred.is_empty() {
-                        let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, None, b, inset_win);
-                        set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, placed, mode);
-                    } else {
-                        deferred.push((i, None, b));
-                    }
-                } else {
-                    set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, [0.0; 4], TargetMode::Exact);
-                }
-            } else if let Some(j) = anchor::anchor_index(nodes, i, a) {
-                let b = anchor::boundary_index(nodes, i);
-                if j < i && b.is_none_or(|b| b < i) && deferred.is_empty() {
-                    let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, Some(j), b, inset_win);
-                    set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, placed, mode);
-                } else {
-                    deferred.push((i, Some(j), b));
-                }
+            let target = if a.rect.is_some() {
+                a.explicit_target().map(|_| None)
             } else {
+                anchor::anchor_index(nodes, i, a).map(Some)
+            };
+            let Some(j) = target else {
                 set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, [0.0; 4], TargetMode::Exact);
+                continue;
+            };
+            let b = anchor::boundary_index(nodes, i);
+            let ready = j.is_none_or(|j| j < i)
+                && b.is_none_or(|b| b < i)
+                && !anchor::layout::deferred::has_ancestor_in(nodes, &deferred_roots, i, None)
+                && !anchor::layout::deferred::has_deferred_dep(nodes, &deferred_roots, i, j, b);
+            if ready {
+                let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, j, b, inset_win);
+                set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, placed, mode);
+            } else {
+                deferred.push((i, j, b));
+                deferred_roots.insert(i);
             }
         }
-        let mut remaining = deferred;
+        let (mut remaining, mut next) = (deferred, Vec::new());
         while !remaining.is_empty() {
-            let mut next = Vec::new();
+            next.clear();
             let mut progressed = false;
             for &(i, j, b) in &remaining {
-                if remaining.iter().any(|&(k, _, _)| {
-                    k != i
-                        && (j.is_some_and(|j| self.tree.contains_descendant(k, j))
-                            || b.is_some_and(|b| self.tree.contains_descendant(k, b)))
-                }) {
+                if anchor::layout::deferred::has_deferred_dep(nodes, &deferred_roots, i, j, b) {
                     next.push((i, j, b));
                     continue;
                 }
-                let a = nodes[i].above.as_ref().unwrap();
+                let Some(a) = nodes[i].above.as_ref() else { continue };
                 let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, j, b, inset_win);
                 set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, placed, mode);
                 progressed = true;
             }
             if !progressed {
-                for (i, _, _) in next {
+                for &(i, _, _) in &next {
                     rects[i] = [0.0; 4];
                 }
                 break;
             }
-            remaining = next;
+            if next.is_empty() {
+                break;
+            }
+            deferred_roots.clear();
+            deferred_roots.extend(next.iter().map(|&(k, _, _)| k));
+            std::mem::swap(&mut remaining, &mut next);
         }
         for i in span_y {
             apply_live_check_span_y(&self.tree, self.geom(), &mut rects, &mut modes, i);
@@ -661,7 +661,7 @@ impl NodePrint {
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
             ("text indent", |t| u64::from(if t.cold.text_indent == 0.0 { 0 } else { t.cold.text_indent.to_bits() }), Some(|t| format!("{:.1}pt", t.cold.text_indent))),
-            ("hanging indent", |t| { let (tag, b) = t.cold.hanging_indent.hash_bits(); u64::from(b) | (u64::from(tag) << 32) }, Some(|t| match t.cold.hanging_indent { crate::text::HangingIndent::None => "none".into(), crate::text::HangingIndent::Points(pt) => format!("{pt:.1}pt"), crate::text::HangingIndent::Chars(n) => format!("{n}ch") })),
+            ("hanging indent", |t| { let (tag, b) = t.cold.hanging_indent.hash_bits(); u64::from(b) | (u64::from(tag) << 32) }, Some(|t| match t.cold.hanging_indent { crate::text::HangingIndent::None => "none".into(), crate::text::HangingIndent::Points(pt) => format!("{pt:.1}pt"), crate::text::HangingIndent::Chars(n) => format!("{n}ch"), crate::text::HangingIndent::LeadingWhitespace { extra_cols } => format!("leading ws +{extra_cols}ch") })),
             ("line layouts", |t| crate::text::mix_line_layouts(0, &t.cold.line_layouts), Some(|t| format!("{} lines", t.cold.line_layouts.len()))),
             ("vertical align", |t| t.cold.align_y as u64, Some(|t| format!("{:?}", t.cold.align_y))),
             ("pills", |t| key(|h| for p in &t.cold.pills {

@@ -13,6 +13,13 @@ use std::sync::LazyLock;
 
 const LUT_STEPS: usize = 4096;
 
+/// IEC 61966-2-1 sRGB linear segment cutoff (matches `rune_core::color::srgb_encode`).
+const SRGB_TOE_LIMIT: f32 = 0.003_130_8;
+
+fn build_decode_lut(transfer: Transfer) -> [f32; LUT_STEPS + 1] {
+    std::array::from_fn(|i| crate::native_surface::linear(i as f32 / LUT_STEPS as f32, transfer))
+}
+
 /// Precomputed BT.709 optical transfer -> sRGB 8-bit encoding LUT (matches `video.wgsl`).
 static BT709_TO_SRGB: LazyLock<[u8; LUT_STEPS + 1]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
@@ -22,6 +29,30 @@ static BT709_TO_SRGB: LazyLock<[u8; LUT_STEPS + 1]> = LazyLock::new(|| {
         (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
     })
 });
+
+/// Precomputed linear light -> sRGB 8-bit encoding LUT (matches `rune_core::color::srgb_encode`).
+static LINEAR_TO_SRGB_U8: LazyLock<[u8; LUT_STEPS + 1]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let x = i as f32 / LUT_STEPS as f32;
+        (clamp_unit(rune_core::color::srgb_encode(x)) * 255.0).round() as u8
+    })
+});
+
+/// Precomputed sRGB transfer -> linear light LUT (matches `native_surface::linear`).
+static SRGB_TO_LINEAR: LazyLock<[f32; LUT_STEPS + 1]> =
+    LazyLock::new(|| build_decode_lut(Transfer::Srgb));
+
+/// Precomputed BT.709 transfer -> linear light LUT (matches `native_surface::linear`).
+static BT709_TO_LINEAR: LazyLock<[f32; LUT_STEPS + 1]> =
+    LazyLock::new(|| build_decode_lut(Transfer::Bt709));
+
+/// Precomputed SMPTE ST 2084 (PQ) -> linear EDR LUT (`1.0 == 203 cd/m²`).
+static PQ_TO_LINEAR: LazyLock<[f32; LUT_STEPS + 1]> =
+    LazyLock::new(|| build_decode_lut(Transfer::Pq));
+
+/// Precomputed achromatic HLG -> linear EDR LUT (`1.0 == 203 cd/m²`).
+static HLG_TO_LINEAR: LazyLock<[f32; LUT_STEPS + 1]> =
+    LazyLock::new(|| build_decode_lut(Transfer::Hlg));
 
 #[inline]
 fn f16_to_f32(h: u16) -> f32 {
@@ -50,68 +81,188 @@ fn sanitize_f16_decoded(v: f32) -> f32 {
 }
 
 #[inline]
+fn linear_to_srgb_u8(v: f32, lut: &[u8; LUT_STEPS + 1]) -> u8 {
+    let x = clamp_unit(v);
+    if x <= SRGB_TOE_LIMIT {
+        return (x * 12.92 * 255.0).round() as u8;
+    }
+    lut[((x * LUT_STEPS as f32).round() as usize).min(LUT_STEPS)]
+}
+
+#[inline]
+fn sample_linear_lut(v: f32, lut: &[f32; LUT_STEPS + 1]) -> f32 {
+    let pos = clamp_unit(v) * LUT_STEPS as f32;
+    let idx = pos as usize;
+    if idx >= LUT_STEPS {
+        return lut[LUT_STEPS];
+    }
+    let lo = lut[idx];
+    lo + (lut[idx + 1] - lo) * (pos - idx as f32)
+}
+
+#[inline]
+fn decode_transfer_lut(transfer: Transfer) -> &'static [f32; LUT_STEPS + 1] {
+    match transfer {
+        Transfer::Srgb => &SRGB_TO_LINEAR,
+        Transfer::Bt709 => &BT709_TO_LINEAR,
+        Transfer::Pq => &PQ_TO_LINEAR,
+        Transfer::Hlg => &HLG_TO_LINEAR,
+        Transfer::Linear => unreachable!("linear transfer does not use a decode LUT"),
+    }
+}
+
+/// Per-frame transfer plan resolved once outside pixel loops so untouched `LazyLock` LUTs stay
+/// uninitialized and inner loops avoid repeating `LazyLock` initialization checks.
+#[derive(Clone, Copy)]
+enum TransferPlan {
+    SrgbIdentity,
+    Bt709ToSrgb(&'static [u8; LUT_STEPS + 1]),
+    LinearToSrgb(&'static [u8; LUT_STEPS + 1]),
+    LinearWide { gamut: ColorGamut, encode: &'static [u8; LUT_STEPS + 1] },
+    SdrWide { decode: &'static [f32; LUT_STEPS + 1], gamut: ColorGamut, encode: &'static [u8; LUT_STEPS + 1] },
+    Pq { decode: &'static [f32; LUT_STEPS + 1], gamut: ColorGamut, encode: &'static [u8; LUT_STEPS + 1] },
+    Hlg { gamut: ColorGamut, encode: &'static [u8; LUT_STEPS + 1] },
+}
+
+impl TransferPlan {
+    #[inline]
+    fn new(transfer: Transfer, gamut: ColorGamut) -> Self {
+        match (transfer, gamut) {
+            (Transfer::Pq, _) => {
+                Self::Pq { decode: decode_transfer_lut(Transfer::Pq), gamut, encode: &LINEAR_TO_SRGB_U8 }
+            }
+            (Transfer::Hlg, _) => Self::Hlg { gamut, encode: &LINEAR_TO_SRGB_U8 },
+            (Transfer::Srgb, ColorGamut::Srgb) => Self::SrgbIdentity,
+            (Transfer::Bt709, ColorGamut::Srgb) => Self::Bt709ToSrgb(&BT709_TO_SRGB),
+            (Transfer::Linear, ColorGamut::Srgb) => Self::LinearToSrgb(&LINEAR_TO_SRGB_U8),
+            (Transfer::Linear, _) => Self::LinearWide { gamut, encode: &LINEAR_TO_SRGB_U8 },
+            (Transfer::Srgb | Transfer::Bt709, _) => {
+                Self::SdrWide { decode: decode_transfer_lut(transfer), gamut, encode: &LINEAR_TO_SRGB_U8 }
+            }
+        }
+    }
+
+    #[inline]
+    fn encode_rgb(self, rgb: [f32; 3]) -> [u8; 3] {
+        match self {
+            Self::SrgbIdentity => rgb.map(|c| (clamp_unit(c) * 255.0).round() as u8),
+            Self::Bt709ToSrgb(lut) => {
+                rgb.map(|c| lut[((clamp_unit(c) * LUT_STEPS as f32).round() as usize).min(LUT_STEPS)])
+            }
+            Self::LinearToSrgb(encode) => rgb.map(|c| linear_to_srgb_u8(c, encode)),
+            Self::LinearWide { gamut, encode } => {
+                gamut_to_linear_srgb(rgb.map(sanitize_f16_decoded), gamut)
+                    .map(|c| linear_to_srgb_u8(c, encode))
+            }
+            Self::SdrWide { decode, gamut, encode } => {
+                let lin = rgb.map(|c| sample_linear_lut(c, decode));
+                gamut_to_linear_srgb(lin, gamut).map(|c| linear_to_srgb_u8(c, encode))
+            }
+            Self::Pq { decode, gamut, encode } => {
+                let lin = rgb.map(|c| sample_linear_lut(c, decode));
+                let mapped = tone_map_bt2390(lin, DEFAULT_HDR_PEAK_NITS, 1.0);
+                gamut_to_linear_srgb(mapped, gamut).map(|c| linear_to_srgb_u8(c, encode))
+            }
+            Self::Hlg { gamut, encode } => {
+                let lin = hlg_to_linear_edr_rgb(rgb.map(clamp_unit), gamut);
+                let mapped = tone_map_bt2390(lin, DEFAULT_HDR_PEAK_NITS, 1.0);
+                gamut_to_linear_srgb(mapped, gamut).map(|c| linear_to_srgb_u8(c, encode))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn encode_channel(v: f32, transfer: Transfer, lut: &[u8; LUT_STEPS + 1]) -> u8 {
     let x = clamp_unit(v);
     match transfer {
         Transfer::Srgb => (x * 255.0).round() as u8,
         Transfer::Bt709 => lut[((x * LUT_STEPS as f32).round() as usize).min(LUT_STEPS)],
-        Transfer::Linear => (clamp_unit(rune_core::color::srgb_encode(x)) * 255.0).round() as u8,
+        Transfer::Linear => linear_to_srgb_u8(x, &LINEAR_TO_SRGB_U8),
         Transfer::Pq | Transfer::Hlg => {
-            let lin = crate::native_surface::linear(x, transfer);
+            let lin = sample_linear_lut(x, decode_transfer_lut(transfer));
             let mapped = tone_map_bt2390([lin; 3], DEFAULT_HDR_PEAK_NITS, 1.0)[0];
-            (clamp_unit(rune_core::color::srgb_encode(clamp_unit(mapped))) * 255.0).round() as u8
+            linear_to_srgb_u8(mapped, &LINEAR_TO_SRGB_U8)
         }
     }
 }
 
-#[inline]
-fn encode_rgb(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut, lut: &[u8; LUT_STEPS + 1]) -> [u8; 3] {
-    if matches!(transfer, Transfer::Pq | Transfer::Hlg) {
-        let clamped = rgb.map(clamp_unit);
-        let lin = match transfer {
-            Transfer::Pq => clamped.map(|c| crate::native_surface::linear(c, Transfer::Pq)),
-            Transfer::Hlg => hlg_to_linear_edr_rgb(clamped, gamut),
-            _ => unreachable!(),
-        };
-        let mapped = tone_map_bt2390(lin, DEFAULT_HDR_PEAK_NITS, 1.0);
-        let srgb_lin = gamut_to_linear_srgb(mapped, gamut);
-        return srgb_lin
-            .map(|c| (clamp_unit(rune_core::color::srgb_encode(clamp_unit(c))) * 255.0).round() as u8);
-    }
-    if gamut == ColorGamut::Srgb {
-        return [
-            encode_channel(rgb[0], transfer, lut),
-            encode_channel(rgb[1], transfer, lut),
-            encode_channel(rgb[2], transfer, lut),
-        ];
-    }
-    let lin = if transfer == Transfer::Linear {
-        rgb.map(sanitize_f16_decoded)
-    } else {
-        rgb.map(|c| crate::native_surface::linear(clamp_unit(c), transfer))
-    };
-    let srgb_lin = gamut_to_linear_srgb(lin, gamut);
-    srgb_lin.map(|c| (clamp_unit(rune_core::color::srgb_encode(clamp_unit(c))) * 255.0).round() as u8)
+#[cfg(test)]
+fn encode_rgb(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut, _lut: &[u8; LUT_STEPS + 1]) -> [u8; 3] {
+    TransferPlan::new(transfer, gamut).encode_rgb(rgb)
 }
 
-#[inline]
-fn source_coord(orient: Orient, bw: usize, bh: usize, x: usize, y: usize) -> (usize, usize) {
-    let [m0, m1, m2, m3] = orient.0;
-    let sx = match (m0, m1) {
-        (1, 0) => x,
-        (-1, 0) => bw - 1 - x,
-        (0, 1) => y,
-        (0, -1) => bw - 1 - y,
-        _ => x.min(bw - 1),
-    };
-    let sy = match (m2, m3) {
-        (1, 0) => x,
-        (-1, 0) => bh - 1 - x,
-        (0, 1) => y,
-        (0, -1) => bh - 1 - y,
-        _ => y.min(bh - 1),
-    };
-    (sx.min(bw - 1), sy.min(bh - 1))
+const PIXEL_BATCH_LEN: usize = 64;
+const TILE_SIDE: usize = 32;
+
+/// Small 256-byte stack staging buffer for sequential RGBA appends into an unzeroed `Vec<u8>`.
+struct PixelBatch {
+    buf: [[u8; 4]; PIXEL_BATCH_LEN],
+    len: usize,
+}
+
+impl PixelBatch {
+    #[inline]
+    fn new() -> Self {
+        Self { buf: [[0; 4]; PIXEL_BATCH_LEN], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, out: &mut Vec<u8>, px: [u8; 4]) {
+        self.buf[self.len] = px;
+        self.len += 1;
+        if self.len == self.buf.len() {
+            out.extend_from_slice(self.buf.as_flattened());
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        if self.len > 0 {
+            out.extend_from_slice(self.buf[..self.len].as_flattened());
+            self.len = 0;
+        }
+    }
+}
+
+/// Precomputed `5 × [f32; 256]` (5.00 KiB) per-code NV12 terms built with the exact scalar `f32`
+/// expressions so callers avoid per-pixel divisions while remaining bit-identical (`0` LSB drift).
+struct Nv12Luts {
+    y: [f32; 256],
+    r_cr: [f32; 256],
+    g_cb: [f32; 256],
+    g_cr: [f32; 256],
+    b_cb: [f32; 256],
+}
+
+impl Nv12Luts {
+    fn new(kr: f32, kb: f32, limited: bool) -> Self {
+        let kg = 1.0 - kr - kb;
+        let r_cr = 2.0 * (1.0 - kr);
+        let b_cb = 2.0 * (1.0 - kb);
+        let g_cr = -kr * r_cr / kg;
+        let g_cb = -kb * b_cb / kg;
+        let mut y = [0.0_f32; 256];
+        let mut r_cr_lut = [0.0_f32; 256];
+        let mut g_cb_lut = [0.0_f32; 256];
+        let mut g_cr_lut = [0.0_f32; 256];
+        let mut b_cb_lut = [0.0_f32; 256];
+        for i in 0..256 {
+            let mut yv = i as f32 / 255.0;
+            let mut c = i as f32 / 255.0 - 128.0 / 255.0;
+            if limited {
+                yv = (yv - 16.0 / 255.0) * (255.0 / 219.0);
+                c *= 255.0 / 224.0;
+            }
+            y[i] = yv;
+            r_cr_lut[i] = r_cr * c;
+            g_cb_lut[i] = g_cb * c;
+            g_cr_lut[i] = g_cr * c;
+            b_cb_lut[i] = b_cb * c;
+        }
+        Self { y, r_cr: r_cr_lut, g_cb: g_cb_lut, g_cr: g_cr_lut, b_cb: b_cb_lut }
+    }
 }
 
 fn alloc_rgba_out(uw: usize, uh: usize) -> Result<Vec<u8>, String> {
@@ -122,8 +273,74 @@ fn alloc_rgba_out(uw: usize, uh: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     out.try_reserve_exact(len)
         .map_err(|_| "decoded RGBA frame allocation failed".to_string())?;
-    out.resize(len, 0);
     Ok(out)
+}
+
+fn alloc_tile_band(uw: usize, uh: usize) -> Result<Vec<[u8; 4]>, String> {
+    let len = TILE_SIDE
+        .min(uh)
+        .checked_mul(uw)
+        .ok_or_else(|| "decoded RGBA frame dimensions overflow".to_string())?;
+    let mut band = Vec::new();
+    band.try_reserve_exact(len)
+        .map_err(|_| "decoded RGBA frame allocation failed".to_string())?;
+    band.resize(len, [0; 4]);
+    Ok(band)
+}
+
+/// Emits all pixels for a validated non-identity `orient` sequentially into unzeroed `out`.
+///
+/// Non-swapping flips/180° turns stream directly through a 256-byte stack batch with zero
+/// scratch heap buffer. Axis-swapping turns (`ROTATE_90_CW`, `ROTATE_270_CW`, `TRANSPOSE`,
+/// `TRANSVERSE`) transpose into a reusable `32×32` (4.00 KiB) stack tile in source-row-major
+/// order and copy rows into a single `min(32, uh) × uw` output band before appending each band.
+#[inline]
+fn write_oriented(
+    out: &mut Vec<u8>,
+    orient: Orient,
+    bw: usize,
+    bh: usize,
+    mut sample: impl FnMut(usize, usize) -> [u8; 4],
+) -> Result<(), String> {
+    if !orient.swaps() {
+        let flip_x = orient.0[0] == -1;
+        let flip_y = orient.0[3] == -1;
+        let mut batch = PixelBatch::new();
+        for y in 0..bh {
+            let sy = if flip_y { bh - 1 - y } else { y };
+            for x in 0..bw {
+                let sx = if flip_x { bw - 1 - x } else { x };
+                batch.push(out, sample(sx, sy));
+            }
+        }
+        batch.flush(out);
+        return Ok(());
+    }
+    let (uw, uh) = (bh, bw);
+    let flip_sx = orient.0[1] == -1;
+    let flip_sy = orient.0[2] == -1;
+    let mut band = alloc_tile_band(uw, uh)?;
+    let mut tile = [[[0u8; 4]; TILE_SIDE]; TILE_SIDE];
+    for by in (0..uh).step_by(TILE_SIDE) {
+        let rows = (uh - by).min(TILE_SIDE);
+        for bx in (0..uw).step_by(TILE_SIDE) {
+            let cols = (uw - bx).min(TILE_SIDE);
+            // Output `x` selects `sy` and output `y` selects `sx`, so walking `lx` outer and `ly`
+            // inner streams contiguous source pixels into the L1-resident tile.
+            for lx in 0..cols {
+                let sy = if flip_sy { bh - 1 - (bx + lx) } else { bx + lx };
+                for (ly, tile_row) in tile[..rows].iter_mut().enumerate() {
+                    let sx = if flip_sx { bw - 1 - (by + ly) } else { by + ly };
+                    tile_row[lx] = sample(sx, sy);
+                }
+            }
+            for (ly, tile_row) in tile[..rows].iter().enumerate() {
+                band[ly * uw + bx..ly * uw + bx + cols].copy_from_slice(&tile_row[..cols]);
+            }
+        }
+        out.extend_from_slice(band[..rows * uw].as_flattened());
+    }
+    Ok(())
 }
 
 /// Converts `frame` (NV12/P010 limited/full, BGRA, or Rgba16Float) into upright opaque sRGB RGBA8,
@@ -139,7 +356,7 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
     let (uw, uh) = (uw_u32 as usize, uh_u32 as usize);
     let transfer = frame.color.transfer;
     let gamut = frame.color.gamut;
-    let lut = &*BT709_TO_SRGB;
+    let plan = TransferPlan::new(transfer, gamut);
 
     match frame.format {
         Format::Nv12Video | Format::Nv12Full => {
@@ -154,62 +371,38 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             };
             let limited = frame.format == Format::Nv12Video;
             let (kr, kb) = matrix_kr_kb(frame.color.matrix);
-            let kg = 1.0 - kr - kb;
-            let r_cr = 2.0 * (1.0 - kr);
-            let b_cb = 2.0 * (1.0 - kb);
-            let decode_chroma = |cb_u8: u8, cr_u8: u8| -> (f32, f32) {
-                let mut cb = cb_u8 as f32 / 255.0 - 128.0 / 255.0;
-                let mut cr = cr_u8 as f32 / 255.0 - 128.0 / 255.0;
-                if limited {
-                    cb *= 255.0 / 224.0;
-                    cr *= 255.0 / 224.0;
-                }
-                (cb, cr)
+            let luts = Nv12Luts::new(kr, kb, limited);
+            let decode_chroma = |cb_u8: u8, cr_u8: u8| -> [f32; 3] {
+                let (cb, cr) = (usize::from(cb_u8), usize::from(cr_u8));
+                [luts.r_cr[cr], luts.g_cb[cb] + luts.g_cr[cr], luts.b_cb[cb]]
             };
-            let encode_ycbcr = |y_u8: u8, cb: f32, cr: f32| -> [u8; 4] {
-                let mut yv = y_u8 as f32 / 255.0;
-                if limited {
-                    yv = (yv - 16.0 / 255.0) * (255.0 / 219.0);
-                }
-                let r = yv + r_cr * cr;
-                let b = yv + b_cb * cb;
-                let g = (yv - kr * r - kb * b) / kg;
-                let [er, eg, eb] = encode_rgb([r, g, b], transfer, gamut, lut);
+            let encode_ycbcr = |y_u8: u8, [r_off, g_off, b_off]: [f32; 3]| -> [u8; 4] {
+                let yv = luts.y[usize::from(y_u8)];
+                let [er, eg, eb] = plan.encode_rgb([yv + r_off, yv + g_off, yv + b_off]);
                 [er, eg, eb, 255]
             };
 
             let chroma_pairs = chroma.as_chunks::<2>().0;
             let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP {
-                for (y, (luma_row, out_row)) in luma
-                    .chunks_exact(bw)
-                    .zip(out.chunks_exact_mut(bw * 4))
-                    .enumerate()
-                {
+                let mut batch = PixelBatch::new();
+                for (y, luma_row) in luma.chunks_exact(bw).enumerate() {
                     let chroma_row = &chroma_pairs[(y / 2) * chroma_w..(y / 2 + 1) * chroma_w];
-                    for ((dst_pair, y_pair), &[cb_u8, cr_u8]) in out_row
-                        .as_chunks_mut::<4>()
-                        .0
-                        .chunks_mut(2)
-                        .zip(luma_row.chunks(2))
-                        .zip(chroma_row)
-                    {
-                        let (cb, cr) = decode_chroma(cb_u8, cr_u8);
-                        for (dst_px, &y_u8) in dst_pair.iter_mut().zip(y_pair) {
-                            *dst_px = encode_ycbcr(y_u8, cb, cr);
+                    for (y_pair, &[cb_u8, cr_u8]) in luma_row.chunks(2).zip(chroma_row) {
+                        let offsets = decode_chroma(cb_u8, cr_u8);
+                        for &y_u8 in y_pair {
+                            batch.push(&mut out, encode_ycbcr(y_u8, offsets));
                         }
                     }
                 }
+                batch.flush(&mut out);
             } else {
-                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
-                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [cb_u8, cr_u8] = chroma_pairs[(sy / 2) * chroma_w + (sx / 2)];
-                        let (cb, cr) = decode_chroma(cb_u8, cr_u8);
-                        *dst_px = encode_ycbcr(luma[sy * bw + sx], cb, cr);
-                    }
-                }
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [cb_u8, cr_u8] = chroma_pairs[(sy / 2) * chroma_w + (sx / 2)];
+                    encode_ycbcr(luma[sy * bw + sx], decode_chroma(cb_u8, cr_u8))
+                })?;
             }
+            debug_assert_eq!(out.len(), uw * uh * 4);
             Ok((uw_u32, uh_u32, out))
         }
         Format::P010Video | Format::P010Full => {
@@ -228,10 +421,12 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             let kg = 1.0 - kr - kb;
             let r_cr = 2.0 * (1.0 - kr);
             let b_cb = 2.0 * (1.0 - kb);
-            let decode_chroma = |cb_bytes: [u8; 2], cr_bytes: [u8; 2]| -> (f32, f32) {
+            let g_cr = -kr * r_cr / kg;
+            let g_cb = -kb * b_cb / kg;
+            let decode_chroma = |cb_bytes: [u8; 2], cr_bytes: [u8; 2]| -> [f32; 3] {
                 let cb_raw = u16::from_le_bytes(cb_bytes) as f32;
                 let cr_raw = u16::from_le_bytes(cr_bytes) as f32;
-                if limited {
+                let (cb, cr) = if limited {
                     (
                         (cb_raw - 32_768.0) / 57_344.0,
                         (cr_raw - 32_768.0) / 57_344.0,
@@ -241,19 +436,17 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
                         (cb_raw - 32_768.0) / 65_472.0,
                         (cr_raw - 32_768.0) / 65_472.0,
                     )
-                }
+                };
+                [r_cr * cr, g_cb * cb + g_cr * cr, b_cb * cb]
             };
-            let encode_ycbcr = |y_bytes: [u8; 2], cb: f32, cr: f32| -> [u8; 4] {
+            let encode_ycbcr = |y_bytes: [u8; 2], [r_off, g_off, b_off]: [f32; 3]| -> [u8; 4] {
                 let y_raw = u16::from_le_bytes(y_bytes) as f32;
                 let yv = if limited {
                     (y_raw - 4096.0) / 56_064.0
                 } else {
                     y_raw / 65_472.0
                 };
-                let r = yv + r_cr * cr;
-                let b = yv + b_cb * cb;
-                let g = (yv - kr * r - kb * b) / kg;
-                let [er, eg, eb] = encode_rgb([r, g, b], transfer, gamut, lut);
+                let [er, eg, eb] = plan.encode_rgb([yv + r_off, yv + g_off, yv + b_off]);
                 [er, eg, eb, 255]
             };
 
@@ -261,35 +454,24 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             let chroma_quads = chroma.as_chunks::<4>().0;
             let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP {
-                for (y, (luma_row, out_row)) in luma_words
-                    .chunks_exact(bw)
-                    .zip(out.chunks_exact_mut(bw * 4))
-                    .enumerate()
-                {
+                let mut batch = PixelBatch::new();
+                for (y, luma_row) in luma_words.chunks_exact(bw).enumerate() {
                     let chroma_row = &chroma_quads[(y / 2) * chroma_w..(y / 2 + 1) * chroma_w];
-                    for ((dst_pair, y_pair), &[cb0, cb1, cr0, cr1]) in out_row
-                        .as_chunks_mut::<4>()
-                        .0
-                        .chunks_mut(2)
-                        .zip(luma_row.chunks(2))
-                        .zip(chroma_row)
-                    {
-                        let (cb, cr) = decode_chroma([cb0, cb1], [cr0, cr1]);
-                        for (dst_px, &y_bytes) in dst_pair.iter_mut().zip(y_pair) {
-                            *dst_px = encode_ycbcr(y_bytes, cb, cr);
+                    for (y_pair, &[cb0, cb1, cr0, cr1]) in luma_row.chunks(2).zip(chroma_row) {
+                        let offsets = decode_chroma([cb0, cb1], [cr0, cr1]);
+                        for &y_bytes in y_pair {
+                            batch.push(&mut out, encode_ycbcr(y_bytes, offsets));
                         }
                     }
                 }
+                batch.flush(&mut out);
             } else {
-                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
-                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [cb0, cb1, cr0, cr1] = chroma_quads[(sy / 2) * chroma_w + (sx / 2)];
-                        let (cb, cr) = decode_chroma([cb0, cb1], [cr0, cr1]);
-                        *dst_px = encode_ycbcr(luma_words[sy * bw + sx], cb, cr);
-                    }
-                }
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [cb0, cb1, cr0, cr1] = chroma_quads[(sy / 2) * chroma_w + (sx / 2)];
+                    encode_ycbcr(luma_words[sy * bw + sx], decode_chroma([cb0, cb1], [cr0, cr1]))
+                })?;
             }
+            debug_assert_eq!(out.len(), uw * uh * 4);
             Ok((uw_u32, uh_u32, out))
         }
         Format::Bgra | Format::Bgrx | Format::Rgbx => {
@@ -307,44 +489,33 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             let is_srgb = transfer == Transfer::Srgb && gamut == ColorGamut::Srgb;
             let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP && is_srgb {
-                for (dst_px, &px) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
+                let mut batch = PixelBatch::new();
+                for &px in src_px {
                     let [r, g, b] = unpack(px);
-                    *dst_px = [r, g, b, 255];
+                    batch.push(&mut out, [r, g, b, 255]);
                 }
+                batch.flush(&mut out);
             } else if orient == Orient::UP {
-                for (dst_px, &px) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
+                let mut batch = PixelBatch::new();
+                for &px in src_px {
                     let [r, g, b] = unpack(px);
-                    let [er, eg, eb] = encode_rgb(
-                        [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0],
-                        transfer,
-                        gamut,
-                        lut,
-                    );
-                    *dst_px = [er, eg, eb, 255];
+                    let [er, eg, eb] = plan.encode_rgb([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]);
+                    batch.push(&mut out, [er, eg, eb, 255]);
                 }
+                batch.flush(&mut out);
             } else if is_srgb {
-                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
-                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [r, g, b] = unpack(src_px[sy * bw + sx]);
-                        *dst_px = [r, g, b, 255];
-                    }
-                }
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [r, g, b] = unpack(src_px[sy * bw + sx]);
+                    [r, g, b, 255]
+                })?;
             } else {
-                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
-                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [r, g, b] = unpack(src_px[sy * bw + sx]);
-                        let [er, eg, eb] = encode_rgb(
-                            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0],
-                            transfer,
-                            gamut,
-                            lut,
-                        );
-                        *dst_px = [er, eg, eb, 255];
-                    }
-                }
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [r, g, b] = unpack(src_px[sy * bw + sx]);
+                    let [er, eg, eb] = plan.encode_rgb([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]);
+                    [er, eg, eb, 255]
+                })?;
             }
+            debug_assert_eq!(out.len(), uw * uh * 4);
             Ok((uw_u32, uh_u32, out))
         }
         Format::Rgba16Float => {
@@ -354,28 +525,26 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             let src_px = src.as_chunks::<8>().0;
             let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP {
-                for (dst_px, &[r0, r1, g0, g1, b0, b1, _, _]) in
-                    out.as_chunks_mut::<4>().0.iter_mut().zip(src_px)
-                {
+                let mut batch = PixelBatch::new();
+                for &[r0, r1, g0, g1, b0, b1, _, _] in src_px {
                     let r = f16_to_f32(u16::from_le_bytes([r0, r1]));
                     let g = f16_to_f32(u16::from_le_bytes([g0, g1]));
                     let b = f16_to_f32(u16::from_le_bytes([b0, b1]));
-                    let [er, eg, eb] = encode_rgb([r, g, b], transfer, gamut, lut);
-                    *dst_px = [er, eg, eb, 255];
+                    let [er, eg, eb] = plan.encode_rgb([r, g, b]);
+                    batch.push(&mut out, [er, eg, eb, 255]);
                 }
+                batch.flush(&mut out);
             } else {
-                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
-                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [r0, r1, g0, g1, b0, b1, _, _] = src_px[sy * bw + sx];
-                        let r = f16_to_f32(u16::from_le_bytes([r0, r1]));
-                        let g = f16_to_f32(u16::from_le_bytes([g0, g1]));
-                        let b = f16_to_f32(u16::from_le_bytes([b0, b1]));
-                        let [er, eg, eb] = encode_rgb([r, g, b], transfer, gamut, lut);
-                        *dst_px = [er, eg, eb, 255];
-                    }
-                }
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [r0, r1, g0, g1, b0, b1, _, _] = src_px[sy * bw + sx];
+                    let r = f16_to_f32(u16::from_le_bytes([r0, r1]));
+                    let g = f16_to_f32(u16::from_le_bytes([g0, g1]));
+                    let b = f16_to_f32(u16::from_le_bytes([b0, b1]));
+                    let [er, eg, eb] = plan.encode_rgb([r, g, b]);
+                    [er, eg, eb, 255]
+                })?;
             }
+            debug_assert_eq!(out.len(), uw * uh * 4);
             Ok((uw_u32, uh_u32, out))
         }
     }
@@ -496,7 +665,7 @@ mod tests {
             );
         }
 
-        assert_eq!(alloc_rgba_out(2, 3).expect("2x3 RGBA").len(), 24);
+        assert!(matches!(alloc_rgba_out(2, 3), Ok(buf) if buf.is_empty() && buf.capacity() >= 24));
         assert!(alloc_rgba_out(usize::MAX / 2, 4).is_err());
         assert!(alloc_rgba_out(usize::MAX, 1).is_err());
         assert!(alloc_rgba_out(usize::MAX / 4 + 1, 1).is_err());
@@ -675,5 +844,104 @@ mod tests {
             byte_frame_to_rgba(&bgrx, Orient::UP).unwrap(),
             (2, 1, vec![255, 10, 20, 255, 30, 40, 250, 255])
         );
+    }
+
+    #[test]
+    fn transfer_luts_match_scalar_reference_within_one_lsb() {
+        let ref_srgb_u8 = |v: f32| -> u8 {
+            (clamp_unit(rune_core::color::srgb_encode(clamp_unit(v))) * 255.0).round() as u8
+        };
+        let srgb_lut = &*LINEAR_TO_SRGB_U8;
+        for (input, want) in [
+            (0.0, 0),
+            (-0.5, 0),
+            (f32::NEG_INFINITY, 0),
+            (f32::NAN, 0),
+            (1.0, 255),
+            (4.0, 255),
+            (f32::INFINITY, 255),
+        ] {
+            assert_eq!(linear_to_srgb_u8(input, srgb_lut), want, "input={input}");
+        }
+        for i in 0..=1000u32 {
+            let x = (i as f32 / 1000.0) * SRGB_TOE_LIMIT;
+            assert_eq!(linear_to_srgb_u8(x, srgb_lut), ref_srgb_u8(x), "toe x={x}");
+        }
+        let mut prev_enc = 0u8;
+        for i in 0..=8192u32 {
+            let x = i as f32 / 8192.0;
+            let got = linear_to_srgb_u8(x, srgb_lut);
+            let want = ref_srgb_u8(x);
+            assert!(got.abs_diff(want) <= 1, "encode x={x}: got {got} != {want}");
+            assert!(got >= prev_enc, "encode non-monotonic at x={x}: {got} < {prev_enc}");
+            prev_enc = got;
+        }
+
+        let bt709_lut = &*BT709_TO_SRGB;
+        for transfer in [Transfer::Srgb, Transfer::Bt709, Transfer::Linear, Transfer::Pq, Transfer::Hlg] {
+            assert_eq!(encode_channel(0.0, transfer, bt709_lut), 0, "zero {transfer:?}");
+            assert_eq!(encode_channel(1.0, transfer, bt709_lut), 255, "one {transfer:?}");
+            assert_eq!(encode_channel(f32::NAN, transfer, bt709_lut), 0, "nan {transfer:?}");
+            assert_eq!(encode_channel(f32::NEG_INFINITY, transfer, bt709_lut), 0, "-inf {transfer:?}");
+            assert_eq!(encode_channel(f32::INFINITY, transfer, bt709_lut), 255, "+inf {transfer:?}");
+            let mut prev_ch = 0u8;
+            for code in 0..=1023u32 {
+                let x = code as f32 / 1023.0;
+                let got = encode_channel(x, transfer, bt709_lut);
+                let want = match transfer {
+                    Transfer::Srgb => (x * 255.0).round() as u8,
+                    Transfer::Bt709 | Transfer::Linear => {
+                        ref_srgb_u8(crate::native_surface::linear(x, transfer))
+                    }
+                    Transfer::Pq | Transfer::Hlg => ref_srgb_u8(
+                        tone_map_bt2390(
+                            [crate::native_surface::linear(x, transfer); 3],
+                            DEFAULT_HDR_PEAK_NITS,
+                            1.0,
+                        )[0],
+                    ),
+                };
+                assert!(got.abs_diff(want) <= 1, "channel {transfer:?} {code}: got {got} != {want}");
+                assert!(got >= prev_ch, "channel {transfer:?} non-monotonic at {code}: {got} < {prev_ch}");
+                prev_ch = got;
+            }
+            for gamut in [ColorGamut::Srgb, ColorGamut::DisplayP3, ColorGamut::Bt2020] {
+                let plan = TransferPlan::new(transfer, gamut);
+                assert_eq!(plan.encode_rgb([0.0; 3]), [0, 0, 0], "zero {transfer:?} {gamut:?}");
+                assert_eq!(plan.encode_rgb([1.0; 3]), [255, 255, 255], "one {transfer:?} {gamut:?}");
+                assert_eq!(plan.encode_rgb([f32::NAN; 3]), [0, 0, 0], "nan {transfer:?} {gamut:?}");
+                assert_eq!(plan.encode_rgb([f32::INFINITY; 3]), [255, 255, 255], "+inf {transfer:?} {gamut:?}");
+                let mut prev_rgb = [0u8; 3];
+                for code in 0..=1023u32 {
+                    let x = code as f32 / 1023.0;
+                    let got = plan.encode_rgb([x; 3]);
+                    let lin = match transfer {
+                        Transfer::Hlg => hlg_to_linear_edr_rgb([x; 3], gamut),
+                        _ => [crate::native_surface::linear(x, transfer); 3],
+                    };
+                    let mapped = if matches!(transfer, Transfer::Pq | Transfer::Hlg) {
+                        tone_map_bt2390(lin, DEFAULT_HDR_PEAK_NITS, 1.0)
+                    } else {
+                        lin
+                    };
+                    let want = gamut_to_linear_srgb(mapped, gamut).map(ref_srgb_u8);
+                    for c in 0..3 {
+                        let (g, w, p) = (got[c], want[c], prev_rgb[c]);
+                        assert!(g.abs_diff(w) <= 1, "rgb {transfer:?} {gamut:?} {code} ch {c}: got {g} != {w}");
+                        assert!(g >= p, "rgb {transfer:?} {gamut:?} {code} ch {c}: {g} < {p}");
+                    }
+                    prev_rgb = got;
+                }
+            }
+        }
+        for gamut in [ColorGamut::DisplayP3, ColorGamut::Bt2020] {
+            let ext = [-0.25f32, 0.25, 4.0];
+            let got = encode_rgb(ext, Transfer::Linear, gamut, bt709_lut);
+            let want = gamut_to_linear_srgb(ext, gamut).map(ref_srgb_u8);
+            for c in 0..3 {
+                let (g, w) = (got[c], want[c]);
+                assert!(g.abs_diff(w) <= 1, "ext {gamut:?} ch {c}: got {g} != {w}");
+            }
+        }
     }
 }

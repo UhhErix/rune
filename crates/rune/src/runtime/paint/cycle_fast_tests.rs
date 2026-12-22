@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use super::*;
 use crate::el::{El, col, el, icon, row, text};
-use crate::render::KIND_LAYER;
 use crate::{Align, Color, Cx, Env, Live, LiveText, Runtime, ScrollFade, ScrollSpec, Side, Spring, TextStyle, Tween};
 
 static FAST_ARC: crate::Icon = crate::Icon {
@@ -52,7 +51,7 @@ fn loop_step_patches_opacity_track_isolated_layer_bit_exact() {
     let tween = rune_motion::Curve::tween(0.4, rune_motion::Easing::LINEAR);
     checked.update(|op, tx| { *op = 1.0; tx.motion_curve(tween); });
     checked.frame(DT);
-    assert!(checked.instances.iter().any(|q| q.params[1] == KIND_LAYER), "mid-fade multi-child panel must isolate");
+    assert!(checked.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)), "mid-fade multi-child panel must isolate");
 
     let mut checked_hits = 0usize;
     let mut refused_at_settle = false;
@@ -94,7 +93,7 @@ fn loop_step_patches_opacity_track_isolated_layer_bit_exact() {
         assert_instances_byte_eq(&fast, &ref_rt, &format!("layer track step={step}"));
     }
     assert!(fast_steps >= 15, "expected real loop_step hits, got {fast_steps}");
-    assert!(!fast.instances.iter().any(|q| q.params[1] == KIND_LAYER), "settled frame must drop KIND_LAYER");
+    assert!(!fast.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Layer)), "settled frame must drop KIND_LAYER");
 }
 
 #[test]
@@ -462,7 +461,7 @@ fn loop_step_refuses_unsupported_tracks_raised_children_live_and_scroll_guards()
 }
 
 #[test]
-fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_overlays() {
+fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_overlays() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 120.0;
     fn build_view(lifted: bool) -> El {
         let sidebar = col().key("sidebar").size(220.0, 340.0).scroll(ScrollSpec { stick_bottom: false }).child(
@@ -709,6 +708,7 @@ fn loop_step_scroll_disqualifies_viewport_owning_external_above_anchor_or_bounda
 
 #[test]
 fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 60.0;
 
     fn view(tick: &u32, _: &mut Cx<u32>) -> El {

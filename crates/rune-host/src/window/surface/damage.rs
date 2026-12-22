@@ -152,9 +152,8 @@ fn fade_stops_bits(stops: [f32; 2]) -> [u32; 2] {
     /// Per-instance scroll-hint continuity preserved across coasting ticks.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub scroll_continuity: plan::ScrollContinuity,
-    /// The last change seen, however much was drawn (frame-profile).
-    #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))]
-    #[doc(hidden)] pub seen: Option<[u32; 4]>,
+    #[doc(hidden)] pub last_spatial_frame_id: Option<u64>,
+    #[cfg_attr(not(feature = "frame-profile"), allow(dead_code))] #[doc(hidden)] pub seen: Option<[u32; 4]>,
 }
 
 /// Rectangles `[x0, y0, x1, y1]` in the window's pixels.
@@ -615,7 +614,9 @@ mod dx12_copy_ring {
     }
 }
 
-/// Pure core of Linux Wayland Vulkan per-image preserving copy-ring targeting.
+/// Pure core of Linux Wayland Vulkan per-image preserving copy-ring targeting. Admits `Mailbox`
+/// alongside `AutoVsync`/`Fifo` via per-image history replay; DX12 stays on
+/// `copy_ring_present_mode_eligible`.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(
     not(any(
@@ -637,7 +638,8 @@ mod dx12_copy_ring {
     if !eligible
         || !wayland
         || !surface_presents_rects
-        || !copy_ring_present_mode_eligible(present_mode)
+        || !(copy_ring_present_mode_eligible(present_mode)
+            || matches!(present_mode, rune_gpu::PresentMode::Mailbox))
         || swap_generation == 0
     {
         return crate::render::CopyRingTarget::NonPreserving;
@@ -797,7 +799,7 @@ mod copy_ring_wayland_tests {
         use crate::render::CopyRingTarget;
         use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
-        for mode in [AutoVsync, Fifo] {
+        for mode in [AutoVsync, Fifo, Mailbox] {
             assert_eq!(
                 copy_ring_target_with_image(Some((2, true)), 7, mode, true, true, true),
                 CopyRingTarget::PreservingIndexed {
@@ -815,27 +817,29 @@ mod copy_ring_wayland_tests {
                 },
             );
         }
-        assert_eq!(
-            copy_ring_target_with_image(Some((0, true)), 7, Fifo, true, false, true),
-            CopyRingTarget::NonPreserving,
-        );
-        assert_eq!(
-            copy_ring_target_with_image(Some((0, true)), 7, Fifo, true, true, false),
-            CopyRingTarget::NonPreserving,
-        );
-        assert_eq!(
-            copy_ring_target_with_image(Some((0, true)), 7, Fifo, false, true, true),
-            CopyRingTarget::NonPreserving,
-        );
-        assert_eq!(
-            copy_ring_target_with_image(Some((0, true)), 0, Fifo, true, true, true),
-            CopyRingTarget::NonPreserving,
-        );
-        assert_eq!(
-            copy_ring_target_with_image(None, 7, Fifo, true, true, true),
-            CopyRingTarget::NonPreserving,
-        );
-        for mode in [Mailbox, Immediate, AutoNoVsync, FifoRelaxed] {
+        for mode in [Fifo, Mailbox] {
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, true)), 7, mode, true, false, true),
+                CopyRingTarget::NonPreserving,
+            );
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, true)), 7, mode, true, true, false),
+                CopyRingTarget::NonPreserving,
+            );
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, true)), 7, mode, false, true, true),
+                CopyRingTarget::NonPreserving,
+            );
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, true)), 0, mode, true, true, true),
+                CopyRingTarget::NonPreserving,
+            );
+            assert_eq!(
+                copy_ring_target_with_image(None, 7, mode, true, true, true),
+                CopyRingTarget::NonPreserving,
+            );
+        }
+        for mode in [Immediate, AutoNoVsync, FifoRelaxed] {
             assert_eq!(
                 copy_ring_target_with_image(Some((0, true)), 7, mode, true, true, true),
                 CopyRingTarget::NonPreserving,

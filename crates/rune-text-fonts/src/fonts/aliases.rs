@@ -12,15 +12,14 @@
 //! names in `Collection` always take precedence over aliases.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-
-use rune_core::fx::FxHashMap;
 
 use crate::fonts::css::FontFamilyName;
 
 use super::collection::{FaceInfo as FontInfo, FamilyId, FontCollection as Collection};
-use rune_font::{FontRef, name_id};
+use rune_font::{FontRef, Name, name_id};
 
 /// Runs `f` with the Unicode-lowercased form of `s`, using zero heap allocations for ASCII
 /// strings up to 128 bytes (borrowing `s` directly when already lowercase, or folding into a
@@ -59,12 +58,58 @@ pub fn eq_ignore_case_with_lower(s: &str, raw: &str, non_ascii_lower: Option<&st
     }
 }
 
+/// Visits every non-blank family-name string in `names` that [`FamilyAliases`] indexes for a face:
+/// typographic family (ID 16), WWS family (ID 21), and legacy family (ID 1) when ID 16 is absent
+/// or any ID 1 string matches `canonical_lower`.
+pub(crate) fn for_each_face_family_name(
+    names: &Name<'_>,
+    canonical_lower: &str,
+    scratch: &mut String,
+    mut visit: impl FnMut(&str),
+) {
+    let mut has_typographic = false;
+    for s in names.localized_strings(name_id::TYPO_FAMILY) {
+        scratch.clear();
+        scratch.extend(s.chars());
+        if !scratch.trim().is_empty() {
+            has_typographic = true;
+            visit(scratch);
+        }
+    }
+    for s in names.localized_strings(name_id::WWS_FAMILY) {
+        scratch.clear();
+        scratch.extend(s.chars());
+        if !scratch.trim().is_empty() {
+            visit(scratch);
+        }
+    }
+    // Legacy ID 1: always read when ID 16 is absent (matching `FontCollection`'s family selection),
+    // and also on base faces whose ID 1 carries the canonical family name without a subfamily
+    // suffix (for fonts that set ID 16 only in English and put localized names in ID 1).
+    let include_id1 = !has_typographic
+        || names.localized_strings(name_id::FAMILY).any(|s| {
+            scratch.clear();
+            scratch.extend(s.chars());
+            !scratch.trim().is_empty()
+                && with_lowercase(scratch, |lower| lower == canonical_lower)
+        });
+    if include_id1 {
+        for s in names.localized_strings(name_id::FAMILY) {
+            scratch.clear();
+            scratch.extend(s.chars());
+            if !scratch.trim().is_empty() {
+                visit(scratch);
+            }
+        }
+    }
+}
+
 struct SharedAliasTable {
-    map: FxHashMap<Box<str>, Arc<str>>,
+    map: HashMap<Box<str>, Arc<str>>,
     gauge: procwatch::Lease,
 }
 
-fn alias_map_heap_bytes(map: &FxHashMap<Box<str>, Arc<str>>) -> usize {
+fn alias_map_heap_bytes(map: &HashMap<Box<str>, Arc<str>>) -> usize {
     let table = map.capacity() * (std::mem::size_of::<(Box<str>, Arc<str>)>() + 1);
     // Canonical `Arc<str>` values are cloned from `FontCollection` and already counted there.
     let keys: usize = map.keys().map(|k| k.len()).sum();
@@ -86,14 +131,14 @@ pub struct FamilyAliases {
 
 #[derive(Clone)]
 enum FamilyAliasesInner {
-    Private(FxHashMap<Box<str>, Arc<str>>),
+    Private(HashMap<Box<str>, Arc<str>>),
     Shared(Arc<SharedAliases>),
 }
 
 impl Default for FamilyAliases {
     fn default() -> Self {
         Self {
-            inner: FamilyAliasesInner::Private(FxHashMap::default()),
+            inner: FamilyAliasesInner::Private(HashMap::new()),
         }
     }
 }
@@ -107,7 +152,7 @@ impl FamilyAliases {
             inner: FamilyAliasesInner::Shared(Arc::new(SharedAliases {
                 count: AtomicUsize::new(0),
                 by_lower: RwLock::new(SharedAliasTable {
-                    map: FxHashMap::default(),
+                    map: HashMap::new(),
                     gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
                 }),
             })),
@@ -193,41 +238,9 @@ impl FamilyAliases {
         let Ok(names) = face.name() else {
             return;
         };
-        let mut has_typographic = false;
-        for s in names.localized_strings(name_id::TYPO_FAMILY) {
-            scratch.clear();
-            scratch.extend(s.chars());
-            if !scratch.trim().is_empty() {
-                has_typographic = true;
-                self.insert(scratch, canonical, canonical_lower);
-            }
-        }
-        for s in names.localized_strings(name_id::WWS_FAMILY) {
-            scratch.clear();
-            scratch.extend(s.chars());
-            if !scratch.trim().is_empty() {
-                self.insert(scratch, canonical, canonical_lower);
-            }
-        }
-        // Legacy ID 1: always read when ID 16 is absent (matching `FontCollection`'s family selection),
-        // and also on base faces whose ID 1 carries the canonical family name without a subfamily
-        // suffix (for fonts that set ID 16 only in English and put localized names in ID 1).
-        let include_id1 = !has_typographic
-            || names.localized_strings(name_id::FAMILY).any(|s| {
-                scratch.clear();
-                scratch.extend(s.chars());
-                !scratch.trim().is_empty()
-                    && with_lowercase(scratch, |lower| lower == canonical_lower)
-            });
-        if include_id1 {
-            for s in names.localized_strings(name_id::FAMILY) {
-                scratch.clear();
-                scratch.extend(s.chars());
-                if !scratch.trim().is_empty() {
-                    self.insert(scratch, canonical, canonical_lower);
-                }
-            }
-        }
+        for_each_face_family_name(&names, canonical_lower, scratch, |alias| {
+            self.insert(alias, canonical, canonical_lower);
+        });
     }
 
     /// Records `requested` as an alias for the sole family in `added` when `requested` does not

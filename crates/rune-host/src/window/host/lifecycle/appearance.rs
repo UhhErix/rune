@@ -14,9 +14,29 @@ impl Host {
         let rt = self.app.rt_mut();
         let changed = rt.env.system_dark != dark;
         rt.set_system_dark(dark);
-        if changed && let Some(w) = &self.win {
+        #[cfg(target_os = "macos")]
+        let accent_changed = {
+            let accent = crate::platform::accent::current_for_scheme(self.color_scheme, dark);
+            let prev = rt.system_accent();
+            rt.set_system_accent(accent);
+            accent != prev
+        };
+        #[cfg(not(target_os = "macos"))]
+        let accent_changed = false;
+        if (changed || accent_changed) && let Some(w) = &self.win {
             w.request_redraw();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_macos_scheme_accent(&mut self) -> bool {
+        let scheme = self.color_scheme;
+        let rt = self.app.rt_mut();
+        let dark = rt.env.system_dark;
+        let accent = crate::platform::accent::current_for_scheme(scheme, dark);
+        let prev = rt.system_accent();
+        rt.set_system_accent(accent);
+        accent != prev
     }
 
     #[doc(hidden)] pub fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
@@ -25,7 +45,11 @@ impl Host {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.sync_os_system_dark();
         self.apply_window_color_scheme();
-        if caption_dirty && !self.gpu_loss_failed() && let Some(w) = &self.win {
+        #[cfg(target_os = "macos")]
+        let accent_dirty = self.ensure_macos_scheme_accent();
+        #[cfg(not(target_os = "macos"))]
+        let accent_dirty = false;
+        if (caption_dirty || accent_dirty) && !self.gpu_loss_failed() && let Some(w) = &self.win {
             w.request_redraw();
         }
     }
@@ -406,6 +430,9 @@ impl Host {
         {
             crate::platform::macos::appearance::set_app_appearance(scheme);
             self.sync_os_system_dark();
+            if self.ensure_macos_scheme_accent() && !self.gpu_loss_failed() && let Some(w) = &self.win {
+                w.request_redraw();
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -414,5 +441,50 @@ impl Host {
             self.apply_window_color_scheme();
             self.native_handle.send(|_| crate::window::WakeEvent::AppColorScheme);
         }
+    }
+
+    #[doc(hidden)] pub fn report_click_through_unavailable(&self, error: &dyn std::fmt::Display) {
+        let key = self.native_handle.key();
+        eprintln!("click-through unavailable for {key}: {error}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+            Some(key),
+            format!("click-through unavailable: {error}"),
+        );
+    }
+
+    #[doc(hidden)] pub fn set_click_through(&mut self, click_through: bool) {
+        let Some(w) = &self.win else {
+            self.options.click_through = self.native_handle.resolve_click_through(click_through);
+            return;
+        };
+        match self.native_handle.sync_click_through_to_window(&w.window, click_through) {
+            Ok(applied) => self.options.click_through = applied,
+            Err(error) => {
+                self.options.click_through = self.native_handle.resolve_click_through(click_through);
+                self.report_click_through_unavailable(&error);
+            }
+        }
+    }
+
+    #[doc(hidden)] pub fn set_collection_behavior(&mut self, behavior: Option<usize>) {
+        #[cfg(target_os = "macos")]
+        {
+            let target = self.native_handle.collection_behavior_override().unwrap_or(behavior);
+            self.macos_window.collection_behavior = target;
+            let Some(w) = &self.win else { return };
+            if let Some(panel) = &w.native.panel {
+                crate::platform::macos::collection_behavior::apply_panel(
+                    panel,
+                    self.macos_window.panel_collection_behavior(),
+                );
+            } else {
+                crate::platform::macos::collection_behavior::apply_window(&w.window, target);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = behavior;
     }
 }

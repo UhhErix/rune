@@ -106,7 +106,7 @@ use super::*;
     let parent_id = parent_idx.map(|p| nodes[p].id);
     let pslot = resolve_parent_slot(parent_slots, nodes, scene, parent_idx);
     let rv = if fit_ride != 0.0 && rides_y.get(i).copied().unwrap_or(false) { fit_ride } else { 0.0 };
-    let tr = n.cold.get().and_then(|c| c.transition.as_deref().copied());
+    let tr = n.transition();
     let slot = scene.insert_lazy_resting(
         id,
         parent_id,
@@ -604,7 +604,7 @@ impl RuntimeCore {
     let Some(parent) = row.parent() else {
         return false;
     };
-    if i == parent + 1 || row.frame_motion.is_none() {
+    if i == parent + 1 || row.frame_motion().is_none() {
         return false;
     }
     let mut j = i - 1;
@@ -614,7 +614,7 @@ impl RuntimeCore {
     let prev = &nodes[j];
     prev.in_flow()
         && prev.vis.reflow_motion
-        && prev.frame_motion == row.frame_motion
+        && prev.frame_motion() == row.frame_motion()
         && (geom.local(nodes, j).bottom() - geom.local(nodes, i).y).abs() <= 1e-3
         && scene.store().is_animating(prev.id, prop::FRAME)
 }

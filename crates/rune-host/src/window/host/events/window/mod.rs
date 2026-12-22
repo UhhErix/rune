@@ -323,13 +323,6 @@ impl Host {
         }
         if let WindowEvent::Occluded(occluded) = &event {
             let occluded = *occluded;
-            #[cfg(target_os = "macos")]
-            {
-                self.sync_metal_surface_host_occluded(occluded);
-                if occluded {
-                    self.revoke_metal_pose_lease();
-                }
-            }
             if self.dispatch_window_event_hook(event_loop, &event) {
                 return;
             }
@@ -457,7 +450,7 @@ impl Host {
                 ..
             } => self.on_keyboard_input(event_loop, event),
             WindowEvent::Ime(ime) => self.on_ime(event_loop, ime),
-            WindowEvent::MouseWheel { delta, phase, .. } => self.on_wheel(delta, phase),
+            WindowEvent::MouseWheel { delta, phase, source, .. } => self.on_wheel(delta, phase, source),
             WindowEvent::PinchGesture { delta, phase, .. } => self.on_pinch(delta, phase),
             WindowEvent::RotationGesture { delta, phase, .. } => self.on_rotation(delta, phase),
             WindowEvent::DoubleTapGesture { .. } => self.on_double_tap(),
@@ -602,7 +595,16 @@ impl Host {
                 let rt = app.rt_mut();
                 let changed = rt.env.system_dark != dark;
                 rt.set_system_dark(dark);
-                if changed || rt.help_tooltip().is_some() {
+                #[cfg(target_os = "macos")]
+                let accent_changed = {
+                    let accent = crate::platform::accent::current_for_scheme(self.color_scheme, dark);
+                    let prev = rt.system_accent();
+                    rt.set_system_accent(accent);
+                    accent != prev
+                };
+                #[cfg(not(target_os = "macos"))]
+                let accent_changed = false;
+                if changed || accent_changed || rt.help_tooltip().is_some() {
                     l.request_redraw();
                 }
             }
@@ -706,7 +708,8 @@ impl Host {
 mod tests {
     use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::event::{
-        DeviceId, ElementState, Ime, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
+        DeviceId, ElementState, Ime, Modifiers, MouseButton, MouseScrollDelta, MouseScrollSource,
+        TouchPhase,
         WindowEvent,
     };
 
@@ -727,6 +730,7 @@ mod tests {
                 device_id: dev,
                 delta: MouseScrollDelta::LineDelta(0.0, 1.0),
                 phase: TouchPhase::Moved,
+                source: MouseScrollSource::Unknown,
             },
             WindowEvent::PinchGesture { device_id: dev, delta: 0.1, phase: TouchPhase::Moved },
             WindowEvent::RotationGesture { device_id: dev, delta: 1.0, phase: TouchPhase::Moved },

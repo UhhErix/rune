@@ -18,9 +18,10 @@ pub(crate) use ring::UploadSlabPin;
 pub use ring::{UploadRef, UploadRing, UploadRingStats, UploadSlice};
 pub use texture::{Dx12Sampler, Dx12Texture, Dx12TextureView};
 pub(crate) use zero::{
-    can_skip_non_rtds_init, can_zero_via_copy, copy_prepared_zero_subresource,
-    emit_non_rtds_zero_subresource, prepare_zero_texture_subresource, zero_buffer_uncovered,
-    zero_buffers_direct, zero_texture_aspects,
+    acquire_zero_buffer, can_skip_non_rtds_init, can_zero_via_copy, copy_prepared_zero_subresource,
+    copy_zero_buffer_range, emit_non_rtds_zero_subresource, init_zero_buffer_if_needed,
+    prepare_zero_texture_subresource, zero_buffer_uncovered, zero_buffers_direct,
+    zero_texture_aspects,
 };
 
 use std::ops::Range;
@@ -338,6 +339,12 @@ impl Dx12MemoryAllocator {
             }
         }
         drop(retired_heap);
+    }
+    /// Drops empty 4 MiB placed `DEFAULT` heaps strictly outside `self.pools`.
+    pub(crate) fn trim(&self) {
+        let (mut out, mut g) = (Vec::new(), self.pools.lock().unwrap_or_else(|e| e.into_inner()));
+        { let p = &mut *g; for v in [&mut p.buffers, &mut p.textures, &mut p.rtds] { out.extend(v.iter_mut().filter_map(|s| s.take_if(|b| b.live_bytes == 0))); while v.last().is_some_and(Option::is_none) { v.pop(); } if v.is_empty() { v.shrink_to_fit(); } } }
+        drop(g); drop(out);
     }
 
     pub fn stats(&self) -> MemoryStats {

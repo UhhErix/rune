@@ -4,7 +4,7 @@
 use crate::carry::Carry;
 use crate::curve::{Anim, Curve};
 use crate::props::{NodeId, Prop, PropId, prop};
-use crate::snap::snap_rect;
+use crate::snap::{SnapScale, snap_rect};
 use crate::spring::{Spring, SpringPair};
 use crate::store::{AnimationStore, FxMap, MotionEvent, TrackId};
 use crate::trace::{Intent, MotionTrace, flags};
@@ -29,6 +29,8 @@ mod tree;
 use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
+#[doc(hidden)]
+pub use resting::RigidChildPose;
 use resting::{PrevActivePose, RestingStore, SlotRef, decode_slot, encode_resting};
 use sparse::{FLAG_ALIVE, is_default_anchor, rect_edges_roundtrip_exact};
 use storage::{HotTrackSlab, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
@@ -654,6 +656,12 @@ pub struct Scene {
     #[cfg(test)]
     pub(super) force_full_present: bool,
     out: Vec<Presented>,
+    /// Complete emitted [`NodeId`] list mirroring `out` when `changed_snapshot_limit.is_some()`.
+    changed_ids: Vec<NodeId>,
+    /// Optional cap on [`Presented`] snapshots retained in `out` when no trace is attached.
+    changed_snapshot_limit: Option<usize>,
+    /// True when the current frame/present exceeded `changed_snapshot_limit` and omitted snapshots.
+    changed_snapshots_truncated: bool,
     /// Subset of `out` node ids whose paint-visible pose changed (or whose own tracks/props were
     /// marked dirty), skipping descendants cascaded from an ancestor whose origin stayed still.
     paint_changed: Vec<NodeId>,
@@ -688,6 +696,8 @@ pub struct Scene {
     presented_extras: FxMap<u32, PresentedExtra>,
     /// Pixel scale used when the live nodes' `LastPose` values were last presented.
     presented_scale: f32,
+    /// Cached [`SnapScale`] kept in lockstep with `presented_scale` via `set_presented_scale`.
+    presented_snap: SnapScale,
     trace: Option<MotionTrace>,
     intents: Vec<(NodeId, u32, f32)>,
     /// Matched-geometry handovers completed since the last [`Scene::take_handovers`].
@@ -710,6 +720,11 @@ pub struct Scene {
     /// presence phase (`Present` / `Entering` / `Exiting`), staying constant across steady-state
     /// track ticks and in-place re-inserts that leave phase unchanged.
     presence_gen: u64,
+    /// Monotonic counter bumped on every [`Scene::store_mut`] call, catching direct store
+    /// replacement or `AnimationStore::tick` calls that bypass [`Scene::frame`].
+    store_mut_gen: u64,
+    /// Monotonic counter bumped on direct frame writes (`land_frame`, `set_frame`, `translate_root_y`).
+    frame_land_gen: u64,
 }
 
 impl Default for Scene {
@@ -739,6 +754,9 @@ impl Scene {
             #[cfg(test)]
             force_full_present: false,
             out: Vec::new(),
+            changed_ids: Vec::new(),
+            changed_snapshot_limit: None,
+            changed_snapshots_truncated: false,
             paint_changed: Vec::new(),
             late: Vec::new(),
             exiting: Vec::new(),
@@ -756,6 +774,7 @@ impl Scene {
             cold_tracks: FxMap::default(),
             presented_extras: FxMap::default(),
             presented_scale: 2.0,
+            presented_snap: SnapScale::new(2.0),
             trace: None,
             intents: Vec::new(),
             handovers: Vec::new(),
@@ -766,6 +785,8 @@ impl Scene {
             resting: RestingStore::new(),
             mutation_gen: 0,
             presence_gen: 0,
+            store_mut_gen: 0,
+            frame_land_gen: 0,
         }
     }
 }

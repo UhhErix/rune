@@ -40,25 +40,54 @@ impl WindowFrame<'_> {
             let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
             let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
             let dc_draws = rt.paint.host_dot_cycles();
+            let caret_draws = rt.paint.host_carets();
             let transparent = rt.transparent;
             let color_space = self.host.macos_window.color_space;
+            let mut need_reacquire = false;
+            let mut caret_failed = false;
             if let Some(l) = self.host.win.as_mut()
-                && l.surface.as_ref().is_some_and(|surface| {
-                    let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
-                        color_space,
-                        wide_color: crate::window::is_wide_color_config(&l.config),
-                    };
-                    l.native
-                        .materials
-                        .update_draws(transparent, draws, scale, &l.window, surface)
-                        | l.native
-                            .native_views
-                            .update_draws(nv_draws, scale, &l.window, surface)
-                        | l.native
-                            .dot_cycles
-                            .update_draws(dc_draws, scale, dc_color, &l.window, surface)
-                })
+                && let Some(surface) = l.surface.as_ref()
             {
+                let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
+                    color_space,
+                    wide_color: crate::window::is_wide_color_config(&l.config),
+                };
+                let caret_was_failed = l.native.carets.setup_failed();
+                need_reacquire = l.native
+                    .materials
+                    .update_draws(transparent, draws, scale, &l.window, surface)
+                    | l.native
+                        .native_views
+                        .update_draws(nv_draws, scale, &l.window, surface)
+                    | l.native
+                        .dot_cycles
+                        .update_draws(dc_draws, scale, dc_color, &l.window, surface)
+                    | l.native
+                        .carets
+                        .update_draws(caret_draws, scale, dc_color, &l.window, surface);
+                caret_failed = !caret_was_failed && l.native.carets.setup_failed();
+            }
+            if caret_failed {
+                let rt = self.host.app.rt_mut();
+                rt.paint.set_native_carets(false);
+                if !rt.paint.host_carets().is_empty() {
+                    self.state.ran_loop_step = false;
+                    self.state.looped = None;
+                    let more = self.host.app.frame(0.0);
+                    info.runtime_animating |= more;
+                    info.animating |= more;
+                    if let Some(l) = self.host.win.as_mut()
+                        && let Some(surface) = l.surface.as_ref()
+                    {
+                        let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
+                            color_space,
+                            wide_color: crate::window::is_wide_color_config(&l.config),
+                        };
+                        need_reacquire |= l.native.dot_cycles.update_draws(self.host.app.rt().paint.host_dot_cycles(), scale, dc_color, &l.window, surface);
+                    }
+                }
+            }
+            if need_reacquire {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }
         }
@@ -192,7 +221,7 @@ impl WindowFrame<'_> {
         let (h, s, rt) = (&self.host, &self.state, self.host.app.rt());
         let dx12_ready = gpu.backend() == rune_gpu::Backend::Dx12 && !gpu.is_lost() && !renderer.async_pipelines_pending();
         let frame_blocked = s.hidden || s.quiet_step.is_some() || s.urgent_admitted;
-        let has_pose = s.pose_plan.is_some() || s.encoded_present_frame_id.is_some();
+        let has_pose = false;
         let pending_cb = !h.after_presented.is_empty() || rt.has_pending_after_presented() || !h.subtree_readbacks.is_empty();
         let busy = h.in_unsolicited_os_paint() || h.is_tracing() || h.virtual_clock_enabled()
             || h.window_motion_moving() || h.window_motion_pending() || h.opacity_moving()
@@ -312,14 +341,6 @@ impl WindowFrame<'_> {
     }
 
     #[doc(hidden)] pub fn on_missed_inner(&mut self, missed: Missed, stepped: bool) {
-        if let Some(fid) = self.state.encoded_present_frame_id.take() {
-            let was_pose = self.state.pose_plan.take().is_some();
-            self.host.retire_failed_retained_frame(
-                fid,
-                was_pose,
-                crate::present::PoseRejectReason::SubmitFailed,
-            );
-        }
         self.state.frame_scope.end();
         gpu_telemetry::drain_display_link_gate_skips(self.host);
         let pacing_code = self.current_pacing_code();
@@ -505,8 +526,8 @@ impl WindowFrame<'_> {
         };
         #[cfg(target_os = "macos")]
         if !self.state.hidden
-            && (self.host.app.rt().has_pending_after_presented()
-                || self.host.app.rt().wants_present_feedback())
+            && self.state.drawable.is_some()
+            && self.host.app.rt().has_pending_after_presented()
             && l.native.present.is_some()
             && let Some(log) = l.native.present_log.as_ref()
         {
@@ -571,30 +592,14 @@ impl WindowFrame<'_> {
             self.host.app.rt(),
             &mut self.state.pre_prepare_surface_revs,
         );
-        let prep = prepare_window_render(
+        prepare_window_render(
             self.host,
             drawable,
             self.state.corners,
             self.state.looped.as_ref(),
-            self.state.pose_plan,
             &mut self.state.profile,
             info,
-        );
-        let keep_pose_plan = match prep {
-            RenderPrep::Ready(ref p) => {
-                self.state.encoded_present_frame_id = p.encoded_present_frame_id;
-                p.pose_only
-            }
-            #[cfg(any(test, feature = "test-hooks", target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
-            RenderPrep::Abort => false,
-        };
-        if !keep_pose_plan {
-            self.state.pose_plan = None;
-            if self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly {
-                self.state.frame_decision = crate::window::surface::FrameDecision::Full;
-            }
-        }
-        prep
+        )
     }
 
     #[doc(hidden)] pub fn render_inner(
@@ -609,16 +614,6 @@ impl WindowFrame<'_> {
             &mut self.state.profile,
             info,
         );
-        if out.gpu_failed
-            && let Some(fid) = prepared.encoded_present_frame_id.take()
-        {
-            self.state.encoded_present_frame_id = None;
-            self.host.retire_failed_retained_frame(
-                fid,
-                prepared.pose_only,
-                crate::present::PoseRejectReason::SurfaceOrDeviceLost,
-            );
-        }
         out.comp_animating
     }
 
@@ -635,7 +630,6 @@ impl WindowFrame<'_> {
             &mut self.state.encoded,
             &mut self.state.drawable,
             &mut self.state.present_returned,
-            &mut self.state.encoded_present_frame_id,
             #[cfg(target_os = "macos")]
             self.state.transactional,
             info,

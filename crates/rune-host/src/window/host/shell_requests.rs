@@ -110,10 +110,12 @@ impl Host {
         let Some(w) = self.win.as_mut().filter(|_| self.life.shown()) else { return minimize_ignored("a hidden window") };
         let is_panel = w.is_panel() || self.macos_window.launcher;
         let has_minimize_button = w.window.enabled_buttons().contains(winit::window::WindowButtons::MINIMIZE);
+        let click_through = self.native_handle.resolve_click_through(self.options.click_through);
+        self.options.click_through = click_through;
         if let Err(reason) = can_minimize(
             cfg!(target_os = "macos"),
             is_panel,
-            self.options.click_through,
+            click_through,
             self.options.borderless,
             self.options.resizable,
             has_minimize_button,
@@ -123,11 +125,6 @@ impl Host {
         #[cfg(target_os = "macos")]
         { w.native.prime.stop(); }
         w.window.set_minimized(true);
-        #[cfg(target_os = "macos")]
-        {
-            self.sync_metal_surface_host_occluded(true);
-            self.revoke_metal_pose_lease();
-        }
         self.on_shortcuts_inhibit_minimized(true);
         self.placement_watch.mark_dirty();
         if self.release_gpu_minimized.is_some() && self.is_minimized_now() {

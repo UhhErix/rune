@@ -33,6 +33,30 @@ use super::*;
     #[doc(hidden)] pub keep_flat: Option<(u64, memo_reuse::InheritedFlatten, Option<(Anim, Anim)>)>,
 }
 
+pub(super) fn build_indexed_row(
+    rows: &crate::el::virtual_rows::RowSource,
+    state: crate::states::StatesRef<'_>,
+    path: &str,
+    key: &str,
+    i: usize,
+    enclosing_region: Option<u64>,
+    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
+) -> El {
+    let tag = crate::memo::virtual_row_tag(path, key);
+    let build_row = || crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
+    let mut row = match enclosing_region {
+        Some(region_id) => crate::memo::in_retained_region(region_id, build_row),
+        None => build_row(),
+    }
+    .key(key.to_owned());
+    if crate::input::key_diagnostics::clean(&row) {
+        return row;
+    }
+    let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
+    key_diagnostics.record_duplicates(duplicates);
+    row
+}
+
 /// Whether every node in `range` still owns a live slot in `taffy`, preventing reuse of
 /// Taffy slots freed by an earlier aborted remount pass's `finish_flatten()`.
 #[inline]
@@ -102,22 +126,43 @@ impl Plan {
 }
 
 impl Node {
+    #[inline]
     #[doc(hidden)] pub fn take_moved(slot: &mut Self) -> Self {
+        Self::take_moved_inner(slot, true)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn take_moved_inner(slot: &mut Self, check_secure: bool) -> Self {
         debug_assert!(
             !slot.has_table_overflow(),
             "Node::take_moved must not replace a table-overflow slot with moved_stub"
         );
+        debug_assert!(
+            check_secure || !slot.is_secure(),
+            "Node::take_moved_inner(slot, false) called on a secure node"
+        );
         let stub = Self::moved_stub(slot);
         let mut n = std::mem::replace(slot, stub);
-        if n.is_secure() {
+        if check_secure && n.is_secure() {
             n.set_text_layout(None);
             n.set_elided(None);
             n.clear_tabular_layout();
-        } else if !n.text().is_some_and(|t| t.cold.live.is_some()) {
-            n.clear_tabular_layout();
+            n.clear_run_layout();
+        } else if let Some(rare) = n.cold.get().and_then(|c| c.rare.get()) {
+            let clear_tab =
+                rare.tabular_layout.is_some() && !n.text().is_some_and(|t| t.cold.live.is_some());
+            let clear_run = rare.run_layout.is_some();
+            if clear_tab || clear_run {
+                let rare_mut = n.cold_mut().rare_mut();
+                if clear_tab {
+                    rare_mut.tabular_layout = None;
+                }
+                if clear_run {
+                    rare_mut.run_layout = None;
+                }
+            }
         }
         n.clear_commit_marks();
-        n.clear_run_layout();
         n
     }
 

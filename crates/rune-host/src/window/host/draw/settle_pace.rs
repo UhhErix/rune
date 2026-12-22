@@ -711,7 +711,6 @@ impl WindowFrame<'_> {
             || rt.stale() || rt.has_input_waiting() || rt.has_pending_input() || rt.keys_queued()
             || rt.drag_ends_pending() || rt.has_pending_frame_captures()
             || rt.has_pending_subtree_captures() || rt.has_pending_after_presented()
-            || rt.has_uncomposited_retained_frame() || rt.wants_pending_pose_arm()
             || h.poll_deadline().is_some_and(|d| d <= now);
         let deferred = if bypass { pace.clear_unchanged_cooldown(); false } else { pace.defer_unchanged_cooldown(now) };
         l.native.settle_pace.set(pace);
@@ -741,7 +740,7 @@ impl WindowFrame<'_> {
             let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
             #[cfg(target_os = "macos")]
             let ok = l.native.pacing.is_some() && !macos_native_blocking(self.state.shown.is_some(),
-                l.native.materials.requires_sync() || l.native.native_views.requires_sync() || l.native.dot_cycles.requires_sync());
+                l.native.materials.requires_sync() || l.native.native_views.requires_sync() || l.native.dot_cycles.requires_sync() || l.native.carets.requires_sync());
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             let native_mat = l.native.materials.native();
             #[cfg(all(target_os = "windows", not(feature = "windows-system-material")))]
@@ -760,18 +759,15 @@ impl WindowFrame<'_> {
             && w.surface_ok && self.may_skip_native_present(w)
             && !self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending())
             && !self.host.app.has_updates();
-        if !ok { return false; }
+        if !idle_gesture_tick_allows_skip(ok, self.host.opacity_moving(), self.host.opacity_pending()) { return false; }
         #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), target_os = "windows"))] if w.has_pending_surface_resize() { return false; }
         #[cfg(all(target_os = "windows", feature = "media"))] if w.native.video_layers.needs_frame() { return false; }
         let (rt, now) = (self.host.app.rt(), crate::time::now());
-        let armed_pose = !comp_own && rt.armed_pose_idle_unchanged();
-        if !armed_pose {
-            if !((comp_own || rt.paint.has_compositor_markers()) && self.host.idle && w.swap_generation() != 0
-                && !rt.has_uncomposited_retained_frame() && !rt.has_active_scroll_coast()
-                && Presented::runtime_idle(rt, rt.animating || rt.retained_present_animating(), w.next_tick(now))) { return false; }
-        }
+        if !((comp_own || rt.paint.has_compositor_markers()) && self.host.idle && w.swap_generation() != 0
+            && !rt.has_active_scroll_coast()
+            && Presented::runtime_idle(rt, rt.animating, w.next_tick(now))) { return false; }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if let Some(w) = self.host.win.as_mut() { if armed_pose { w.redraw_step(RedrawEvent::DrewOutsidePaint); } w.unclaim_pacing(); }
+        if let Some(w) = self.host.win.as_mut() { w.unclaim_pacing(); }
         let keep = self.gesture_keeps_pacing_active(now);
         if keep {
             self.schedule_quiet_keep_active(now, false);
@@ -793,3 +789,6 @@ impl WindowFrame<'_> {
 #[doc(hidden)] pub const fn gesture_pacing_eligible(gesture_active: bool, hidden: bool, live_resize: bool, async_pending: bool, platform_paced: bool) -> bool {
     gesture_active && !hidden && !live_resize && !async_pending && platform_paced
 }
+
+/// Whether an untouched idle `DisplayTick` may skip stepping without starving window opacity.
+#[inline] #[doc(hidden)] pub const fn idle_gesture_tick_allows_skip(base_ok: bool, opacity_moving: bool, opacity_pending: bool) -> bool { base_ok && !opacity_moving && !opacity_pending }

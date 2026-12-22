@@ -51,16 +51,13 @@ unsafe extern "C-unwind" fn imp_return_yes(_this: *mut AnyObject, _cmd: Sel) -> 
 }
 
 unsafe extern "C-unwind" fn imp_send_event(this: *mut AnyObject, _cmd: Sel, event: *mut NSEvent) {
-    if this.is_null() {
-        return;
-    }
+    if this.is_null() { return; }
+    #[cfg(not(feature = "apple-private-apis"))]
+    // SAFETY: `this` is a live `RuneWindow` (`NSWindow`); `event` is checked non-null before deref.
+    if unsafe { !event.is_null() && super::send_event::handle_window_ctrl_key_down(&*this.cast(), &*event) } { return; }
     // SAFETY: Forwarding `sendEvent:` to `NSWindow`'s superclass implementation.
-    unsafe {
-        let (): () = msg_send_super![this, class!(NSWindow), sendEvent: event];
-    }
-    if event.is_null() {
-        return;
-    }
+    unsafe { let (): () = msg_send_super![this, class!(NSWindow), sendEvent: event]; }
+    if event.is_null() { return; }
     // SAFETY: `this` is a live `RuneWindow` and `event` is a non-null live `NSEvent`.
     let (win, ev) = unsafe { (&*this.cast::<RuneWindow>(), &*event) };
     if ev.event_type() == NSEventType::MouseMoved
@@ -498,9 +495,7 @@ impl MacOsWindow {
 
 impl WindowBackend for MacOsWindow {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return Err(HandleError::Unavailable);
-        };
+        let mtm = MainThreadMarker::new().ok_or(HandleError::Unavailable)?;
         let view = self.delegate.get(mtm).view();
         let ptr = NonNull::new(view.as_ptr().cast()).ok_or(HandleError::Unavailable)?;
         let raw = RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr));
@@ -651,7 +646,9 @@ impl WindowBackend for MacOsWindow {
         self.on_main(move |d| d.set_ime_allowed(allowed));
     }
 
-    fn set_ime_purpose(&self, _purpose: ImePurpose) {}
+    fn set_ime_purpose(&self, purpose: ImePurpose) {
+        self.on_main(move |d| d.view().ime_set_purpose(purpose));
+    }
 
     fn focus_window(&self) {
         self.on_main(RuneWindowDelegate::focus_window);

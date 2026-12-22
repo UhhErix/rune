@@ -9,10 +9,14 @@ use crate::El;
 mod actions;
 mod describe;
 mod large_content;
+mod payload;
+#[cfg(test)]
+mod payload_tests;
 mod properties;
 mod proxy;
 mod table;
 pub use large_content::LargeContentSpec;
+#[doc(hidden)] pub use payload::{A11yIndex, A11yMoreBox};
 #[doc(hidden)] pub use proxy::A11yProxy;
 
 /// How assistive technology announces changes to an element's text ([`El::live_region`]), as ARIA's
@@ -194,6 +198,7 @@ impl A11yMoreFlags {
     pub const DISABLED_PRESSABLE: u8 = 1 << 3;
     #[doc(hidden)] pub const BUSY: u8 = 1 << 4;
     pub const READ_ONLY: u8 = 1 << 5;
+    #[doc(hidden)] pub const HIT_BOX: u8 = 1 << 6;
 
     #[inline]
     #[doc(hidden)] pub const fn has(self, bit: u8) -> bool {
@@ -223,7 +228,7 @@ impl A11yMoreFlags {
     pub shortcut: Option<String>,
     /// `El::active_descendant`'s key.
     pub active: Option<String>,
-    /// Packed boolean flags (`invalid`, `multiselectable`, `required`, `disabled_pressable`, `busy`, `read_only`).
+    /// Packed boolean flags (`invalid`, `multiselectable`, `required`, `disabled_pressable`, `busy`, `read_only`, `hit_box`).
     pub flags: A11yMoreFlags,
     /// `El::sorted`: ascending or descending.
     pub sorted: Option<bool>,
@@ -327,6 +332,16 @@ impl A11yMore {
     #[doc(hidden)] pub fn set_read_only(&mut self, on: bool) {
         self.flags.set(A11yMoreFlags::READ_ONLY, on);
     }
+
+    #[inline]
+    #[doc(hidden)] pub const fn is_hit_box(&self) -> bool {
+        self.flags.has(A11yMoreFlags::HIT_BOX)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_hit_box(&mut self, on: bool) {
+        self.flags.set(A11yMoreFlags::HIT_BOX, on);
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -345,7 +360,7 @@ const _: () = assert!(std::mem::size_of::<A11yMore>() <= 464);
     /// `El::unselectable`: a web page's mirror leaves this subtree's text out of the selection.
     pub unselectable: bool,
     pub live: Option<LiveRegion>,
-    pub more: Option<Box<A11yMore>>,
+    pub more: Option<A11yMoreBox>,
 }
 
 impl A11y {
@@ -362,12 +377,117 @@ impl A11y {
     };
 
     #[doc(hidden)] pub fn more(&mut self) -> &mut A11yMore {
-        self.more.get_or_insert_with(Default::default)
+        self.more.get_or_insert_with(A11yMoreBox::new_full)
+    }
+
+    /// Heap bytes owned by `self.more` (including its `Rc` header and any inner box/strings).
+    #[inline]
+    #[doc(hidden)] pub fn heap_bytes(&self) -> usize {
+        self.more.as_ref().map_or(0, A11yMoreBox::heap_bytes)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set(&self) -> Option<(usize, usize)> {
+        self.more.as_ref().and_then(A11yMoreBox::set)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn row_count(&self) -> Option<u32> {
+        self.more.as_ref().and_then(A11yMoreBox::row_count)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn column_count(&self) -> Option<u32> {
+        self.more.as_ref().and_then(A11yMoreBox::column_count)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn row_index(&self) -> Option<u32> {
+        self.more.as_ref().and_then(A11yMoreBox::row_index)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn column_index(&self) -> Option<u32> {
+        self.more.as_ref().and_then(A11yMoreBox::column_index)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn row_span(&self) -> Option<std::num::NonZeroU32> {
+        self.more.as_ref().and_then(A11yMoreBox::row_span)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn column_span(&self) -> Option<std::num::NonZeroU32> {
+        self.more.as_ref().and_then(A11yMoreBox::column_span)
+    }
+
+    fn set_position_in_set(&mut self, pos: usize, size: usize) {
+        match &mut self.more {
+            Some(more) => more.set_position_in_set(pos, size),
+            None => self.more = Some(A11yMoreBox::from_set(pos, size)),
+        }
+    }
+
+    fn set_row_count(&mut self, count: u32) {
+        match &mut self.more {
+            Some(more) => more.set_row_count(count),
+            None => self.more = Some(A11yMoreBox::new(payload::A11yPayload::RowCount(count))),
+        }
+    }
+
+    fn set_column_count(&mut self, count: u32) {
+        match &mut self.more {
+            Some(more) => more.set_column_count(count),
+            None => self.more = Some(A11yMoreBox::new(payload::A11yPayload::ColumnCount(count))),
+        }
+    }
+
+    fn set_row_index(&mut self, index: u32) {
+        match &mut self.more {
+            Some(more) => more.set_row_index(index),
+            None => self.more = Some(A11yMoreBox::new(payload::A11yPayload::RowIndex(index))),
+        }
+    }
+
+    fn set_column_index(&mut self, index: u32) {
+        match &mut self.more {
+            Some(more) => more.set_column_index(index),
+            None => self.more = Some(A11yMoreBox::new(payload::A11yPayload::ColumnIndex(index))),
+        }
+    }
+
+    fn set_row_span(&mut self, span: Option<std::num::NonZeroU32>) {
+        match &mut self.more {
+            Some(more) => more.set_row_span(span),
+            None if span.is_some() => {
+                self.more = Some(A11yMoreBox::new(payload::A11yPayload::Index(Box::new(
+                    A11yIndex { row_span: span, ..Default::default() },
+                ))));
+            }
+            None => {}
+        }
+    }
+
+    fn set_column_span(&mut self, span: Option<std::num::NonZeroU32>) {
+        match &mut self.more {
+            Some(more) => more.set_column_span(span),
+            None if span.is_some() => {
+                self.more = Some(A11yMoreBox::new(payload::A11yPayload::Index(Box::new(
+                    A11yIndex { column_span: span, ..Default::default() },
+                ))));
+            }
+            None => {}
+        }
     }
 
     #[inline]
     #[doc(hidden)] pub fn disabled_pressable(&self) -> bool {
         self.more.as_deref().is_some_and(A11yMore::disabled_pressable)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn is_hit_box(&self) -> bool {
+        self.more.as_deref().is_some_and(A11yMore::is_hit_box)
     }
 }
 

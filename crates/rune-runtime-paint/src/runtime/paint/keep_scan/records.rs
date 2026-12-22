@@ -8,7 +8,7 @@ use super::{PaintRec, inh_key};
 #[cfg(debug_assertions)]
 use crate::render::Kind;
 #[cfg(debug_assertions)]
-use crate::runtime::paint::retained::keep::prev_paint_slices;
+use crate::runtime::paint::keep::slices::prev_paint_slices;
 
 #[cold]
 #[inline(never)]
@@ -117,7 +117,10 @@ pub(super) fn reused_spans_ordered_disjoint(
 /// Returns `true` when non-empty `[cs_start, cs_end)` is completely covered by a strictly
 /// contiguous run of eligible in-place (`same_path`, `moved`, `new_start == old_start`)
 /// `ReusedSpan`s starting at or after `*ri`, and the immediately following entry (when non-empty)
-/// starts at or after the covered end without overflow.
+/// starts at or after the covered end without overflow. Here `moved` certifies that every slot
+/// kept its original uncloned `Node` (no `Node::epoch` bump), including the exterior-only
+/// `[0, start)` / `[end, total_len)` slice supplied by `finalize_apply` for in-place retained
+/// splices; `note_same_id_topo` never inspects `old_nodes`.
 ///
 /// Empty or inverted intervals (`cs_start >= cs_end`) return `false` without advancing `*ri`.
 /// Callers scanning multiple intervals or needing rejection of non-adjacent unsorted, overlapping,
@@ -183,6 +186,14 @@ impl PaintKeep {
     #[inline]
     #[doc(hidden)] pub fn same_topo_clean_spans(&self) -> &[(u32, u32)] {
         &self.same_topo.clean_spans
+    }
+
+    /// Tests: returns `true` when the last `keep_begin` observed the same global `EPOCH` that
+    /// `note_same_id_topo` recorded after `apply` (no concurrent `next_epoch` between them).
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn same_topo_epoch_matched_last_paint(&self) -> bool {
+        self.prev_paint_epoch == Some(self.same_topo.epoch_after_apply)
     }
 
     #[inline]
@@ -280,29 +291,30 @@ impl PaintKeepScanRecordsCoreExt for RuntimeCore {
             }
             if extra != k.shift[i].bounds {
                 k.shift[i].bounds = extra;
-                let mut cur = self.tree.nodes[i].parent();
+                let mut cur = self.tree.node(i).parent();
                 while let Some(p) = cur {
                     k.shift[p].bounds = shift::union_bounds(k.shift[p].bounds, extra);
-                    cur = self.tree.nodes[p].parent();
+                    cur = self.tree.node(p).parent();
                 }
             }
         }
-        if shape_flags.unquantized_tri && i < k.shift.len() {
-            k.shift[i].flags &= !shift::SHIFT_VIS;
+        if (shape_flags.unquantized_tri || shape_flags.clip_culled) && i < k.shift.len() {
+            let clear = if shape_flags.clip_culled { shift::SHIFT_VIS | shift::SHIFT_OFF } else { shift::SHIFT_VIS };
+            k.shift[i].flags &= !clear;
             k.recs[i].set_layout_vis(false);
-            let mut cur = self.tree.nodes[i].parent();
+            let mut cur = self.tree.node(i).parent();
             while let Some(p) = cur {
-                k.shift[p].flags &= !shift::SHIFT_VIS;
+                k.shift[p].flags &= !clear;
                 k.recs[p].set_layout_vis(false);
-                cur = self.tree.nodes[p].parent();
+                cur = self.tree.node(p).parent();
             }
         }
         if shape_flags.unshiftable && i < k.shift.len() && (k.shift[i].flags & shift::HAS_UNBOXED_SHAPE) == 0 {
             k.shift[i].flags |= shift::HAS_UNBOXED_SHAPE;
-            let mut cur = self.tree.nodes[i].parent();
+            let mut cur = self.tree.node(i).parent();
             while let Some(p) = cur {
                 k.shift[p].flags |= shift::HAS_UNBOXED_SHAPE;
-                cur = self.tree.nodes[p].parent();
+                cur = self.tree.node(p).parent();
             }
         }
     }
@@ -324,9 +336,9 @@ impl PaintKeepScanRecords2CoreExt for RuntimeCore {
         let node_idx = if let Some(idx) = instance_index {
             self.paint.keep.or_init().node_for_instance(&self.tree.nodes, idx)?
         } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
-            self.tree.nodes.iter().enumerate().find_map(|(i, n)| (n.vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i))?
+            crate::runtime::paint::helpers::iter_all_slots(&self.tree).find(|&i| self.tree.node(i).vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false))?
         } else { return None; };
-        let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
+        let label = crate::runtime::commit::path::keyed_scope(&self.tree.node(node_idx).path);
         (!label.is_empty()).then_some(label)
     }
 }
@@ -391,7 +403,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let was_images = was.images(&k.prev_rec_extras);
         if k.images[range(now.images(&k.rec_extras))] != k.prev_images[range(was_images)] { differ.push("held images"); }
         if !differ.is_empty() && !(allow_image_race && self.held_images_raced(was_images, differ)) {
-            let path = self.tree.nodes[r].path.as_str();
+            let path = self.tree.node(r).path.as_str();
             self.paint.keep.or_insert().record_mismatch(shifted, path, differ);
         }
     }

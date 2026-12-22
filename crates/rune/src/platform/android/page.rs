@@ -34,8 +34,9 @@ use super::picker::{self, PickAnswer, PickStep};
 use super::presence::{self, PresenceStep};
 #[cfg(target_os = "android")]
 use super::selection::ToolbarMenu;
+use super::share::{self, ShareStep};
 #[cfg(target_os = "android")]
-use super::surface::AndroidSurface;
+use super::surface::{AndroidSurface, ChoreographerTarget};
 
 mod entry;
 
@@ -139,6 +140,8 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult);
     fn cancel_user_presence(&mut self);
+    fn take_share(&mut self, wake: &Waker) -> ShareStep;
+    fn cancel_shares(&mut self);
     #[cfg(target_os = "android")]
     fn media_keys(&self) -> bool;
     #[cfg(target_os = "android")]
@@ -198,9 +201,9 @@ pub(super) trait AndroidPage {
     #[cfg(any(target_os = "android", test))]
     fn wants_gpu_timing(&self) -> bool;
     #[cfg(target_os = "android")]
-    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> Result<EmbedFrame, String>;
+    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: ChoreographerTarget, refresh_hz: Option<f64>) -> Result<EmbedFrame, String>;
     #[cfg(all(target_os = "android", feature = "cpu-boot"))]
-    fn draw_cpu(&mut self, surface: &mut super::surface::cpu::CpuSurface, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> Result<EmbedFrame, String>;
+    fn draw_cpu(&mut self, surface: &mut super::surface::cpu::CpuSurface, env: StackEnv, wake: &Waker, target: ChoreographerTarget, refresh_hz: Option<f64>) -> Result<EmbedFrame, String>;
     #[cfg(target_os = "android")]
     fn receive_frame_captures(&mut self) -> bool;
     fn cancel_frame_captures(&mut self, error: crate::CaptureError);
@@ -486,8 +489,8 @@ impl AndroidPage for TypedPage {
     ) {
         if let Some(core) = self.state.core_mut() {
             let bridge = Arc::clone(bridge);
-            picker::deliver_pick(core, id, answer, move |uri| {
-                Document::new(Arc::clone(&bridge), uri)
+            picker::deliver_pick(core, id, answer, move |spec| {
+                Document::from_spec(Arc::clone(&bridge), spec)
             });
         }
     }
@@ -515,6 +518,16 @@ impl AndroidPage for TypedPage {
     fn cancel_user_presence(&mut self) {
         self.state.with_driver(&mut |core, app| {
             core.cancel_user_presence(app);
+        });
+    }
+
+    fn take_share(&mut self, wake: &Waker) -> ShareStep {
+        self.state.core_mut().map_or(ShareStep::None, |core| share::take_share(core, wake.clone()))
+    }
+
+    fn cancel_shares(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            core.cancel_shares(app);
         });
     }
 
@@ -703,9 +716,9 @@ impl AndroidPage for TypedPage {
     #[cfg(any(target_os = "android", test))]
     fn wants_gpu_timing(&self) -> bool { self.observability.observation_slot().is_some_and(|s| s.gate().enabled()) }
     #[cfg(target_os = "android")]
-    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> Result<EmbedFrame, String> { self.draw_inner(surface, env, wake, target, refresh_hz) }
+    fn draw(&mut self, surface: &mut AndroidSurface, env: StackEnv, wake: &Waker, target: ChoreographerTarget, refresh_hz: Option<f64>) -> Result<EmbedFrame, String> { self.draw_inner(surface, env, wake, target, refresh_hz) }
     #[cfg(all(target_os = "android", feature = "cpu-boot"))]
-    fn draw_cpu(&mut self, surface: &mut super::surface::cpu::CpuSurface, env: StackEnv, wake: &Waker, target: Option<crate::time::Instant>, refresh_hz: Option<f64>) -> Result<EmbedFrame, String> { self.draw_cpu_inner(surface, env, wake, target, refresh_hz) }
+    fn draw_cpu(&mut self, surface: &mut super::surface::cpu::CpuSurface, env: StackEnv, wake: &Waker, target: ChoreographerTarget, refresh_hz: Option<f64>) -> Result<EmbedFrame, String> { self.draw_cpu_inner(surface, env, wake, target, refresh_hz) }
     #[cfg(target_os = "android")]
     fn receive_frame_captures(&mut self) -> bool { self.receive_frame_captures_inner() }
     fn cancel_frame_captures(&mut self, error: crate::CaptureError) { self.cancel_frame_captures_inner(error); }

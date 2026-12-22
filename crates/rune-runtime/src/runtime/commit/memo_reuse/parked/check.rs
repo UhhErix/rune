@@ -6,6 +6,14 @@
 use super::*;
 
 #[inline]
+#[doc(hidden)] pub fn is_descendant_path(candidate: &str, ancestor: &str) -> bool {
+    !ancestor.is_empty()
+        && candidate.len() > ancestor.len()
+        && candidate.starts_with(ancestor)
+        && candidate.as_bytes()[ancestor.len()] == b'/'
+}
+
+#[inline]
 #[doc(hidden)] pub fn attach_taffy_children(n: &Node) -> bool {
     n.text().is_none_or(|t| {
         t.cold.inline_boxes.is_empty()
@@ -294,7 +302,17 @@ fn measure_dedup_against_memo(
                             if !memo_owned.contains(&vr_addr) && local_seen.insert(vr_addr) {
                                 bytes = bytes
                                     .saturating_add(rc_hdr)
-                                    .saturating_add(vr.retained_bytes());
+                                    .saturating_add(vr.own_retained_bytes());
+                                if let Some(vre) = vr.extra.get() {
+                                    let vre_addr = std::ptr::from_ref(vre).addr();
+                                    if !memo_owned.contains(&vre_addr)
+                                        && local_seen.insert(vre_addr)
+                                    {
+                                        bytes = bytes
+                                            .saturating_add(rc_hdr)
+                                            .saturating_add(vre.retained_bytes());
+                                    }
+                                }
                             }
                         }
                     }

@@ -154,7 +154,7 @@ impl RuntimeCore {
     pub fn matched_handovers(&self) -> Vec<MatchedHandover> {
         self.motion.handovers().iter().map(|h| {
             let to_rect = self.tree.node_index.get(&h.to_id)
-                .and_then(|&i| self.paint.drawn.get(i).copied())
+                .and_then(|&i| self.paint.drawn.get(i).map(|&d| self.spatial_offset_xywh(i, d)))
                 .unwrap_or(h.start_rect);
             MatchedHandover {
                 from: h.from_path.clone(),
@@ -188,18 +188,24 @@ impl RuntimeCore {
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_SCALE_Y) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || store.is_animating(id, P_ROTATE_X) || paint_pose_springing(store, id)
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
-        let sel_ranges = self.selection_ranges();
+        let mut sel_ranges = self.selection_ranges();
+        if !sel_ranges.is_sorted_by_key(|r| r.0) { sel_ranges.sort_by_key(|r| r.0); }
         let menu_held = self.menu_held_input();
         let sem_view = self.semantic_view();
         let mut elements: Vec<ElementInfo> =
             crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
-                let mut build = |i: usize| {
+                let build = |i: usize| {
                         let n = self.tree.node(i);
                         let p = self.scene.presented(n.id)?;
                         let exiting = self.subtree_exiting(i);
                         let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
                         let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
-                        let drawn = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]));
+                        let drawn = self.paint.drawn.get(i).copied().map_or_else(
+                            || {
+                                [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]
+                            },
+                            |d| self.offset_xywh_for_presented(i, d),
+                        );
                         // A flight carries the destination's laid-out text, which can be narrower than
                         // its box. Report the box carried along with it, so the element lands on its own
                         // frame instead of jumping out to it when the flight ends.
@@ -412,7 +418,7 @@ impl RuntimeCore {
                             help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
                             description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
                             selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
-                                let (a, b) = selectable::range_in(&sel_ranges, i)?;
+                                let (a, b) = selectable::range_in_sorted(&sel_ranges, i)?;
                                 t.copy_slice(a as u32, b as u32)
                             }),
                             level: n.a11y.level,
@@ -501,15 +507,15 @@ impl RuntimeCore {
                 match read {
                     P::Element { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.element_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
                     P::Stack { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
-                    P::TextOffset { key, x, y, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_at(&key, x, y); f(app.states(), v, out); },
-                    P::TextAtIn { within, x, y, nearest, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_at_in(&within, x, y, nearest); f(app.states(), v, out); },
-                    P::TextOffsetOnEdgeLine { key, top, x, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_on_edge_line(&key, top, x); f(app.states(), v, out); },
+                    P::TextOffset { key, x, y, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&key, false); if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_at(&key, x, y); f(app.states(), v, out); },
+                    P::TextAtIn { within, x, y, nearest, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&within, true); if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_at_in(&within, x, y, nearest); f(app.states(), v, out); },
+                    P::TextOffsetOnEdgeLine { key, top, x, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&key, false); if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_on_edge_line(&key, top, x); f(app.states(), v, out); },
                     P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
-                    P::Elements { f } => if (cfg!(feature = "hot") || crate::el::used::elements_read_used()) && let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
+                    P::Elements { f } => if (cfg!(feature = "hot") || crate::el::used::elements_read_used()) && let Some(f) = f.take() { ran_cb = true; this.ensure_all_released_text_layouts(); let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
                     P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
                     P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
-                    P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.reveal_caret(&key); f(app.states(), v, out); },
+                    P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; this.ensure_named_text_layout(&key, true); let v = this.reveal_caret(&key); f(app.states(), v, out); },
                     P::Anchor { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchor(&key); f(app.states(), v, out); },
                     P::Anchors { key, limit, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchors(&key, limit); f(app.states(), v, out); },
                     P::ScrollOffset { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.scroll_offset_snapshot(&key); f(app.states(), v, out); },
@@ -546,7 +552,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn stuck_shadow_alpha(&self, i: usize) -> f32 {
         if !self.tree.has_sticky { return 0.0; }
         let stuck = self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]);
-        (sticky::max_stuck(stuck) / sticky::SHADOW_RAMP).min(1.0)
+        sticky::shadow_alpha(stuck)
     }
 
     /// Presented shadows for node `i`: sprung `El::box_shadow`s followed by active
@@ -723,4 +729,52 @@ rune_core::tls::thread_local! { static ELEMENTS_BUILDS: std::cell::Cell<usize> =
     ELEMENTS_BUILDS.with(|c| c.set(0));
     let out = f();
     (out, ELEMENTS_BUILDS.with(|c| c.get()))
+}
+
+/// Applies node `i`'s active flattened spatial-node translation to `[x, y, w, h]` in logical
+/// points using a split `PaintState` borrow (matching [`RuntimeCore::spatial_offset_xywh`]).
+#[inline(always)]
+pub(crate) fn spatial_offset_xywh_from(
+    paint: &crate::runtime::paint::state::PaintState,
+    _scale: f32,
+    i: usize,
+    r: [f32; 4],
+) -> [f32; 4] {
+    if !paint.spatial.is_active() { return r; }
+    let sid = paint.spatial.cur_sid_of(i);
+    if sid == 0 { return r; }
+    let [dx, dy] = paint.spatial.exact_offset_pt(sid);
+    [r[0] + dx, r[1] + dy, r[2], r[3]]
+}
+
+/// Converts node `i`'s parent clip `clip_px` (`[x0, y0, x1, y1]`, device pixels) into window
+/// device pixels by shifting non-open edges by the parent spatial scope and intersecting the
+/// flattened spatial clip chain (preserving exact `NO_CLIP` sentinels).
+#[inline]
+pub(crate) fn spatial_clip_px_from(
+    paint: &crate::runtime::paint::state::PaintState,
+    i: usize,
+    clip_px: [f32; 4],
+) -> [f32; 4] {
+    let nodes = paint.spatial.nodes();
+    if nodes.is_empty() { return clip_px; }
+    let sid = paint.spatial.cur_sid_of(i);
+    if sid == 0 { return clip_px; }
+    let shift_sid = paint.spatial.pre_open_owner_parent(sid, i).unwrap_or(sid);
+    let mut clip = if let Some(sn) = (shift_sid != 0).then(|| nodes.get(usize::from(shift_sid))).flatten() {
+        const OPEN: f32 = 9e5;
+        let sh = |v: f32, d: f32| if v.abs() >= OPEN { v } else { v + d };
+        [sh(clip_px[0], sn.offset[0]), sh(clip_px[1], sn.offset[1]), sh(clip_px[2], sn.offset[0]), sh(clip_px[3], sn.offset[1])]
+    } else {
+        clip_px
+    };
+    let mut cur = usize::from(sid);
+    for _ in 0..5 {
+        let Some(sn) = nodes.get(cur) else { break };
+        clip = intersect(clip, sn.clip);
+        let next = ((sn.meta >> 8) & 0xFF) as usize;
+        if next == 0 || next == cur { break; }
+        cur = next;
+    }
+    clip
 }

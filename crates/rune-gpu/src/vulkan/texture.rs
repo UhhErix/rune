@@ -436,7 +436,9 @@ impl VulkanTextureInner {
     }
 
     pub(crate) fn mark_used(&self, serial: u64) {
-        self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        if self.last_used_serial.load(Ordering::Relaxed) < serial {
+            self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        }
         if let Some((generation, _)) = &self.swapchain_frame {
             generation.mark_used(serial);
         }
@@ -659,6 +661,7 @@ impl VulkanTexture {
             inner: Arc::new(VulkanTextureViewInner {
                 shared: Arc::clone(&self.inner.shared),
                 raw,
+                view_id: VulkanTextureViewInner::next_view_id(),
                 texture: Some(Arc::clone(&self.inner)),
                 format,
                 usage: view_usage,
@@ -669,7 +672,8 @@ impl VulkanTexture {
                 base_array_layer: desc.base_array_layer,
                 array_layer_count: layer_count,
                 last_used_serial: AtomicU64::new(0),
-                _live: super::query::VkLive::new(&self.inner.shared.counters.texture_views),
+                owner: None,
+                _live: Some(super::query::VkLive::new(&self.inner.shared.counters.texture_views)),
             }),
         })
     }

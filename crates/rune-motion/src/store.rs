@@ -252,6 +252,10 @@ pub struct AnimationStore {
     set_touched: Vec<TrackId>,
     /// Monotonic count of deactivated/settled and ticked-`set` touches appended to `touch_log`.
     touch_seq: u64,
+    /// Monotonic count of all deactivated/settled and ticked-`set` touches before `touch_filter`.
+    any_touch_seq: u64,
+    /// Monotonic count of live tracks freed (`remove`, `remove_node`, or base-track retirement).
+    track_remove_gen: u64,
     /// Lazily allocated bounded ring (power-of-two `TOUCH_LOG_CAP`) preserving `(NodeId, PropId)`
     /// across ticks after `touched` is cleared, without unbounded growth when no reader attaches.
     touch_log: Vec<(NodeId, PropId)>,
@@ -267,6 +271,11 @@ pub struct AnimationStore {
 
     index: FxMap<(u64, u16), u32>,
     node_head: FxMap<u64, u32>,
+    /// Exact per-bucket `(prop.0 & 127)` live-track counts backing `prop_mask` (0..63 built-ins
+    /// and 64..127 custom runtime properties stay disjoint).
+    prop_counts: [u32; 128],
+    /// Bit `k` is set iff at least one live track in `index` has `(prop.0 & 127) == k`.
+    prop_mask: u128,
 
     events: Carry<MotionEvent>,
     retarget_audit: Option<RetargetAudit>,
@@ -279,6 +288,28 @@ impl Default for AnimationStore {
 }
 
 impl AnimationStore {
+    #[inline(always)]
+    pub(crate) fn has_prop_bucket(&self, prop: PropId) -> bool {
+        (self.prop_mask & (1_u128 << (prop.0 & 127))) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_prop_insert(&mut self, prop: PropId) {
+        let b = (prop.0 & 127) as usize;
+        self.prop_counts[b] += 1;
+        self.prop_mask |= 1_u128 << b;
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_prop_remove(&mut self, prop: PropId) {
+        let b = (prop.0 & 127) as usize;
+        debug_assert!(self.prop_counts[b] > 0);
+        self.prop_counts[b] -= 1;
+        if self.prop_counts[b] == 0 {
+            self.prop_mask &= !(1_u128 << b);
+        }
+    }
+
     pub fn new() -> Self {
         AnimationStore {
             now: 0.0,
@@ -310,6 +341,8 @@ impl AnimationStore {
             touched: Vec::new(),
             set_touched: Vec::new(),
             touch_seq: 0,
+            any_touch_seq: 0,
+            track_remove_gen: 0,
             touch_log: Vec::new(),
             touch_filter: None,
             starts: Vec::new(),
@@ -320,6 +353,8 @@ impl AnimationStore {
             pending_free: NONE,
             index: FxMap::default(),
             node_head: FxMap::default(),
+            prop_counts: [0; 128],
+            prop_mask: 0,
             events: Carry::new(),
             retarget_audit: None,
         }
@@ -432,6 +467,7 @@ impl AnimationStore {
 
     #[inline]
     fn record_touch(&mut self, node: NodeId, prop_id: PropId, class: PropClass) {
+        self.any_touch_seq = self.any_touch_seq.wrapping_add(1);
         let keep = match self.touch_filter {
             Some(f) => f(prop_id),
             None => is_default_spatial_touch(prop_id, class),

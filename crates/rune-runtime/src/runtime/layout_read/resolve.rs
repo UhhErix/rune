@@ -29,10 +29,10 @@ impl types::TreeState {
     }
 }
 
-fn placed_in(
+#[inline(never)] fn placed_in(
     nodes: &[Node], geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>, viewport: (f32, f32),
-    inset_win: impl FnOnce() -> [f32; 4], has_sticky: bool, i: usize, scrolled: bool,
+    inset_win: &dyn Fn() -> [f32; 4], has_sticky: bool, i: usize, scrolled: bool,
 ) -> [f32; 4] {
     let unscrolled;
     let scrolls = if scrolled { scrolls } else { unscrolled = HashMap::default(); &unscrolled };
@@ -86,7 +86,7 @@ impl Measurement<'_> {
             } else {
                 key_index::scan_first_in(present, scope, key)
             };
-            Some(first.map(|i| placed_in(present, self.prev_geom(self.layout), self.scrolls, self.virtuals, self.viewport, || self.anchor_window_bounds(false), cfg.has_sticky, i, scrolled)))
+            Some(first.map(|i| placed_in(present, self.prev_geom(self.layout), self.scrolls, self.virtuals, self.viewport, &|| self.anchor_window_bounds(false), cfg.has_sticky, i, scrolled)))
         }, f)
     }
 }
@@ -118,7 +118,7 @@ impl RuntimeCore {
     /// scrolled to its origin and no sticky shift applied, which only a commit moves.
     #[doc(hidden)] pub fn placed(&self, nodes: &[Node], i: usize, scrolled: bool) -> [f32; 4] {
         let has_sticky = self.tree.has_sticky || !std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        placed_in(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, self.viewport, || self.anchor_window_bounds(false), has_sticky, i, scrolled)
+        placed_in(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, self.viewport, &|| self.anchor_window_bounds(false), has_sticky, i, scrolled)
     }
 
     #[doc(hidden)] pub fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
@@ -160,7 +160,8 @@ impl RuntimeCore {
     /// `None`), by what each read depends on. When one moved, or when `force`, the next view
     /// gets the current rects; otherwise it keeps what the reads last saw, so drift below a
     /// read's threshold adds up. Returns whether one moved.
-    #[doc(hidden)] pub fn layout_moved(&mut self, reads: Option<LayoutReads>, pass: Option<(&[Node], &[SelectedRange])>, force: bool) -> bool {
+    #[doc(hidden)] pub fn layout_moved(&mut self, reads: Option<LayoutReads>, pass: Option<(&[Node], &[SelectedRange])>, force: bool) -> bool { self.layout_moved_inner(reads, pass, force, true) }
+    pub(super) fn layout_moved_inner(&mut self, reads: Option<LayoutReads>, pass: Option<(&[Node], &[SelectedRange])>, force: bool, commit: bool) -> bool {
         let reads = reads.unwrap_or_else(|| std::mem::take(&mut self.commit.layout_seen.reads));
         #[cfg(debug_assertions)]
         let nodes_given = pass.is_some();
@@ -229,7 +230,7 @@ impl RuntimeCore {
             || field_moved
             || field_bounds_moved
             || touch_moved;
-        if seed && moved.is_some() {
+        if commit && seed && moved.is_some() {
             for (r, rect) in reads.iter().zip(&now) {
                 if r.key == SELECTION || r.key == TOUCH_SELECTION || r.key.starts_with(ANCHOR) || is_field_selection_read_key(&r.key) { continue; }
                 let seeded = rects.get(&r.key).copied();
@@ -238,9 +239,9 @@ impl RuntimeCore {
         }
         // The once-a-frame check names the read for the scroll warning.
         #[cfg(debug_assertions)]
-        if !nodes_given && let Some(k) = moved { self.commit.watch.meter.read(&reads[k].key, reads[k].at); }
+        if commit && !nodes_given && let Some(k) = moved { self.commit.watch.meter.read(&reads[k].key, reads[k].at); }
         let mut field_selection_updated = false;
-        if changed || force {
+        if commit && (changed || force) {
             if let Some(b) = boxes { rects.selection = b.into(); }
             if let Some(fs) = field_boxes {
                 rects.field_selection = fs;
@@ -273,7 +274,8 @@ impl RuntimeCore {
             self.commit.layout_seen.note_field_selection_seen_updated();
         }
         self.commit.layout_seen.reads = reads;
-        if seed { self.seed_checked(!changed); }
+        if commit && seed { self.seed_checked(!changed); }
+        if commit && pass.is_none() && !self.commit.layout_seen.is_empty() { self.record_scroll_offsets(); }
         changed
     }
 
@@ -282,6 +284,7 @@ impl RuntimeCore {
     /// last settled rect or placement when absent from `self.tree.nodes`, so switching back to a
     /// resident tab sees its cached rect in Pass 1 and settles in one pass unless it moved.
     #[doc(hidden)] pub fn refresh_layout_seen(&mut self) {
+        if !self.commit.layout_seen.is_empty() { self.record_scroll_offsets(); }
         self.commit
             .layout_seen
             .flush_cold_if_env_changed(self.viewport, self.env.scale);
@@ -382,7 +385,7 @@ impl RuntimeCore {
     /// discarded immediately, so switching back to a resident tab settles in one pass.
     #[doc(hidden)] pub fn settle_layout_reads(&mut self, app: &dyn ViewDriver, mut measured: Measured, tx: &Tx) -> Measured {
         if measured.layout_reads.is_empty() {
-            self.commit.layout_seen.reads.clear();
+            self.commit.layout_seen.reads.clear(); self.commit.layout_seen.clear_scroll_offsets();
             if self.seed_unchecked() {
                 self.seed_checked(true);
             }
@@ -402,6 +405,7 @@ impl RuntimeCore {
             measured = without_layout_fallback(|| self.measure(app, tx));
         }
         if !settled { let full = measured.in_place_retained.is_none(); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } }
+        self.record_scroll_offsets();
         self.commit
             .layout_seen
             .finish_settle(self.viewport, self.env.scale);
@@ -521,20 +525,12 @@ impl LayoutSeen {
         settle_retention_entries(
             &mut self.rects.rects,
             &mut self.rect_retention,
-            seq,
-            env_changed,
-            COLD_LAYOUT_RECTS_CAP,
-            &[SELECTION, TOUCH_SELECTION],
-            true,
+            &SettlePolicy { seq, env_changed, cap: COLD_LAYOUT_RECTS_CAP, skip_keys: &[SELECTION, TOUCH_SELECTION], skip_field_bounds: true },
         );
         settle_retention_entries(
             &mut self.rects.placements,
             &mut self.placement_retention,
-            seq,
-            env_changed,
-            COLD_LAYOUT_PLACEMENTS_CAP,
-            &[],
-            false,
+            &SettlePolicy { seq, env_changed, cap: COLD_LAYOUT_PLACEMENTS_CAP, skip_keys: &[], skip_field_bounds: false },
         );
     }
 
@@ -561,18 +557,14 @@ impl LayoutSeen {
     /// Expires cold layout entries aged `>= MemoCache::COLD_MAX_AGE_SECS` at `now_s` while keeping
     /// live entries intact.
     #[doc(hidden)] pub fn trim_unused(&mut self, now_s: f64) {
-        trim_cold_entries(&mut self.rects.rects, &mut self.rect_retention, now_s);
-        trim_cold_entries(
-            &mut self.rects.placements,
-            &mut self.placement_retention,
-            now_s,
-        );
+        remove_retained_keys(&mut self.rects.rects, drain_aged_cold_keys(&mut self.rect_retention, now_s));
+        remove_retained_keys(&mut self.rects.placements, drain_aged_cold_keys(&mut self.placement_retention, now_s));
     }
 
     /// Drops all cold layout entries while preserving live reads for the currently mounted view.
     #[doc(hidden)] pub fn flush_cold(&mut self) {
-        flush_cold_entries(&mut self.rects.rects, &mut self.rect_retention);
-        flush_cold_entries(&mut self.rects.placements, &mut self.placement_retention);
+        remove_retained_keys(&mut self.rects.rects, drain_cold_keys(&mut self.rect_retention));
+        remove_retained_keys(&mut self.rects.placements, drain_cold_keys(&mut self.placement_retention));
         self.drop_unshared_field_selection_cache();
         self.drop_field_selection_bounds_cache();
     }
@@ -683,63 +675,83 @@ impl LayoutSeen {
     }
 }
 
-fn settle_retention_entries<V: Clone>(
-    map: &mut Rc<HashMap<String, V>>,
-    retention: &mut HashMap<String, LayoutKeyRetention>,
+struct SettlePolicy<'a> {
     seq: u64,
     env_changed: bool,
     cap: usize,
-    skip_keys: &[&str],
+    skip_keys: &'a [&'a str],
     skip_field_bounds: bool,
+}
+
+#[inline]
+fn remove_retained_keys<V: Clone>(map: &mut Rc<HashMap<String, V>>, keys: Vec<String>) {
+    if keys.is_empty() { return; }
+    let m = Rc::make_mut(map);
+    for k in keys { m.remove(&k); }
+}
+
+#[inline]
+fn settle_retention_entries<V: Clone>(
+    map: &mut Rc<HashMap<String, V>>,
+    retention: &mut HashMap<String, LayoutKeyRetention>,
+    policy: &SettlePolicy<'_>,
 ) {
+    let drop_keys = {
+        let mut keys = map.keys().map(String::as_str);
+        collect_settle_drops(&mut keys, &|k: &str| map.contains_key(k), retention, policy)
+    };
+    remove_retained_keys(map, drop_keys);
+}
+
+#[inline(never)]
+fn collect_settle_drops(
+    keys: &mut dyn Iterator<Item = &str>,
+    has_key: &dyn Fn(&str) -> bool,
+    retention: &mut HashMap<String, LayoutKeyRetention>,
+    policy: &SettlePolicy<'_>,
+) -> Vec<String> {
     let mut drop_keys: Vec<String> = Vec::new();
     let mut cold_count = 0usize;
-    for k in map.keys() {
-        if skip_keys.contains(&k.as_str())
-            || (skip_field_bounds && field_selection_bounds_read_key(k).is_some())
+    for k in keys {
+        if policy.skip_keys.contains(&k)
+            || (policy.skip_field_bounds && field_selection_bounds_read_key(k).is_some())
         {
             continue;
         }
-        match retention.get_mut(k.as_str()) {
-            Some(entry) if entry.last_read_commit == seq && entry.phase == RetentionPhase::Live => {
-            }
-            Some(entry) if !env_changed => {
+        match retention.get_mut(k) {
+            Some(entry) if entry.last_read_commit == policy.seq && entry.phase == RetentionPhase::Live => {}
+            Some(entry) if !policy.env_changed => {
                 if !entry.phase.is_cold() {
                     entry.phase = RetentionPhase::new_cold();
                 }
                 cold_count += 1;
             }
-            _ => drop_keys.push(k.clone()),
+            _ => drop_keys.push(k.to_owned()),
         }
     }
-    retention.retain(|k, _| map.contains_key(k.as_str()));
-    if cold_count > cap {
+    retention.retain(|k, _| has_key(k.as_str()));
+    if cold_count > policy.cap {
         let mut cold: Vec<(u64, String)> = retention
             .iter()
             .filter(|(_, r)| r.phase.is_cold())
             .map(|(k, r)| (r.last_read_commit, k.clone()))
             .collect();
-        if cold.len() > cap {
-            let excess = cold.len() - cap;
+        if cold.len() > policy.cap {
+            let excess = cold.len() - policy.cap;
             rune_core::sort::small_sort_unstable_by(&mut cold, |a, b| a < b);
             for (_, k) in cold.into_iter().take(excess) {
                 drop_keys.push(k);
             }
         }
     }
-    if !drop_keys.is_empty() {
-        let m = Rc::make_mut(map);
-        for k in drop_keys {
-            m.remove(&k);
-            retention.remove(&k);
-        }
+    for k in &drop_keys {
+        retention.remove(k);
     }
+    drop_keys
 }
 
-fn flush_cold_entries<V: Clone>(
-    map: &mut Rc<HashMap<String, V>>,
-    retention: &mut HashMap<String, LayoutKeyRetention>,
-) {
+#[inline(never)]
+fn drain_cold_keys(retention: &mut HashMap<String, LayoutKeyRetention>) -> Vec<String> {
     let mut drop_keys: Vec<String> = Vec::new();
     retention.retain(|k, r| {
         if r.phase.is_cold() {
@@ -749,23 +761,18 @@ fn flush_cold_entries<V: Clone>(
             true
         }
     });
-    if !drop_keys.is_empty() {
-        let m = Rc::make_mut(map);
-        for k in drop_keys {
-            m.remove(&k);
-        }
-    }
+    drop_keys
 }
 
-fn trim_cold_entries<V: Clone>(
-    map: &mut Rc<HashMap<String, V>>,
+#[inline(never)]
+fn drain_aged_cold_keys(
     retention: &mut HashMap<String, LayoutKeyRetention>,
     now_s: f64,
-) {
-    if !now_s.is_finite() || retention.is_empty() {
-        return;
-    }
+) -> Vec<String> {
     let mut drop_keys: Vec<String> = Vec::new();
+    if !now_s.is_finite() || retention.is_empty() {
+        return drop_keys;
+    }
     retention.retain(|k, r| match &mut r.phase {
         RetentionPhase::Live => true,
         RetentionPhase::Cold { stamp } => match *stamp {
@@ -788,10 +795,5 @@ fn trim_cold_entries<V: Clone>(
             }
         },
     });
-    if !drop_keys.is_empty() {
-        let m = Rc::make_mut(map);
-        for k in drop_keys {
-            m.remove(&k);
-        }
-    }
+    drop_keys
 }

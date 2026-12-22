@@ -28,6 +28,7 @@ pub(crate) struct VulkanBufferInner {
     /// Lock-free mirror of `map_state.is_mapped_or_pending()`, updated with `Ordering::Release`
     /// strictly while holding `map_state` and read with `Ordering::Acquire` in `submit_inner`.
     pub(crate) mapped_or_pending: AtomicBool,
+    pub(crate) destroyed: AtomicBool,
     pub(crate) last_used_serial: AtomicU64,
     _live: super::query::VkLive,
 }
@@ -39,12 +40,19 @@ pub(crate) fn sync_map_flag(flag: &AtomicBool, state: &BufferMapState) {
 
 impl VulkanBufferInner {
     pub(crate) fn mark_used(&self, serial: u64) {
-        self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        if self.last_used_serial.load(Ordering::Relaxed) < serial {
+            self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+        }
     }
 
     #[inline]
     pub(crate) fn is_mapped_or_pending(&self) -> bool {
         self.mapped_or_pending.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -163,6 +171,7 @@ impl VulkanBuffer {
                 usage: desc.usage,
                 map_state: Mutex::new(map_state),
                 mapped_or_pending,
+                destroyed: AtomicBool::new(false),
                 last_used_serial: AtomicU64::new(0),
                 _live: super::query::VkLive::new(&shared.counters.buffers),
             }),
@@ -193,6 +202,7 @@ impl VulkanBuffer {
     }
 
     pub fn destroy(&self) {
+        self.inner.destroyed.store(true, Ordering::Release);
         let mut state = lock_unpoison(&self.inner.map_state);
         state.unmap().ok();
         self.inner.sync_mapped_or_pending(&state);

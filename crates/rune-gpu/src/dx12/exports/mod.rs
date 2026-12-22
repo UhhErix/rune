@@ -37,8 +37,8 @@ use crate::types::{
 use super::device::{Dx12Adapter, Dx12Device, Dx12Instance, Dx12Live};
 use super::pipeline::{
     Dx12BindGroupDescriptor, Dx12BindGroupEntry, Dx12BindingResource, Dx12BufferBinding,
-    Dx12ComputePipelineDescriptor, Dx12FragmentState, Dx12PipelineLayoutDescriptor,
-    Dx12RenderPipelineDescriptor, Dx12VertexState, MAX_BIND_GROUPS,
+    Dx12ComputePipelineRef, Dx12FragmentStageRef, Dx12PipelineLayoutDescriptor,
+    Dx12RenderPipelineRef, Dx12VertexStageRef, MAX_BIND_GROUPS,
 };
 use super::swapchain::Dx12Surface;
 use scratch::ExportsScratchPool;
@@ -123,7 +123,15 @@ impl Instance {
 
     #[must_use]
     pub fn expose_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Option<Adapter> {
-        self.raw.as_ref()?.wrap_dxgi_adapter(raw).map(Adapter)
+        self.try_expose_dxgi_adapter(raw).ok()
+    }
+
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(crate) fn try_expose_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Result<Adapter, crate::dx12::Dx12Error> {
+        let Some(inst) = &self.raw else {
+            return Err(crate::dx12::Dx12Error::MissingLibrary("DX12 instance unavailable"));
+        };
+        inst.wrap_dxgi_adapter_checked(raw).map(Adapter)
     }
 
     pub fn enumerate_adapters(&self, backends: Backends) -> Ready<Vec<Adapter>> {
@@ -269,6 +277,8 @@ impl Adapter {
     #[must_use] pub fn get_info(&self) -> AdapterInfo { self.0.get_info() }
     #[must_use] pub fn luid(&self) -> LUID { self.0.luid() }
     #[must_use] pub fn raw_dxgi_adapter(&self) -> &IDXGIAdapter1 { self.0.raw_dxgi_adapter() }
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(crate) fn qualify_tier2(&self) -> Result<(), crate::dx12::Dx12Error> { self.0.qualify_tier2() }
     #[must_use] pub fn features(&self) -> Features { self.0.features() }
     #[must_use] pub fn limits(&self) -> Limits { self.0.limits() }
     #[must_use] pub fn is_surface_supported(&self, surface: &Surface<'_>) -> bool {
@@ -532,9 +542,9 @@ impl Device {
     #[must_use]
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
         match desc.source {
-            ShaderSource::Wgsl(src) => ShaderModule {
-                raw: Some(Arc::new(self.0.create_shader_wgsl(desc.label, &src))),
-            },
+            ShaderSource::Wgsl(src) => ShaderModule::from_module(
+                super::shader::Dx12ShaderModule::from_wgsl_cow(desc.label, src),
+            ),
             _ => {
                 self.0
                     .error_hub
@@ -547,7 +557,19 @@ impl Device {
     #[must_use]
     pub fn create_shader_dxbc(&self, label: Label<'_>, bytecode: &[u8]) -> ShaderModule {
         match self.0.create_shader_dxbc(label, bytecode) {
-            Ok(m) => ShaderModule { raw: Some(Arc::new(m)) },
+            Ok(m) => ShaderModule::from_module(m),
+            Err(err) => {
+                self.0.error_hub.report_validation(err.to_string());
+                ShaderModule { raw: None }
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn create_shader_dxbc_static(&self, _label: Label<'_>, bytecode: &'static [u8]) -> ShaderModule {
+        match super::shader::validate_dxbc_container(bytecode) {
+            Ok(()) => ShaderModule { raw: Some(resources::ShaderBacking::StaticDxbc(bytecode)) },
             Err(err) => {
                 self.0.error_hub.report_validation(err.to_string());
                 ShaderModule { raw: None }
@@ -560,7 +582,7 @@ impl Device {
         let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let (Some(layout), Some(vs)) = (
             desc.layout.and_then(|l| l.raw.as_ref()),
-            desc.vertex.module.raw.as_deref(),
+            desc.vertex.module.raw.as_ref().map(resources::ShaderBacking::as_shader_ref),
         ) else {
             self.0
                 .error_hub
@@ -569,8 +591,8 @@ impl Device {
         };
         let vbs = desc.vertex.buffers;
         let frag = match &desc.fragment {
-            Some(f) => match f.module.raw.as_deref() {
-                Some(m) => Some(Dx12FragmentState {
+            Some(f) => match f.module.raw.as_ref().map(resources::ShaderBacking::as_shader_ref) {
+                Some(m) => Some(Dx12FragmentStageRef {
                     module: m,
                     entry_point: f.entry_point.unwrap_or("fs_main"),
                     targets: f.targets,
@@ -580,10 +602,10 @@ impl Device {
             },
             None => None,
         };
-        let raw_desc = Dx12RenderPipelineDescriptor {
+        let raw_desc = Dx12RenderPipelineRef {
             label: desc.label,
             layout,
-            vertex: Dx12VertexState {
+            vertex: Dx12VertexStageRef {
                 module: vs,
                 entry_point: desc.vertex.entry_point.unwrap_or("vs_main"),
                 buffers: vbs,
@@ -595,7 +617,7 @@ impl Device {
             fragment: frag,
         };
         let cache = desc.cache.and_then(|c| c.raw.as_deref());
-        match self.0.create_render_pipeline_cached(&raw_desc, cache) {
+        match self.0.create_render_pipeline_cached_ref(&raw_desc, cache) {
             Ok(p) => RenderPipeline::new(Some(p), saved_layouts, Some(Dx12Live::new(&self.0.counters.render_pipelines))),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
@@ -609,14 +631,14 @@ impl Device {
         let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let (Some(layout), Some(module)) = (
             desc.layout.and_then(|l| l.raw.as_ref()),
-            desc.module.raw.as_deref(),
+            desc.module.raw.as_ref().map(resources::ShaderBacking::as_shader_ref),
         ) else {
             self.0
                 .error_hub
                 .report_validation("ComputePipeline requires explicit layout and valid compute module");
             return ComputePipeline::new(None, saved_layouts);
         };
-        let raw_desc = Dx12ComputePipelineDescriptor {
+        let raw_desc = Dx12ComputePipelineRef {
             label: desc.label,
             layout,
             module,
@@ -624,7 +646,7 @@ impl Device {
             constants: desc.compilation_options.constants,
         };
         let cache = desc.cache.and_then(|c| c.raw.as_deref());
-        match self.0.create_compute_pipeline_cached(&raw_desc, cache) {
+        match self.0.create_compute_pipeline_cached_ref(&raw_desc, cache) {
             Ok(p) => ComputePipeline::new(Some(p), saved_layouts),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
@@ -639,8 +661,11 @@ impl Device {
     /// invoking D3D12 (and falls back cleanly to an empty library on any driver mismatch).
     ///
     /// # Safety
-    /// `desc.data` must either be `None` or bytes previously returned by
-    /// `PipelineCache::get_data`. Unrecognized or corrupt blobs are rejected before reaching D3D12.
+    /// `desc.data` must be `None`, bytes previously returned by `PipelineCache::get_data`, or the
+    /// internal 16-byte `RUNEDXE1` epoch-probe descriptor (`[b"RUNEDXE1" | cache_id(8 LE)]`,
+    /// intercepted before any COM call, mirroring Metal's `RUNEMPE1` probe; pairs with a cache
+    /// whose `desc.label` carries `#rune-epoch=<cache_id>`). Unrecognized or corrupt blobs are
+    /// rejected before reaching D3D12.
     #[must_use]
     pub unsafe fn create_pipeline_cache(&self, desc: &PipelineCacheDescriptor<'_>) -> PipelineCache {
         let (cache, rejected) = self.0.create_pipeline_cache(desc.label, desc.data);
@@ -731,6 +756,20 @@ impl Device {
     pub unsafe fn stop_graphics_debugger_capture(&self) {}
 }
 
+
+// Windows `test-gpu-noop` parity for `Device::create_shader_dxbc_static` without touching `noop_interop.rs`.
+#[cfg(any(test, feature = "test-gpu-noop"))]
+impl crate::noop::NoopDevice {
+    #[doc(hidden)]
+    #[must_use]
+    pub fn create_shader_dxbc_static(
+        &self,
+        label: Label<'_>,
+        bytecode: &'static [u8],
+    ) -> crate::noop::resources::NoopShaderModule {
+        self.create_shader_dxbc(label, bytecode)
+    }
+}
 
 #[cfg(test)]
 mod resources_tests;

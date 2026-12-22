@@ -24,7 +24,7 @@ use crate::vulkan::{
 
 use super::pending_init::{self, InitTouch, SkippedPendingInits};
 use super::pending_writes::{self, ClearPendingSerialGuard, PendingSlot, PendingWrites, WorkDoneCallback};
-use super::{RetainedObject, SubmitSignal, fixup, release_retained_one};
+use super::{RetainedObject, SubmitSignal, fixup, has_stale_swapchain_ref, release_retained_one};
 
 const ZERO_INIT_STRIP_BYTES: u64 = 256 * 1024;
 pub(super) const INLINE_SUBMIT_SCRATCH: usize = 8;
@@ -51,6 +51,7 @@ impl Drop for VulkanQueue {
 
 impl VulkanQueue {
     pub(crate) fn new(shared: Arc<VulkanDeviceShared>) -> Self {
+        super::trim::register_device(&shared);
         let pending_writes = Some(shared.pending_writes.attach());
         Self { shared, pending_writes }
     }
@@ -227,6 +228,10 @@ pub(super) fn submit_shared(
     if has_mapped {
         drop(submit_guard);
         return (Err(VulkanError::BufferMapped), fail_cbs(command_buffers));
+    }
+    if command_buffers.iter().any(has_stale_swapchain_ref) {
+        drop(submit_guard);
+        return (Err(VulkanError::InvalidArgument("command buffer references a swapchain surface texture that is no longer active")), fail_cbs(command_buffers));
     }
 
     let mut pending_guard = ClearPendingSerialGuard::disarmed(&shared.pending_writes);

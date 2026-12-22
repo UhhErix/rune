@@ -11,6 +11,32 @@ use crate::present::{
 };
 
 impl RuntimeCore {
+    fn ensure_present_bridge(
+        &mut self,
+        prefer_threaded: bool,
+    ) -> &mut crate::present::PresentBridge {
+        if crate::present::PresentBridge::ENABLED {
+            rune_core::render_used::mark_retained_layer();
+        }
+        let vp = crate::present::PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+        let scale = self.env.scale;
+        let virtual_clock = self.wall_start.is_none();
+        let wall_start = self.wall_start;
+        self.paint
+            .present
+            .get_or_insert_with(|| {
+                let epoch = wall_start.unwrap_or_else(crate::time::now);
+                Box::new(crate::present::PresentBridge::new_latched(
+                    vp,
+                    scale,
+                    virtual_clock,
+                    prefer_threaded,
+                    epoch,
+                ))
+            })
+            .as_mut()
+    }
+
     #[inline(never)]
     #[doc(hidden)] pub fn present_is_threaded(&self) -> bool {
         self.paint.present.as_deref().is_some_and(|p| p.is_threaded())
@@ -105,13 +131,11 @@ impl RuntimeCore {
         if !crate::present::PresentBridge::ENABLED {
             return None;
         }
-        let now_s = hooks::paint::present_clock_s(self);
-        let frame = hooks::paint::ensure_present_bridge(self, false)
-            .send_property(update, now_s);
-        if !self.paint.host_dot_cycles().is_empty() {
+        let now_s = self.clock;
+        let frame = self.ensure_present_bridge(false).send_property(update, now_s);
+        if !self.paint.host_dot_cycles().is_empty() || !self.paint.host_carets().is_empty() {
             hooks::paint::set_keep_off_once(&mut self.paint);
         }
-        let _ = hooks::paint::sync_retained_present_for_upload(self);
         self.paint
             .present
             .as_deref()
@@ -127,14 +151,12 @@ impl RuntimeCore {
         if !crate::present::PresentBridge::ENABLED {
             return Err(PatchApplyError::Stopped);
         }
-        let now_s = hooks::paint::present_clock_s(self);
-        let res = hooks::paint::ensure_present_bridge(self, false)
-            .apply_external_patch(patch, now_s);
-        if res.is_ok() {
-            if !self.paint.host_dot_cycles().is_empty() {
-                hooks::paint::set_keep_off_once(&mut self.paint);
-            }
-            let _ = hooks::paint::sync_retained_present_for_upload(self);
+        let now_s = self.clock;
+        let res = self.ensure_present_bridge(false).apply_external_patch(patch, now_s);
+        if res.is_ok()
+            && (!self.paint.host_dot_cycles().is_empty() || !self.paint.host_carets().is_empty())
+        {
+            hooks::paint::set_keep_off_once(&mut self.paint);
         }
         res
     }
@@ -242,67 +264,6 @@ impl RuntimeCore {
     }
 
     #[inline(never)]
-    #[doc(hidden)] pub fn present_pose_state(&self) -> crate::present::PoseFastPathState {
-        self.paint
-            .present
-            .as_deref()
-            .map_or(crate::present::PoseFastPathState::Full, |p| p.pose_state().clone())
-    }
-
-    #[inline(never)]
-    #[doc(hidden)] pub fn present_arm_pose_headless(
-        &mut self,
-        target_size_px: [u32; 2],
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        if !hooks::paint::retained_scroll_observers_settled(self) {
-            return Err(crate::present::PoseRejectReason::UnsupportedSubtree);
-        }
-        let frame = self
-            .present_latest_frame()
-            .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?;
-        let (armed, plan) = self
-            .paint
-            .present
-            .as_deref()
-            .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?
-            .plan_arm_single_layer(&frame, target_size_px, 1, 1)?;
-        match self
-            .paint
-            .present
-            .as_deref_mut()
-            .ok_or(crate::present::PoseRejectReason::NoArmedLayer)?
-            .commit_armed_pose(armed)
-        {
-            crate::present::PoseFastPathEffect::None => Ok(plan),
-            _ => Err(crate::present::PoseRejectReason::UnsupportedSubtree),
-        }
-    }
-
-    #[inline(never)]
-    #[doc(hidden)] pub fn present_step_pose_headless(
-        &mut self,
-        target_size_px: [u32; 2],
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        hooks::paint::can_pose_only_frame(self)?;
-        let plan = match hooks::paint::step_retained_pose_only(self, target_size_px, 1, 1) {
-            Ok(plan) => plan,
-            Err(reason) => {
-                for id in self.take_after_presented() {
-                    self.answer_after_presented(id, crate::PresentedOutcome::Discarded);
-                }
-                return Err(reason);
-            }
-        };
-        if let Some(bridge) = self.paint.present.as_deref_mut() {
-            bridge.note_pose_submit_succeeded(plan.encoded_frame_id);
-        }
-        for id in self.take_after_presented() {
-            self.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
-        }
-        Ok(plan)
-    }
-
-    #[inline(never)]
     #[doc(hidden)] pub fn present_shutdown(&mut self) {
         if let Some(mut bridge) = self.paint.present.take() {
             bridge.shutdown();
@@ -315,7 +276,7 @@ impl<S: 'static> Runtime<S> {
     /// Always `false` (zero allocations, zero threads, zero wakeups) for windows without retained layers.
     #[inline]
     pub fn present_has_active_executor(&self) -> bool {
-        hooks::paint::has_presenter(&self.core().paint)
+        false
     }
 
     /// Returns `true` when the lazy presenter is backed by native `ThreadedPresenter`.
@@ -481,41 +442,13 @@ impl<S: 'static> Runtime<S> {
     /// Admission and exact rejection-reason counters for the GPU pose-only retained scroll path.
     #[inline]
     pub fn present_pose_telemetry(&self) -> crate::present::PoseTelemetry {
-        hooks::paint::present_pose_telemetry(self.core())
-    }
-
-    /// Current explicit GPU pose-only fast-path state (`Full` when no presenter exists).
-    #[inline]
-    pub fn present_pose_state(&self) -> crate::present::PoseFastPathState {
-        self.core().present_pose_state()
+        crate::present::PoseTelemetry::default()
     }
 
     /// Cumulative number of root `view()` rebuilds executed by this runtime.
     #[inline]
     pub fn present_view_commits(&self) -> u64 {
         self.core().commit.view_commits()
-    }
-
-    /// Headless helper arming the single-layer GPU pose state machine at `(atlas_epoch, binding_epoch) == (1, 1)`
-    /// without a GPU device (for deterministic cross-platform hit-geometry & admission unit tests).
-    #[doc(hidden)]
-    #[inline]
-    pub fn present_arm_pose_headless(
-        &mut self,
-        target_size_px: [u32; 2],
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        self.core_mut().present_arm_pose_headless(target_size_px)
-    }
-
-    /// Headless helper stepping and settling one `PoseOnly` frame at `(atlas_epoch, binding_epoch) == (1, 1)`
-    /// without a GPU device.
-    #[doc(hidden)]
-    #[inline]
-    pub fn present_step_pose_headless(
-        &mut self,
-        target_size_px: [u32; 2],
-    ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        self.core_mut().present_step_pose_headless(target_size_px)
     }
 
     /// Shuts down and drops the lazy presenter (joining any native background thread cleanly).

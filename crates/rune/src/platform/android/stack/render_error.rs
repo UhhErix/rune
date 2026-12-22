@@ -409,7 +409,7 @@ impl super::PageStack {
     pub(crate) fn draw_top_cpu(
         &mut self,
         surface: &mut crate::platform::android::surface::cpu::CpuSurface,
-        target: Option<crate::time::Instant>,
+        target: crate::platform::android::surface::ChoreographerTarget,
     ) -> super::DrawTopOutcome {
         if self.render_fallback.is_failed() {
             return super::DrawTopOutcome::None;
@@ -433,12 +433,13 @@ impl super::PageStack {
                 };
             }
         };
-        let (haptics, pick_step, presence_step) = (
+        let (haptics, pick_step, presence_step, share_step) = (
             page.take_haptics(),
             page.take_file_pick(),
             page.take_user_presence(),
+            page.take_share(&wake),
         );
-        self.finish_draw_top(top_slot, frame, haptics, pick_step, presence_step)
+        self.finish_draw_top(top_slot, frame, haptics, pick_step, presence_step, share_step)
     }
 }
 

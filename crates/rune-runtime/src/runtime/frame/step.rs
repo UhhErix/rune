@@ -166,7 +166,11 @@ impl RuntimeCore {
         };
         self.frame.set_poll_capped(false);
         self.frame.visible_rows_followups = 0;
+        self.commit.layout_seen.scroll_read_recommitted = false;
         let mut frame_had_input = self.frame.queue.has_input();
+        let mut flush_read_deferred = self.commit.layout_seen.pending_unprompted_scroll_read
+            && (frame_had_input || !self.frame.queue.is_empty() || app.has_poll())
+            && self.flush_pending_unprompted_scroll_read_cold(app);
         if !polled && app.has_poll() {
             self.poll_frame_staged(app, &mut tx, frame_had_input, &mut ran, &mut ran_shared, &mut why);
         }
@@ -307,7 +311,11 @@ impl RuntimeCore {
         if hooks::paint::app_drag_view_dirty(self) {
             self.commit.dirty = true;
         }
-        let read_moved = self.layout_reads_moved();
+        let (pending_unprompted_read, read_moved) = if flush_read_deferred {
+            (false, false)
+        } else {
+            (std::mem::take(&mut self.commit.layout_seen.pending_unprompted_scroll_read), self.layout_reads_moved())
+        };
         self.commit.set_read_moved(read_moved);
         if self.tree.has_pixel_aspect && self.pixel_aspect_changed() {
             self.commit.relayout = true;
@@ -372,19 +380,9 @@ impl RuntimeCore {
             if ran_other || besides || ran_layout || read_moved || scroll_tell_deferred {
                 self.frame.clear_live_check();
             }
-            let tracing = self.tracing();
             {
                 let _motion = StageGuard::enter(FrameStage::Motion);
-                self.motion.capture_flights(
-                    &self.tree, self.tree.geom(&self.commit.layout),
-                    &mut self.paint,
-                    &mut self.text,
-                    self.env.scale,
-                    self.viewport,
-                    self.t,
-                    tracing,
-                    &mut tx,
-                );
+                self.capture_flights_from_tx(&mut tx);
                 self.capture_highlight_read_anchors(&mut tx);
                 let retained_scope = state_unchanged
                     && !self.commit.relayout
@@ -398,8 +396,11 @@ impl RuntimeCore {
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
             // Motion has a cause: the user, in this window. A commit nothing in this frame's
             // input asked for shows what it brings in its final state (`Tx::unprompted`).
-            tx.unprompted =
-                self.motion.motion_needs_cause() && why & CommitWhy::INPUT == 0 && !tx.asked_motion;
+            tx.unprompted = !tx.asked_motion
+                && (flush_read_deferred
+                    || ((self.motion.motion_needs_cause()
+                        || (pending_unprompted_read && read_moved))
+                        && why & CommitWhy::INPUT == 0));
             // Its layout lands too, as an instant change's does: a container that grows to fit what a
             // server brought doesn't ease to its height (motion already running keeps on).
             if tx.unprompted {
@@ -432,7 +433,9 @@ impl RuntimeCore {
                 let _motion = StageGuard::enter(FrameStage::Motion);
                 self.apply_keeps(app);
             }
+            if flush_read_deferred && !self.layout_reads_moved_peek() { self.commit.layout_seen.pending_unprompted_scroll_read = false; flush_read_deferred = false; }
         }
+        self.kbd.pending_nav_key = false;
         self.finish_deferred_field_menu(app, &mut tx, Some(&mut end_of_frame));
         self.finish_deferred_popup_menu(app, &mut tx, Some(&mut end_of_frame));
         #[cfg(debug_assertions)]
@@ -612,12 +615,8 @@ impl RuntimeCore {
         );
         self.motion.set_live_latched(live_animating);
         let mut animating = self.step_motion(app, dt, instant_scroll, commits0 == 0 || instant_scroll);
-        let mut extra_anim =
+        let extra_anim =
             live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
-        if hooks::paint::has_presenter(&self.paint) {
-            let _motion = StageGuard::enter(FrameStage::Motion);
-            extra_anim |= hooks::paint::step_retained_present_after_motion(self);
-        }
         animating |= extra_anim;
         let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
         self.frame.frame_direct_fill_candidate = false;
@@ -672,11 +671,14 @@ impl RuntimeCore {
             self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
             self.motion.or_non_text_fill_animating(true);
         }
-        if scroll_tell_pending {
-            self.motion.or_non_text_fill_animating(true);
-        }
-        self.animating =
-            (animating && self.time_scale > 0.0) || filling || retiring_text || scroll_tell_pending;
+        let flush_read_pending = flush_read_deferred && self.layout_feedback_open();
+        if flush_read_deferred && !flush_read_pending { self.commit.layout_seen.pending_unprompted_scroll_read = false; }
+        if scroll_tell_pending || flush_read_pending { self.motion.or_non_text_fill_animating(true); }
+        self.animating = (animating && self.time_scale > 0.0)
+            || filling
+            || retiring_text
+            || scroll_tell_pending
+            || flush_read_pending;
         self.finish_keep_frame_telemetry(
             self.commit.commits != commits0,
             self.commit.retained.stats.splices != retained_splices0,

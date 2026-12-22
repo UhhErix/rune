@@ -12,9 +12,13 @@
 mod commit;
 #[cfg(test)]
 mod commit_tests;
+pub(crate) mod cull;
+#[cfg(test)]
+mod cull_tests;
 #[cfg(test)]
 mod park_tests;
 mod partial;
+mod prev;
 mod query;
 mod slot;
 mod splice;
@@ -23,9 +27,12 @@ mod trim;
 #[cfg_attr(not(any(feature = "css-grid", test)), allow(dead_code))]
 pub(crate) mod uniform;
 
+#[doc(hidden)]
+pub use prev::PrevBoxesCursor;
 pub use slot::{BoxLayout, SlotChildIter, SlotId};
 #[cfg(test)]
 pub(crate) use slot::SlotMeta as TestSlotMeta;
+pub(crate) use cull::{CullCacheKey, CulledColumnCache, UniformCulledRun};
 pub(crate) use slot::SlotMeta;
 pub(crate) use uniform::{
     UniformDirtyEvent, UniformGridCache, invalidate_uniform_grid_ancestor,
@@ -140,6 +147,7 @@ pub struct LayoutStore {
     pub(super) dead_children: usize,
     pub(super) parked_count: usize,
     pub(super) staged_parked_count: usize,
+    pub(super) hidden_cleared_count: usize,
     pub(super) adopted_parked: bool,
     pub(super) partial: PartialCommitLog,
     pub(super) child_scratch: Vec<u32>,
@@ -152,7 +160,7 @@ pub struct LayoutStore {
     pub(crate) box_written_slots: Vec<u64>,
     pub(crate) boxes_clean_since_apply: bool,
     pub(crate) prev_boxes: RefCell<Vec<(u32, BoxLayout)>>,
-    pub(crate) prev_boxes_sorted: Cell<bool>,
+    pub(crate) prev_boxes_sorted_len: Cell<usize>,
     pub(crate) retired_boxes: RefCell<Vec<(u64, BoxLayout)>>,
     pub(crate) retired_boxes_sorted: Cell<bool>,
 
@@ -163,6 +171,7 @@ pub struct LayoutStore {
     pub(crate) retain_grid_info: bool,
     pub(super) seen_styles_scratch: RefCell<PtrSet>,
     pub(crate) scroll_cull_targets: Vec<ScrollCullTarget>,
+    pub(crate) cull_column_caches: Vec<CulledColumnCache>,
     pub(crate) scratch: SolverScratch,
 
     // --- Commit generation & evaluation counters ---
@@ -205,6 +214,7 @@ impl LayoutStore {
             dead_children: 0,
             parked_count: 0,
             staged_parked_count: 0,
+            hidden_cleared_count: 0,
             adopted_parked: false,
             partial: PartialCommitLog::default(),
             child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
@@ -217,7 +227,7 @@ impl LayoutStore {
             box_written_slots: Vec::new(),
             boxes_clean_since_apply: false,
             prev_boxes: RefCell::new(Vec::new()),
-            prev_boxes_sorted: Cell::new(true),
+            prev_boxes_sorted_len: Cell::new(0),
             retired_boxes: RefCell::new(Vec::new()),
             retired_boxes_sorted: Cell::new(true),
             cache_overflows: CacheOverflowPool::new(),
@@ -226,6 +236,7 @@ impl LayoutStore {
             retain_grid_info: false,
             seen_styles_scratch: RefCell::new(PtrSet::default()),
             scroll_cull_targets: Vec::new(),
+            cull_column_caches: Vec::new(),
             scratch: SolverScratch::new(),
             phase: CommitPhase::BetweenCommits,
             commit_gen: 0,
@@ -263,6 +274,7 @@ impl LayoutStore {
         self.dead_children = 0;
         self.parked_count = 0;
         self.staged_parked_count = 0;
+        self.hidden_cleared_count = 0;
         self.adopted_parked = false;
         self.partial.clear();
         self.child_scratch.clear();
@@ -275,7 +287,7 @@ impl LayoutStore {
         self.box_written_slots.clear();
         self.boxes_clean_since_apply = false;
         self.prev_boxes.get_mut().clear();
-        *self.prev_boxes_sorted.get_mut() = true;
+        *self.prev_boxes_sorted_len.get_mut() = 0;
         self.retired_boxes.get_mut().clear();
         *self.retired_boxes_sorted.get_mut() = true;
         self.cache_overflows.clear();
@@ -284,6 +296,7 @@ impl LayoutStore {
         self.retain_grid_info = false;
         self.seen_styles_scratch.get_mut().clear();
         self.scroll_cull_targets.clear();
+        self.clear_cull_column_caches();
         self.scratch.clear_transient();
         self.phase = CommitPhase::BetweenCommits;
         self.commit_gen = 0;
@@ -449,7 +462,16 @@ impl LayoutStore {
         if !self.uniform_grids.is_empty() {
             self.uniform_grids.remove(&(slot_id as u64));
         }
+        self.invalidate_cull_column_slot(slot_id);
+        // Clear enclosing hidden ancestors before detaching `parents[idx]` so recycling this slot
+        // index (e.g. a displaced slot reclaimed by a clean warm splice) cannot leave an ancestor
+        // marked `HIDDEN_CLEARED` with the unchanged child index.
+        self.clear_hidden_cleared_ancestors(slot_id);
         let m = self.meta[idx];
+        if m.is_hidden_cleared() {
+            debug_assert!(self.hidden_cleared_count > 0);
+            self.hidden_cleared_count = self.hidden_cleared_count.saturating_sub(1);
+        }
         let child_len = m.child_len();
         detach_children(
             &mut self.parents,
@@ -576,6 +598,7 @@ impl LayoutStore {
         measure: MeasureFn<'_>,
         leaf_parent_independent: bool,
     ) {
+        self.clear_hidden_cleared_ancestors(root.0);
         let computed = crate::solver::solve_root(
             self,
             root,
@@ -595,6 +618,7 @@ impl LayoutStore {
         measure: MeasureFn<'_>,
         leaf_parent_independent: bool,
     ) {
+        self.clear_hidden_cleared_ancestors(subroot.0);
         self.overflow_uniform_grids_for_subtree(subroot);
         let orig = self.boxes[subroot.0 as usize];
         let computed = crate::solver::solve_root(
@@ -607,6 +631,9 @@ impl LayoutStore {
         self.scratch.sync_gauge();
         self.boxes[subroot.0 as usize].x = orig.x;
         self.boxes[subroot.0 as usize].y = orig.y;
+        if orig.x.to_bits() != 0 || orig.y.to_bits() != 0 {
+            self.clear_hidden_cleared(subroot.0 as usize);
+        }
         self.last_computed = computed;
         self.total_computed = self.total_computed.saturating_add(computed);
     }

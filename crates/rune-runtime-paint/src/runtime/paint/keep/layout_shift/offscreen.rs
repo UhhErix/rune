@@ -3,42 +3,60 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
+use rune_motion::snap::SnapScale;
 use super::*;
 
+/// Strict bound `2^22` below which `grid(fl(k / q), q) == fl(k / q)` bit-for-bit in IEEE-754 `f32`.
+const GRID_IDEMPOTENT_Q_LIMIT: f32 = 4_194_304.0;
+const GRID_IDEMPOTENT_SCALE_Q_MAX: f32 = 1.0e30;
+
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-#[doc(hidden)] pub fn offscreen_node_rect_px(
-    p: &rune_motion::Presented,
-    n: &Node,
-    geom: types::NodeGeom<'_>,
-    dx: f32,
-    dy: f32,
-    row_h: f32,
-    s: f32,
+fn snap_axis_edge(rect_pt: &mut [f32; 4], axis: usize, target: f32, s: f32) {
+    if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 { rect_pt[axis + 2] = rect_pt[axis] + target; }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn snap_offscreen_edge(v: f32, snapped: f32, s: f32, q: f32, can_skip: bool, snap_scale: SnapScale) -> f32 {
+    (if can_skip && v.to_bits() == snapped.to_bits() && (v * q).abs() < GRID_IDEMPOTENT_Q_LIMIT { v } else { snap_scale.grid(v) }) * s
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn snap_offscreen_edge_pow2(v: f32, snapped: f32, s: f32, q: f32, inv_q: f32, can_skip: bool) -> f32 {
+    (if can_skip && v.to_bits() == snapped.to_bits() && (v * q).abs() < GRID_IDEMPOTENT_Q_LIMIT { v } else { SnapScale::grid_pow2(v, q, inv_q) }) * s
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[doc(hidden)] pub fn offscreen_edges_rect_px(
+    p_rect: rune_motion::Rect, snapped_edges: [f32; 4], n: &Node, geom: types::NodeGeom<'_>,
+    dx: f32, dy: f32, row_h: f32, snap_scale: SnapScale, skip_snapped_grid: bool,
 ) -> ([f32; 4], [f32; 4]) {
-    let mut rect_pt = p.rect.edges();
-    rect_pt[0] += dx;
-    rect_pt[2] += dx;
-    rect_pt[1] += dy;
-    rect_pt[3] += dy;
-    if row_h >= 0.0 {
-        rect_pt[3] = rect_pt[1] + row_h;
-    }
-    let (nw, nh) = geom.size(n); for (axis, target) in [nw, nh].into_iter().enumerate() {
-        let target = grid(target, s);
-        if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
-            rect_pt[axis + 2] = rect_pt[axis] + target;
-        }
-    }
-    let r_exact = rect_pt.map(|v| grid(v, s) * s);
-    (
-        rect_pt,
-        [
-            r_exact[0],
-            r_exact[1],
-            r_exact[2].max(r_exact[0]),
-            r_exact[3].max(r_exact[1]),
-        ],
-    )
+    let (s, q, inv_q) = (snap_scale.scale(), snap_scale.q(), snap_scale.inv_q_pow2());
+    let mut rect_pt = p_rect.edges();
+    rect_pt[0] += dx; rect_pt[2] += dx; rect_pt[1] += dy; rect_pt[3] += dy;
+    if row_h >= 0.0 { rect_pt[3] = rect_pt[1] + row_h; }
+    let ((nw, nh), can_skip) = (geom.size(n), skip_snapped_grid && q > 0.0 && q <= GRID_IDEMPOTENT_SCALE_Q_MAX);
+    let r_exact = if inv_q != 0.0 {
+        snap_axis_edge(&mut rect_pt, 0, SnapScale::grid_pow2(nw, q, inv_q), s);
+        snap_axis_edge(&mut rect_pt, 1, SnapScale::grid_pow2(nh, q, inv_q), s);
+        [snap_offscreen_edge_pow2(rect_pt[0], snapped_edges[0], s, q, inv_q, can_skip),
+         snap_offscreen_edge_pow2(rect_pt[1], snapped_edges[1], s, q, inv_q, can_skip),
+         snap_offscreen_edge_pow2(rect_pt[2], snapped_edges[2], s, q, inv_q, can_skip),
+         snap_offscreen_edge_pow2(rect_pt[3], snapped_edges[3], s, q, inv_q, can_skip)]
+    } else {
+        snap_axis_edge(&mut rect_pt, 0, snap_scale.grid(nw), s);
+        snap_axis_edge(&mut rect_pt, 1, snap_scale.grid(nh), s);
+        [snap_offscreen_edge(rect_pt[0], snapped_edges[0], s, q, can_skip, snap_scale),
+         snap_offscreen_edge(rect_pt[1], snapped_edges[1], s, q, can_skip, snap_scale),
+         snap_offscreen_edge(rect_pt[2], snapped_edges[2], s, q, can_skip, snap_scale),
+         snap_offscreen_edge(rect_pt[3], snapped_edges[3], s, q, can_skip, snap_scale)]
+    };
+    (rect_pt, [r_exact[0], r_exact[1], r_exact[2].max(r_exact[0]), r_exact[3].max(r_exact[1])])
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[doc(hidden)] pub fn offscreen_node_rect_px(p: &rune_motion::Presented, n: &Node, geom: types::NodeGeom<'_>, dx: f32, dy: f32, row_h: f32, s: f32) -> ([f32; 4], [f32; 4]) {
+    offscreen_edges_rect_px(p.rect, [f32::NAN; 4], n, geom, dx, dy, row_h, rune_motion::snap::SnapScale::new(s), false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -149,14 +167,33 @@ fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
         && !pcold.screen_units.any()
         && pcold.rigid_corr == [0.0; 2]
         && pcold.rigid_gliding == [false; 2]
-        && pcold.snap_steady == [0.0; 2]
-        && pcold.snap_contain == [0.0; 2]
+        && pcold.snap_steady.iter().all(|v| v.is_finite())
+        && pcold.snap_contain.iter().all(|v| v.is_finite())
         && pcold.clip_spill.is_none()
         && pcold.scroll_dy_err.is_finite()
         && pcold.scroll_rigid_err.is_finite()
         && pcold.snap_phase.is_finite()
         && pcold.snap_phase_err.is_finite()
         && pcold.snap_phase_exact.is_finite()
+}
+
+#[cold] #[inline(never)] #[allow(clippy::too_many_arguments)]
+fn resolve_clip_only_inh(paint: &mut state::PaintState, pinh: &Inh, parent_idx: usize, inh_base: u64, sr: [f32; 4], vis_clip: [f32; 4], inh_i: u64, d: usize, has_round: bool, last: &mut (u16, u64)) -> (Inh, u64, u8) {
+    let (parent_inh, parent_clip, enter_inh) = if d == 0 { (*pinh, vis_clip, inh_i) } else {
+        let ph = paint.inh_scratch[parent_idx];
+        let pc = paint.inh_clips_of(&ph).1;
+        let key = if ph.clip_id == last.0 { last.1 } else {
+            let c = paint.inh_cold_of(pinh);
+            let k = shift::inh_key_from_base(inh_base, [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], 0.0, 0.0], c.group_rect, pc, pc, c.fade_origin, c.paint_fade_origin);
+            *last = (ph.clip_id, k); k
+        };
+        (ph, pc, key)
+    };
+    if !has_round { return (parent_inh, enter_inh, 0); }
+    let nc = intersect(parent_clip, sr);
+    let cid = inh::store_inh_clips_inline(&mut paint.inh_clips, parent_inh.clip_id, nc, nc).expect("checked headroom");
+    let mut h = parent_inh; h.clip_id = cid;
+    (h, enter_inh, if cid != parent_inh.clip_id { shift::HAS_OWN_INH_HANDLE } else { 0 })
 }
 
 impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
@@ -166,43 +203,26 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn try_skip_offscreen_subtree(
-        &mut self,
-        i: usize,
-        pinh: &Inh,
-        pinh_clips: ([f32; 4], [f32; 4]),
-        pcold_buf: Option<&InhCold>,
-        parent_cold: u32,
-        parent_clip_id: u16,
-        vp: [f32; 4],
-        s: f32,
-        tree_order: bool,
+        &mut self, i: usize, p0: &rune_motion::Presented, raw_blur: f32,
+        origins: &mut pose::PresentedOriginStack, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
+        pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16,
+        vp: [f32; 4], s: f32, snap_scale: rune_motion::snap::SnapScale, tree_order: bool,
     ) -> Option<usize> {
         let k = self.paint.keep.or_init();
-        if !k.recording
-            || !k.on
-            || k.in_lifted
-            || pcold_buf.is_some()
-            || !k.recs[i].keep()
+        if !k.recording || !k.on || k.in_lifted || pcold_buf.is_some() || !k.recs[i].keep()
             || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(i))
-        {
-            return None;
-        }
-        self.try_skip_offscreen_subtree_active(i, pinh, pinh_clips, pcold_buf, parent_cold, parent_clip_id, vp, s, tree_order)
+            || self.paint.spatial.active_rigid_sid().is_some()
+        { return None; }
+        self.try_skip_offscreen_subtree_active(i, p0, raw_blur, origins, pinh, pinh_clips, pcold_buf, parent_cold, parent_clip_id, vp, s, snap_scale, tree_order)
     }
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn try_skip_offscreen_subtree_active(
-        &mut self,
-        i: usize,
-        pinh: &Inh,
-        pinh_clips: ([f32; 4], [f32; 4]),
-        pcold_buf: Option<&InhCold>,
-        parent_cold: u32,
-        parent_clip_id: u16,
-        vp: [f32; 4],
-        s: f32,
-        tree_order: bool,
+        &mut self, i: usize, p0: &rune_motion::Presented, raw_blur: f32,
+        origins: &mut pose::PresentedOriginStack, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
+        pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16,
+        vp: [f32; 4], s: f32, snap_scale: rune_motion::snap::SnapScale, tree_order: bool,
     ) -> Option<usize> {
         let (k, n_nodes, pcold) = (
             self.paint.keep.or_init(),
@@ -210,35 +230,28 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             self.paint.inh_cold_of(pinh),
         );
         let has_sticky = self.tree.has_sticky;
-        let has_virtual_or_growth = !self.commit.virtuals.is_empty()
-            || !self.paint.row_dy.is_empty()
-            || !self.paint.row_h.is_empty()
-            || !self.paint.row_mask.is_empty();
+        debug_assert!(k.recording && k.on && !k.in_lifted && pcold_buf.is_none() && k.recs[i].keep()
+            && !(has_sticky && self.scroll.sticky_frame.is_ancestor(i)) && self.paint.spatial.active_rigid_sid().is_none());
+        let (has_virtuals, has_row_dy) = (!self.commit.virtuals.is_empty(), !self.paint.row_dy.is_empty());
+        let (has_row_h, has_row_mask) = (!self.paint.row_h.is_empty(), !self.paint.row_mask.is_empty());
+        let has_virtual_or_growth = has_virtuals || has_row_dy || has_row_h || has_row_mask;
         if (tree_order
             && (self.paint.layer_paint_order.len() != n_nodes
                 || self.paint.layer_paint_order.get(k.cur_paint_index).copied() != Some(i as u32)))
-            || !k.recording
-            || !k.on
-            || k.in_lifted
-            || !k.recs[i].keep()
             || self.paint.is_snapshot()
-            || (has_sticky && self.scroll.sticky_frame.is_ancestor(i))
             || self.tree.has_dissolve
             || self.tree.has_cache
             || k.cycles.has_open_cycle()
             || k.cycles.open.is_some()
             || (has_virtual_or_growth && !pcold.in_scroll)
-            || !self.scene.exiting().is_empty()
             || self.host.system_invert_colors
             || !self.paint.self_origin_delta.is_empty()
             || !self.paint.offset_snap_now.is_empty()
             || self.paint.paint_rank.is_some()
-            || pcold_buf.is_some()
             || parent_clip_id == inh::CLIP_OVERFLOW
             || pinh.flags != 0
-            || pinh.mod_id != 0
             || pinh.scale_motion != ScaleMotion::Still
-            || pinh.opacity != 1.0
+            || !super::contain::inh_allows_offscreen_opacity(pinh, &self.paint.inh_mods, self.tree.nodes.get(i).is_some_and(|n| n.parent().is_some()))
             || pinh.cold != parent_cold
             || pinh.clip_id != parent_clip_id
             || pinh_clips.0.map(f32::to_bits) != pinh_clips.1.map(f32::to_bits)
@@ -253,42 +266,23 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             return None;
         }
         let end = k.end.get(i).copied().unwrap_or(0) as usize;
-        if end <= i || end > n_nodes {
+        if end <= i || end > n_nodes || (tree_order && k.cur_paint_index.saturating_add(end - i) > n_nodes) {
             return None;
         }
-        let capturing_retained = self.paint.is_capturing_retained();
-        if capturing_retained
-            && self
-                .paint
-                .present
-                .as_deref()
-                .and_then(|p| p.open_capture.as_ref())
-                .is_some_and(|c| {
-                    c.early_fallback.is_some()
-                        || c.node_index == i
-                        || (c.spec.scroll.is_some()
-                            && !c.budget_exceeded
-                            && self.instances.len().saturating_sub(c.inst_start)
-                                > rune_present::POSE_MAX_RETAINED_INSTANCES)
-                })
-        {
-            return None;
-        }
-        let vis_clip = pinh_clips.1;
-        let active_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
-        let (store, nodes, scan_flags, len) =
-            (self.scene.store(), &self.tree.nodes, &k.scan_flags, end - i);
-        let eff_clip = [
-            vis_clip[0].max(active_vp[0]),
-            vis_clip[1].max(active_vp[1]),
-            vis_clip[2].min(active_vp[2]),
-            vis_clip[3].min(active_vp[3]),
-        ];
-        let (has_active, mut cached) = (store.active_len() > 0, [[[0.0f32; 4]; 2]; 16]);
+        let (exiting, present_len, order_pos) = (self.scene.exiting(), self.commit.memo.present_len.min(n_nodes), k.cur_paint_index);
+        if (!exiting.is_empty() || present_len < n_nodes) && !super::contain::exiting_disjoint_from_subtree(&self.tree, exiting, present_len, n_nodes, i, end) { return None; }
+        let (vis_clip, active_vp) = (pinh_clips.1, vp);
+        let (store, nodes, scan_flags, len, geom) = (self.scene.store(), &self.tree.nodes, &k.scan_flags, end - i, self.tree.geom(&self.commit.layout));
+        let (has_row_dy_exact, has_row_phase_pt) = (!self.paint.row_dy_exact.is_empty(), !self.paint.row_phase_pt.is_empty());
+        let has_row_or_virtual = has_row_dy || has_row_dy_exact || has_row_phase_pt || has_row_mask || has_virtuals;
+        let eff_clip = [vis_clip[0].max(active_vp[0]), vis_clip[1].max(active_vp[1]), vis_clip[2].min(active_vp[2]), vis_clip[3].min(active_vp[3])];
+        let (has_active, mut cached, mut anim_mask, mut clip_only_count, mut spatial_cull_cache) = (store.active_len() > 0, [[[0.0f32; 4]; 2]; 16], 0u64, 0usize, None::<Option<[f32; 4]>>);
+        let (skip_grid, saved_len, in_scroll_clip_ok) = (self.scene.presented_snap().scale().to_bits() == s.to_bits(), origins.len(), !pcold.in_scroll || super::contain::is_zero_phase_scroll(pinh, pcold));
         for d in 0..len {
-            let (j, n) = (i + d, &nodes[i + d]);
-            let row_h = self.paint.row_h_at(j);
+            let (j, n, mut is_clip_only) = (i + d, &nodes[i + d], false);
+            let row_h = if has_row_h { self.paint.row_h_at(j) } else { -1.0 };
             if (scan_flags[j] & SCAN_KEEP) == 0
+                || (tree_order && self.paint.layer_paint_order[order_pos + d] != j as u32)
                 || n.hidden()
                 || n.collapsing()
                 || n.elided.is_some()
@@ -302,7 +296,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 || n.vis_flags.no_pixel_snap()
                 || n.vis_flags.hover_group()
                 || n.vis_flags.blend() != crate::render::Blend::SourceOver
-                || !n.vis.cold.is_empty()
+                || (!n.vis.cold.is_empty() && { is_clip_only = in_scroll_clip_ok && pcold.fade == [0.0; 4] && pcold.paint_fade == [0.0; 4] && !self.paint.spatial.needs_retry && s.is_finite() && s > 0.0 && n.text().is_none() && n.vis.cold.get().is_some_and(|vc| vc.is_clip_only()) && (spatial_cull_cache.get_or_insert_with(|| self.paint.spatial.active_cull_local_rect()).is_some() || !self.paint.spatial.has_open()); !is_clip_only })
                 || n.vis.tracks_hover_paint()
                 || n.handlers
                     .get()
@@ -311,118 +305,97 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                     .get()
                     .and_then(|c| c.rare.get())
                     .is_some_and(|r| r.retired_size_frac != 0 || r.portal.is_some())
-                || crate::runtime::commit::inline::is_elided_inline_child(nodes, self.tree.geom(&self.commit.layout), j)
+                || crate::runtime::commit::inline::is_elided_inline_child(nodes, geom, j)
                 || n.text_spec().is_some_and(|sp| {
                     sp.paint_bleed_pt() != 0.0 || !sp.cold.line_layouts.is_empty()
                 })
-                || self.paint.row_dy_at(j) != 0.0
-                || self.paint.row_dy_exact_at(j) != 0.0
-                || self.paint.row_phase_pt_at(j) != 0.0
-                || self.paint.row_mask_at(j) >= 0.0
-                || self.virtual_child_sub_err(j) != 0.0
-                || self.virtual_growth_origin(j) != 0.0
-            {
-                return None;
-            }
-            let p = self.scene.presented(n.id)?;
-            if (row_h >= 0.0 && row_h.to_bits() != p.rect.h.to_bits())
-                || p.opacity != 1.0
-                || p.blur != 0.0
-                || !p.mask.is_none()
-                || p.transform.rotate != 0.0
-                || p.transform.scale.x != 1.0
-                || p.phase != rune_motion::Phase::Present
-                || store
-                    .get(n.id, prop::OFFSET)
-                    .is_some_and(|o| o.x != 0.0 || o.y != 0.0)
-                || store
-                    .get(n.id, P_BRIGHTNESS)
-                    .is_some_and(|b| (b - 1.0).abs() > 1e-6)
-                || store
-                    .get(n.id, P_ROTATE_X)
-                    .is_some_and(|v| v.is_finite() && v != 0.0)
-                || store
-                    .get(n.id, P_ROTATE_Y)
-                    .is_some_and(|v| v.is_finite() && v != 0.0)
-                || (has_active
-                    && (store.is_animating(n.id, prop::PRESENCE)
-                        || store.is_animating(n.id, prop::SCALE)
-                        || store.is_animating(n.id, prop::OFFSET)))
-            {
-                return None;
-            }
-            let (rect_pt, sr) = offscreen_node_rect_px(&p, n, self.geom(), pinh.dx, pinh.dy, row_h, s);
+                || (has_row_or_virtual && ((has_row_dy && self.paint.row_dy_at(j) != 0.0)
+                    || (has_row_dy_exact && self.paint.row_dy_exact_at(j) != 0.0)
+                    || (has_row_phase_pt && self.paint.row_phase_pt_at(j) != 0.0)
+                    || (has_row_mask && self.paint.row_mask_at(j) >= 0.0)
+                    || (has_virtuals && (self.virtual_child_sub_err(j) != 0.0 || self.virtual_growth_origin(j) != 0.0))))
+            { origins.truncate(saved_len); return None; }
+            let (p_rect, snapped_edges) = if d == 0 {
+                if raw_blur != 0.0 || p0.opacity != 1.0 || !p0.mask.is_none()
+                    || p0.transform.rotate != 0.0 || p0.transform.scale.x != 1.0
+                    || p0.phase != rune_motion::Phase::Present
+                { origins.truncate(saved_len); return None; }
+                if len > 1 && !origins.top_is(i) { origins.warm_offscreen(&self.scene, i, n.id, n.parent(), saved_len); }
+                (p0.rect, [p0.rect.x, p0.rect.y, f32::NAN, f32::NAN])
+            } else {
+                let push = j + 1 < end && nodes[j + 1].parent() == Some(j);
+                let Some(e) = origins.get_offscreen(&self.scene, j, n.id, n.parent(), push, saved_len) else {
+                    origins.truncate(saved_len); return None;
+                };
+                (rune_motion::Rect::from_edges(e[0], e[1], e[2], e[3]), e)
+            };
+            if (row_h >= 0.0 && row_h.to_bits() != p_rect.h.to_bits())
+                || store.get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
+                || store.get(n.id, P_BRIGHTNESS).is_some_and(|b| (b - 1.0).abs() > 1e-6)
+                || store.get(n.id, P_ROTATE_X).is_some_and(|v| v.is_finite() && v != 0.0)
+                || store.get(n.id, P_ROTATE_Y).is_some_and(|v| v.is_finite() && v != 0.0)
+            { origins.truncate(saved_len); return None; }
+            let node_anim = has_active && store.is_node_animating(n.id);
+            if node_anim && (store.is_animating(n.id, prop::PRESENCE) || store.is_animating(n.id, prop::SCALE) || store.is_animating(n.id, prop::OFFSET))
+            { origins.truncate(saved_len); return None; }
+            let (rect_pt, sr) = offscreen_edges_rect_px(p_rect, snapped_edges, n, geom, pinh.dx, pinh.dy, row_h, snap_scale, skip_grid);
             if !sr.iter().all(|v| v.is_finite())
-                || !(sr[2] < eff_clip[0] - 2.0
-                    || sr[0] > eff_clip[2] + 2.0
-                    || sr[3] < eff_clip[1] - 2.0
-                    || sr[1] > eff_clip[3] + 2.0)
-            {
-                return None;
-            }
-            if d < cached.len() {
-                cached[d] = [rect_pt, sr];
-            }
+                || !(sr[2] < eff_clip[0] - 2.0 || sr[0] > eff_clip[2] + 2.0 || sr[3] < eff_clip[1] - 2.0 || sr[1] > eff_clip[3] + 2.0)
+                || (is_clip_only && !(p_rect.w >= 0.0 && p_rect.h >= 0.0 && match spatial_cull_cache.unwrap() { Some(c) => crate::runtime::paint::spatial::rect_disjoint_from_cull(sr, c, 2.0), None => { let cut = intersect(vis_clip, sr); !(cut[2] > cut[0] && cut[3] > cut[1]) } } && (!pcold.in_scroll || super::contain::scroll_clip_only_exact(&self.scene, n.id, sr, pinh, pcold, row_h, geom.size(n), s))))
+            { origins.truncate(saved_len); return None; }
+            if is_clip_only { clip_only_count += 1; }
+            if d < cached.len() { cached[d] = [rect_pt, sr]; }
+            if node_anim && d < u64::BITS as usize { anim_mask |= 1u64 << d; }
         }
-        let capture_slot = if capturing_retained {
-            let (keep_ok, slot) = self.retained_keep_open_state(i, true);
-            if !keep_ok || slot == 0 {
-                return None;
-            }
-            slot
-        } else {
-            0
-        };
+        if clip_only_count > 0 && self.paint.inh_clips.len().saturating_add(clip_only_count) >= inh::CLIP_OVERFLOW as usize { origins.truncate(saved_len); return None; }
+        let capture_slot = 0;
         let (inst_pos, inh_i, inh_base_i, origin) = (
             self.instances.len() as u32,
             self.paint.keep.or_init().recs[i].inh,
             self.paint.keep.or_init().shift[i].inh_base,
             [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]],
         );
-        self.paint.keep.or_insert().open.pop();
-        self.paint.keep.or_insert().open_starts.pop();
+        let (origin_id, has_virtual_origins) = {
+            let k = self.paint.keep.or_insert();
+            k.open.pop();
+            k.open_starts.pop();
+            (shift::intern_shift_origin(&mut k.shift_origins, origin), !k.cur_virtual_origins.is_empty())
+        };
+        let (cur_sid, geom, has_any_clip, mut last_clip_key) = (self.paint.spatial.cur_sid(), self.tree.geom(&self.commit.layout), clip_only_count > 0, (pinh.clip_id, inh_i));
+        let inv_s = if snap_scale.scale().to_bits() == s.to_bits() { snap_scale.inv_scale_pow2() } else { 0.0 };
+        if len > cached.len() { origins.truncate(saved_len); }
         for d in 0..len {
-            let (j, n) = (i + d, &self.tree.nodes[i + d]);
+            let (j, n) = (i + d, self.tree.node(i + d));
+            let push = j + 1 < end && self.tree.node(j + 1).parent() == Some(j);
             let (rect_pt, sr) = if d < cached.len() {
+                if len > cached.len() && push && (d > 0 || !origins.top_is(j)) {
+                    origins.warm_offscreen(&self.scene, j, n.id, n.parent(), saved_len);
+                }
                 (cached[d][0], cached[d][1])
             } else {
-                let row_h = self.paint.row_h_at(j);
-                offscreen_node_rect_px(
-                    &self.scene.presented(n.id).unwrap(),
-                    n,
-                    self.tree.geom(&self.commit.layout),
-                    pinh.dx,
-                    pinh.dy,
-                    row_h,
-                    s,
-                )
+                let row_h = if has_row_h { self.paint.row_h_at(j) } else { -1.0 };
+                let e = origins.get_offscreen(&self.scene, j, n.id, n.parent(), push, saved_len).unwrap();
+                offscreen_edges_rect_px(rune_motion::Rect::from_edges(e[0], e[1], e[2], e[3]), e, n, geom, pinh.dx, pinh.dy, row_h, snap_scale, skip_grid)
             };
-            self.paint.drawn[j] = [
-                sr[0] / s,
-                sr[1] / s,
-                (sr[2] - sr[0]) / s,
-                (sr[3] - sr[1]) / s,
-            ];
-            self.paint.inh_scratch[j] = *pinh;
-            if has_sticky {
-                self.scroll.sticky_frame.set_from_parent_band(j, n.parent());
-            }
+            let (w, h) = (sr[2] - sr[0], sr[3] - sr[1]);
+            self.paint.drawn[j] = if inv_s != 0.0 { [sr[0] * inv_s, sr[1] * inv_s, w * inv_s, h * inv_s] } else { [sr[0] / s, sr[1] / s, w / s, h / s] };
+            let (has_round, node_inh, enter_inh, extra_flags) = if !has_any_clip { (false, *pinh, inh_i, 0) } else {
+                let hr = !n.vis.cold.is_empty();
+                let (h, key, ef) = resolve_clip_only_inh(&mut self.paint, pinh, n.parent().unwrap_or(0), inh_base_i, sr, vis_clip, inh_i, d, hr, &mut last_clip_key);
+                (hr, h, key, ef)
+            };
+            self.paint.inh_scratch[j] = node_inh;
+            if has_sticky { self.scroll.sticky_frame.set_from_parent_band(j, n.parent()); }
             self.paint.set_drawn_scale(j, 1.0, n_nodes);
+            self.paint.spatial.record_node_sid(j, n_nodes, cur_sid);
             self.paint.seen.set(j, false);
             let cull = [sr[0] - 2.0, sr[1] - 2.0, sr[2] + 2.0, sr[3] + 2.0];
             let bounds = shift::union_bounds(cull, rect_pt.map(|v| v * s));
-            let has_tf = n
-                .text()
-                .is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
-            let waiting = n.deferred_offscreen()
-                || matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
-            let flags = shift::SHIFT_OFF
-                | if !waiting { shift::SHIFT_VIS } else { 0 }
-                | if has_tf || n.text().is_some_and(|t| t.truncate) {
-                    shift::INNER_CLIP
-                } else {
-                    0
-                }
+            let has_tf = n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
+            let waiting = n.deferred_offscreen() || matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
+            let flags = shift::SHIFT_OFF | if !waiting && !has_round { shift::SHIFT_VIS } else { 0 }
+                | if has_round { shift::INNER_CLIP | shift::INNER_ROUND } else { 0 }
+                | if has_tf || n.text().is_some_and(|t| t.truncate) { shift::INNER_CLIP } else { 0 }
                 | if has_tf { shift::HAS_TEXT_FADE } else { 0 };
             let lv = !waiting
                 && n.vis.cutouts.is_empty()
@@ -431,14 +404,13 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 && n.vis.clip_radius.is_none()
                 && n.vis.clip_corners.is_none()
                 && !n.cold.get().is_some_and(|c| c.help_open)
-                && !self.scene.store().is_node_animating(n.id)
+                && !(has_active && if d < u64::BITS as usize { (anim_mask & (1u64 << d)) != 0 } else { self.scene.store().is_node_animating(n.id) })
                 && !(n.vis.tracks_press() && self.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0);
             let k = self.paint.keep.or_insert();
-            let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
             k.recs[j] = PaintRec {
                 id: n.id,
                 own: k.own_at[j],
-                inh: inh_i,
+                inh: enter_inh,
                 epoch: n.epoch,
                 up: n.parent().map_or(0, |pr| (j - pr) as u32),
                 end: k.end[j],
@@ -455,24 +427,25 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 cull,
                 flags,
                 contain: 0,
-                extra_flags: 0,
+                extra_flags,
             };
-            if !k.cur_virtual_origins.is_empty() && j < k.cur_scene_stamps.len() {
+            if has_virtual_origins && j < k.cur_scene_stamps.len() {
                 k.cur_scene_stamps[j] = super::super::buffers::SceneStamp::capture(&self.scene, n);
             }
         }
         let k = self.paint.keep.or_insert();
         for j in (i + 1..end).rev() {
-            if let Some(p) = self.tree.nodes[j].parent() {
+            if let Some(p) = self.tree.node(j).parent() {
                 fold_child_rec(&self.tree.nodes, k, j, p);
             }
         }
-        if let Some(p) = self.tree.nodes[i].parent() {
+        if let Some(p) = self.tree.node(i).parent() {
             fold_child_rec(&self.tree.nodes, k, i, p);
         }
         k.hi = k.hi.max(end);
         #[cfg(any(test, feature = "test-helpers"))]
         note_offscreen_subtree_skip_range(i, end);
+        origins.truncate(saved_len);
         Some(len)
     }
 
@@ -495,7 +468,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let parent = node_parent?;
         let n_nodes = self.tree.nodes.len();
         let k = self.paint.keep.or_init();
-        if tree_order
+        if tree_order || self.paint.spatial.active_rigid_sid().is_some()
             || !k.recording
             || !k.on
             || k.in_lifted
@@ -558,30 +531,9 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             return None;
         }
         let has_sticky = self.tree.has_sticky;
-        let capturing_retained = self.paint.is_capturing_retained();
-        let expected_slot = if capturing_retained {
-            let s = self.paint.keep.or_init().prev[run_start].capture_slot();
-            if s == 0
-                || !self.retained_keep_slot_matches(s)
-                || self
-                    .paint
-                    .present
-                    .as_deref()
-                    .and_then(|p| p.open_capture.as_ref())
-                    .is_some_and(|c| {
-                        c.spec.scroll.is_some()
-                            && self.instances.len().saturating_sub(c.inst_start)
-                                > rune_present::POSE_MAX_RETAINED_INSTANCES
-                    })
-            {
-                return None;
-            }
-            s
-        } else {
-            0
-        };
+        let expected_slot = 0;
         let vis_clip = pinh_clips.1;
-        let active_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
+        let active_vp = vp;
         let eff_clip = [
             vis_clip[0].max(active_vp[0]),
             vis_clip[1].max(active_vp[1]),
@@ -640,6 +592,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 valid_end = j;
             }
             if (k.scan_flags[j] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
+                || (self.paint.spatial.prev_had_spatial && self.paint.spatial.prev_sid_of(j) != 0)
                 || (has_sticky
                     && (nodes[j].sticky.is_some() || self.scroll.sticky_frame.is_ancestor(j)))
             {
@@ -650,7 +603,6 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             let ps = k.prev_shift[j];
             if !pr.keep()
                 || pr.capture_slot() != expected_slot
-                || (capturing_retained && ps.cull[1] > ps.cull[3])
                 || !pr.inst_empty()
                 || pr.range_mask != 0
                 || (ps.flags & shift::SHIFT_OFF) == 0
@@ -699,13 +651,18 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         self.paint.drawn[run_start..valid_end]
             .copy_from_slice(&self.paint.keep.or_init().drawn[run_start..valid_end]);
         self.paint.copy_kept_drawn_scale(run_start, run_start, len);
-        if same_parent_inh {
+        self.paint.spatial.copy_kept_node_sids(run_start, run_start, len);
+        let need_sync_own_inh = if same_parent_inh {
+            // Checks `!prev_inh_mods_mutated`, handle/value equality, and `CLIP_OVERFLOW` headroom.
+            let identity = copy::parent_inh_is_identity(&self.paint, parent);
             self.paint.inh_scratch[run_start..valid_end]
                 .copy_from_slice(&self.paint.keep.or_init().inh[run_start..valid_end]);
-            self.remap_kept_inh_range(run_start, run_start, len);
+            let clip_overflow = self.remap_kept_inh_range(run_start, run_start, len);
+            clip_overflow || !identity
         } else {
             self.paint.inh_scratch[run_start..valid_end].fill(pinh);
-        }
+            false
+        };
         if has_sticky {
             let k = self.paint.keep.or_insert();
             self.scroll.sticky_frame.copy_range_from_cached(
@@ -716,16 +673,14 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 &mut k.sticky_remap,
             );
         }
-        let k = self.paint.keep.or_insert();
+        let state::PaintState { inh_scratch, keep, .. } = &mut self.paint;
+        let k = keep.or_insert();
         k.copy_scene_stamps(run_start, run_start, len);
         let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
         let nodes = &self.tree.nodes;
         for j in run_start..valid_end {
             let mut r = k.prev[j];
             r.inst_start = inst_pos;
-            if capturing_retained {
-                r.set_capture_slot(crate::runtime::paint::retained::keep::ACTIVE_CAPTURE_SLOT);
-            }
             let mut sr = k.prev_shift[j];
             sr.origin_id = origin_id;
             if !same_parent_inh {
@@ -737,8 +692,16 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             if r.has_marker() {
                 k.recs[parent].set_has_marker(true);
             }
-            if nodes[j].parent() == Some(parent) {
+            if !need_sync_own_inh && nodes[j].parent() == Some(parent) {
                 fold_child_rec(nodes, k, j, parent);
+            }
+        }
+        if need_sync_own_inh {
+            copy::sync_own_inh_range(nodes, inh_scratch, &mut k.shift, run_start, valid_end);
+            for j in run_start..valid_end {
+                if nodes[j].parent() == Some(parent) {
+                    fold_child_rec(nodes, k, j, parent);
+                }
             }
         }
         k.hi = k.hi.max(valid_end);
@@ -753,8 +716,8 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintKeepLayoutShiftOffscreenCoreExt {
-    fn try_skip_offscreen_subtree(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, tree_order: bool) -> Option<usize>;
-    fn try_skip_offscreen_subtree_active(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, tree_order: bool) -> Option<usize>;
+    fn try_skip_offscreen_subtree(&mut self, i: usize, p0: &rune_motion::Presented, raw_blur: f32, origins: &mut pose::PresentedOriginStack, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, snap_scale: rune_motion::snap::SnapScale, tree_order: bool) -> Option<usize>;
+    fn try_skip_offscreen_subtree_active(&mut self, i: usize, p0: &rune_motion::Presented, raw_blur: f32, origins: &mut pose::PresentedOriginStack, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, snap_scale: rune_motion::snap::SnapScale, tree_order: bool) -> Option<usize>;
     fn try_skip_deferred_cull_run(&mut self, i: usize, node_parent: Option<usize>, vp: [f32; 4], tree_order: bool) -> Option<usize>;
 }
 
@@ -784,4 +747,99 @@ fn note_offscreen_subtree_skip_range(start: usize, end: usize) {
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn take_offscreen_subtree_skip_ranges() -> Vec<(usize, usize)> {
     OFFSCREEN_SUBTREE_SKIP_RANGES.with(std::cell::RefCell::take)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_offscreen_edge_matches_reference_bit_for_bit() {
+        let eq = |a: f32, b: f32, msg: &str| if b.is_nan() { assert!(a.is_nan(), "{msg}"); } else { assert_eq!(a.to_bits(), b.to_bits(), "{msg}"); };
+        for s in [0.5_f32, 1.0, 1.052_083_4, 1.25, 1.5, 2.0, 4.0, 0.0, -0.0, -1.0, f32::NAN, f32::INFINITY, f32::from_bits(1), f32::from_bits(248 << 23), f32::MAX] {
+            let ss = SnapScale::new(s);
+            let (q, inv_q) = (ss.q(), ss.inv_q_pow2());
+            let hi = if q > 0.0 { 8_380_080.0_f32 / q } else { 1.0 };
+            for can_skip in [false, true] {
+                for v in [0.0_f32, -0.0, 0.3, ss.grid(0.3), -12.34, hi, -hi, f32::NAN, f32::INFINITY, f32::MAX] {
+                    for snapped in [v, -v, f32::from_bits(v.to_bits().wrapping_add(1)), f32::NAN] {
+                        let exp = (if can_skip && v.to_bits() == snapped.to_bits() && (v * q).abs() < GRID_IDEMPOTENT_Q_LIMIT { v } else { ss.grid(v) }) * s;
+                        eq(snap_offscreen_edge(v, snapped, s, q, can_skip, ss), exp, "edge");
+                        if inv_q != 0.0 { eq(snap_offscreen_edge_pow2(v, snapped, s, q, inv_q, can_skip), exp, "pow2"); }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn offscreen_opacity_and_zero_phase_scroll_gates() {
+        use crate::runtime::paint::keep::layout_shift::contain::{
+            inh_allows_offscreen_opacity, is_zero_phase_scroll,
+        };
+
+        let mut h = Inh::default();
+        assert!(inh_allows_offscreen_opacity(&h, &[], false));
+        assert!(inh_allows_offscreen_opacity(&h, &[], true));
+        for ok in [0.0_f32, 0.001, 0.5, 1.0] {
+            h.opacity = ok;
+            assert!(inh_allows_offscreen_opacity(&h, &[], true), "ok={ok}");
+        }
+        h.opacity = 0.5;
+        assert!(!inh_allows_offscreen_opacity(&h, &[], false));
+        for bad in [-0.0_f32, -0.01, 1.0001, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            h.opacity = bad;
+            assert!(!inh_allows_offscreen_opacity(&h, &[], true), "bad={bad:?}");
+        }
+
+        h.opacity = 0.0;
+        let mods = vec![
+            inh::InhMod { paint_opacity: 0.0, hit_opacity: 1.0, ..inh::InhMod::DEFAULT },
+            inh::InhMod { paint_opacity: 0.0, hit_opacity: 0.0, ..inh::InhMod::DEFAULT },
+            inh::InhMod { paint_opacity: 0.5, hit_opacity: 0.5, ..inh::InhMod::DEFAULT },
+            inh::InhMod::DEFAULT,
+            inh::InhMod { paint_opacity: -0.0, ..inh::InhMod::DEFAULT },
+            inh::InhMod { hit_opacity: 1.1, ..inh::InhMod::DEFAULT },
+            inh::InhMod { scale: 1.5, ..inh::InhMod::DEFAULT },
+            inh::InhMod { group: 0.5, ..inh::InhMod::DEFAULT },
+            inh::InhMod { group: -0.0, paint_opacity: 0.5, ..inh::InhMod::DEFAULT },
+            inh::InhMod { mark: 1, ..inh::InhMod::DEFAULT },
+            inh::InhMod { turn: 1, ..inh::InhMod::DEFAULT },
+        ];
+        for id in 1..=3 {
+            h.mod_id = id;
+            assert!(inh_allows_offscreen_opacity(&h, &mods, true), "mod_id={id}");
+            assert!(!inh_allows_offscreen_opacity(&h, &mods, false), "root mod_id={id}");
+        }
+        for id in 4..=(mods.len() as u32 + 1) {
+            h.mod_id = id;
+            assert!(!inh_allows_offscreen_opacity(&h, &mods, true), "bad mod_id={id}");
+        }
+
+        let base_h = Inh::default();
+        let base_c = InhCold { in_scroll: true, ..InhCold::DEFAULT };
+        assert!(is_zero_phase_scroll(&base_h, &base_c));
+        let reject_h = |label: &str, f: fn(&mut Inh)| {
+            let mut x = base_h;
+            f(&mut x);
+            assert!(!is_zero_phase_scroll(&x, &base_c), "{label}");
+        };
+        reject_h("dx", |x| x.dx = -1.0);
+        reject_h("dy", |x| x.dy = -1.0);
+        reject_h("rigid_x", |x| x.rigid[0] = 1.0);
+        reject_h("rigid_y", |x| x.rigid[1] = -0.5);
+        reject_h("dy_nan", |x| x.dy = f32::NAN);
+
+        let reject_c = |label: &str, f: fn(&mut InhCold)| {
+            let mut c = base_c;
+            f(&mut c);
+            assert!(!is_zero_phase_scroll(&base_h, &c), "{label}");
+        };
+        reject_c("scroll_dy_err", |c| c.scroll_dy_err = 1e-6);
+        reject_c("scroll_rigid_err", |c| c.scroll_rigid_err = -1e-6);
+        reject_c("snap_phase", |c| c.snap_phase = 0.25);
+        reject_c("snap_phase_err", |c| c.snap_phase_err = 1e-6);
+        reject_c("snap_phase_exact", |c| c.snap_phase_exact = 0.1);
+        reject_c("snap_shift_int", |c| c.snap_shift_int = 1);
+    }
 }

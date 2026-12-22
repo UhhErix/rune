@@ -176,11 +176,10 @@ impl FocusState {
             .map(|(_, p)| p.as_str())
     }
 
-    /// Where Tab starts while nothing is focused.
+    /// Where Tab starts when nothing or a non-stop container holds focus.
     #[doc(hidden)] pub fn tab_start(&self) -> Option<&str> {
         match &self.focus {
-            Focus::None { from, .. } => from.as_deref(),
-            Focus::On { .. } => None,
+            Focus::None { from, .. } | Focus::On { from, .. } => from.as_deref(),
         }
     }
 
@@ -228,13 +227,13 @@ impl FocusState {
                 self.focus = match (std::mem::take(&mut self.focus), path) {
                     (
                         Focus::On {
-                            path: old, hovered, ..
+                            path: old, hovered, from,
                         },
                         Some(path),
                     ) if old == path => Focus::On {
                         path,
                         hovered,
-                        from: None,
+                        from: if keep_entry { from } else { None },
                     },
                     (_, Some(path)) => Focus::On {
                         path,
@@ -344,6 +343,7 @@ impl FocusState {
     #[doc(hidden)] pub group_path: String,
     #[doc(hidden)] pub list_path: String,
     #[doc(hidden)] pub row_key: String,
+    #[doc(hidden)] pub target_path: Option<String>,
     #[doc(hidden)] pub prefer_last: bool,
     #[doc(hidden)] pub ring: bool,
 }
@@ -471,6 +471,7 @@ impl FocusPass {
     Idle,
     Held {
         node: rune_motion::NodeId,
+        path: Option<String>,
         /// Focused inline link index at arm time (`None` for non-link controls).
         link_index: Option<usize>,
         /// Captured `on_pressing_change` callback + `local_only` flag so unmount still delivers `false`.
@@ -491,6 +492,13 @@ impl ArmedSpace {
         match self {
             Self::Idle => None,
             Self::Held { node, .. } => Some(*node),
+        }
+    }
+    #[inline]
+    #[doc(hidden)] pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Idle => None,
+            Self::Held { path, .. } => path.as_deref(),
         }
     }
 
@@ -577,7 +585,7 @@ impl ArmedSpace {
     #[doc(hidden)] pub focus_lost_sent: bool,
     /// `physical_focus_lost` ran a handler that dirtied app state (not `live_only`).
     #[doc(hidden)] pub focus_lost_dirty: bool,
-    #[doc(hidden)] pub focus_cb_dirty: bool,
+    #[doc(hidden)] pub focus_cb_dirty: bool, #[doc(hidden)] pub pending_nav_key: bool,
     /// Tab visits every control; off, only text fields and lists (macOS Full Keyboard
     /// Access off). Native hosts sample the system setting; headless runtimes default on.
     #[doc(hidden)] pub full_keyboard_access: bool,
@@ -605,6 +613,8 @@ impl ArmedSpace {
     #[doc(hidden)] pub in_back_gesture: bool,
     /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
     #[doc(hidden)] pub native_view_focus: crate::native_view::focus::NativeViewFocus,
+    /// Reusable scratch topology buffer for `sync_requested_focus`'s temporary node swap.
+    #[doc(hidden)] pub swap_topo: Vec<crate::runtime::types::SlotTopo>,
 }
 
 impl KeyboardState {
@@ -632,7 +642,7 @@ impl KeyboardState {
             keys_lost: false,
             focus_lost_sent: false,
             focus_lost_dirty: false,
-            focus_cb_dirty: false,
+            focus_cb_dirty: false, pending_nav_key: false,
             full_keyboard_access: true,
             tab_visits_controls: false,
             media_keys: false,
@@ -654,6 +664,7 @@ impl KeyboardState {
             synced_inputs: rune_core::fx::FxHashMap::default(),
             synced_inputs_gen: 0,
             modal_scope: None,
+            swap_topo: Vec::new(),
         }
     }
 

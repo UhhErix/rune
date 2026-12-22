@@ -18,6 +18,16 @@ fn hot_struct_size_budgets() {
     assert!(size_of::<CompactCache>() <= 56, "CompactCache = {}", size_of::<CompactCache>());
     assert!(size_of::<BoxLayout>() <= 32, "BoxLayout = {}", size_of::<BoxLayout>());
     assert_eq!(size_of::<BoxLayout>(), 32);
+    assert!(
+        size_of::<crate::solver::FramePhase>() <= 8,
+        "FramePhase = {}",
+        size_of::<crate::solver::FramePhase>(),
+    );
+    assert!(
+        size_of::<crate::solver::SolveFrame>() <= 96,
+        "SolveFrame = {}",
+        size_of::<crate::solver::SolveFrame>(),
+    );
     assert_eq!(size_of::<GridTrack>(), 12);
     assert_eq!(size_of::<GridPlacement>(), 4);
     assert!(size_of::<GridStyle>() <= 64, "GridStyle = {}", size_of::<GridStyle>());
@@ -727,4 +737,215 @@ fn detailed_grid_info_reuses_allocations_and_clears_stale_fields() {
     let upgraded = store.detailed_grid_info(root).expect("pass 4 grid info");
     assert_eq!(upgraded.columns.explicit_tracks, 2);
     assert_eq!(upgraded.items.len(), 1);
+}
+
+#[test]
+fn hidden_cleared_bit_skips_walk_without_allocating_hidden_stack() {
+    let mut st = LayoutStore::new();
+    let leaf = |inp, _ctx: Option<usize>, s: &LayoutStyle| {
+        crate::compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+    };
+    let mut gc_s = LayoutStyle::rune_base(FlexDirection::Row);
+    gc_s.set_size(Size::new(length(40.0), length(20.0)));
+    let mut panel_s = LayoutStyle::rune_base(FlexDirection::Row);
+    panel_s.set_size(Size::new(length(100.0), length(60.0)));
+    let mut root_s = LayoutStyle::rune_base(FlexDirection::Column);
+    root_s.set_size(Size::new(length(300.0), length(200.0)));
+
+    st.begin_commit();
+    let m = st.begin_children();
+    let (gc, _) = st.sync_node(3, 2, gc_s, None, false, m, false);
+    let m = st.begin_children();
+    st.push_child(gc);
+    let (panel, _) = st.sync_node(2, 1, panel_s.clone(), None, false, m, true);
+    let m = st.begin_children();
+    st.push_child(panel);
+    let (root, _) = st.sync_node(1, 0, root_s, None, false, m, true);
+    st.finish_flatten();
+
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    let mut hidden_s = panel_s;
+    hidden_s.set_hidden(true);
+    st.set_style_and_mark_ancestors(panel, hidden_s.clone(), [root]);
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert!(st.meta[panel.0 as usize].is_hidden_cleared());
+    assert!(!st.meta[gc.0 as usize].is_hidden_cleared());
+
+    // Dropping `hidden_stack` proves the repeat relayout exits in O(1) before pushing `panel`.
+    st.scratch.hidden_stack = Vec::new();
+    st.clear_box_written();
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert_eq!(st.scratch.hidden_stack.capacity(), 0);
+    assert!(!st.has_any_box_written());
+
+    // Solving a descendant directly invalidates the enclosing `HIDDEN_CLEARED_BIT`.
+    st.compute_subtree_layout(gc, Size::MAX_CONTENT, leaf);
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert!(st.box_layout(gc).bit_eq(&BoxLayout::ZERO));
+    assert!(st.meta[panel.0 as usize].is_hidden_cleared());
+
+    // Aborting a partial commit conservatively clears all `HIDDEN_CLEARED_BIT` flags and resets
+    // `hidden_cleared_count` to `0`, including for untouched flagged slots and `PartialSlotUndo`.
+    assert_eq!(st.hidden_cleared_count(), 1);
+    st.begin_partial_commit([root, panel]);
+    st.abort_partial_commit();
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+
+    // Solving a hidden root during `PartialFlattening` does not set the bit; the next normal solve
+    // re-flags it.
+    st.begin_partial_commit([root]);
+    st.compute_layout(panel, Size::MAX_CONTENT, leaf);
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+    st.abort_partial_commit();
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+
+    // Solving a descendant directly during `PartialFlattening` and aborting keeps `panel` cleared
+    // (bit 0) so the next root layout clears `gc` and restores `hidden_cleared_count` to `1`.
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert_eq!(st.hidden_cleared_count(), 1);
+    st.begin_partial_commit([root]);
+    st.compute_subtree_layout(gc, Size::MAX_CONTENT, leaf);
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+    st.abort_partial_commit();
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+    st.clear_slot_cache(root);
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert!(st.box_layout(gc).bit_eq(&BoxLayout::ZERO));
+    assert!(st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 1);
+
+    // Releasing a flagged parked hidden slot during `PartialFlattening` and aborting leaves
+    // `hidden_cleared_count` exact at `0` with no underflow on subsequent clears.
+    let mut parked_s = hidden_s.clone();
+    parked_s.set_hidden(true);
+    let mut root_s2 = LayoutStyle::rune_base(FlexDirection::Column);
+    root_s2.set_size(Size::new(length(300.0), length(200.0)));
+    st.begin_commit();
+    st.reuse_slot(gc, 2);
+    st.reuse_slot(panel, 1);
+    let m = st.begin_children();
+    let (parked_h, _) = st.sync_node(20, 3, parked_s, None, false, m, false);
+    let m = st.begin_children();
+    st.push_child(panel);
+    st.push_child(parked_h);
+    let _ = st.sync_node(1, 0, root_s2.clone(), None, false, m, true);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, leaf);
+    assert_eq!(st.hidden_cleared_count(), 2);
+
+    st.begin_commit();
+    st.reuse_slot(gc, 2);
+    st.reuse_slot(panel, 1);
+    let m = st.begin_children();
+    st.push_child(panel);
+    let _ = st.sync_node(1, 0, root_s2, None, false, m, true);
+    st.stage_park_slots(&[parked_h], |_| true, |_| false);
+    st.finish_flatten();
+    st.commit_staged_park_slots(&[parked_h]);
+    assert!(st.meta[parked_h.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 2);
+
+    st.begin_partial_commit([root]);
+    st.release_parked_slots([(20, parked_h)]);
+    assert_eq!(st.hidden_cleared_count(), 1);
+    st.abort_partial_commit();
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert!(!st.meta[parked_h.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+
+    // Root-level `commit_root_layout` writing non-zero inset also clears `HIDDEN_CLEARED_BIT`.
+    hidden_s.set_padding_all(6.0);
+    st.set_style_and_mark_ancestors(panel, hidden_s, [root]);
+    st.compute_layout(panel, Size::MAX_CONTENT, leaf);
+    assert!(!st.meta[panel.0 as usize].is_hidden_cleared());
+    assert_eq!(st.hidden_cleared_count(), 0);
+}
+#[test]
+fn frame_stacks_unwind_restores_buffers_and_cold_only_partial_abort() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::AtomicBool;
+
+    static PANIC_NOW: AtomicBool = AtomicBool::new(true);
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let mut leaf_s = LayoutStyle::rune_base(FlexDirection::Row);
+    leaf_s.set_size(Size::new(length(40.0), length(20.0)));
+    let m = st.begin_children();
+    let (leaf, _) = st.sync_node(10, 10, leaf_s, Some(1), false, m, false);
+    let mut col_s = LayoutStyle::rune_base(FlexDirection::Column);
+    col_s.set_size(Size::new(length(80.0), length(40.0)));
+    let m = st.begin_children();
+    st.push_child(leaf);
+    let (col, _) = st.sync_node(11, 11, col_s, None, false, m, false);
+    let mut row_s = LayoutStyle::rune_base(FlexDirection::Row);
+    row_s.set_size(Size::new(length(120.0), length(60.0)));
+    let m = st.begin_children();
+    st.push_child(col);
+    let (row, _) = st.sync_node(12, 12, row_s, None, false, m, false);
+    let mut root_s = LayoutStyle::rune_base(FlexDirection::Column);
+    root_s.set_size(Size::new(length(200.0), length(100.0)));
+    root_s.set_padding_all(10.0);
+    let m = st.begin_children();
+    st.push_child(row);
+    let (root, _) = st.sync_node(1, 0, root_s.clone(), None, false, m, false);
+    st.finish_flatten();
+
+    PANIC_NOW.store(true, Ordering::Relaxed);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        st.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+            if ctx == Some(10) && PANIC_NOW.load(Ordering::Relaxed) {
+                panic!("simulated unwind inside nested fast_col/fast_row");
+            }
+            crate::compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+        });
+    }));
+    assert!(res.is_err());
+    // ActiveSolve::drop must restore the FrameStacks allocation and clear all side-stacks.
+    assert!(st.scratch.frames.work.capacity() > 0);
+    assert!(st.scratch.frames.work.is_empty());
+    assert!(st.scratch.frames.fast_col.is_empty());
+    assert!(st.scratch.frames.fast_row.is_empty());
+    assert!(st.scratch.frames.flex.is_empty());
+    assert!(st.scratch.frames.oof.is_empty());
+    assert!(st.scratch.heap_bytes() > 0);
+
+    PANIC_NOW.store(false, Ordering::Relaxed);
+    st.compute_layout(root, Size::MAX_CONTENT, |inp, _ctx, s| {
+        crate::compute_leaf_layout(inp, s, |_, _| Size::ZERO)
+    });
+    assert_eq!((st.box_layout(leaf).w, st.box_layout(leaf).h), (40.0, 20.0));
+    assert!(st.storage_stats().cold_aux_bytes >= st.scratch.heap_bytes());
+
+    // `root` is 200x100 with padding 10 and a 120x60 child -> overflow_rect != size -> ColdOnly.
+    let saved_ov = st.cache_overflow[root.0 as usize];
+    assert_ne!(saved_ov, crate::NO_OVERFLOW);
+    assert_ne!(saved_ov & (1u32 << 31), 0);
+    assert_eq!(st.cache_overflows.entries.len(), 0);
+    let saved_content = st.content_size(root);
+    let saved_live = st.cache_overflows.live_count();
+
+    // Partial-commit mutation followed by abort must restore the ColdOnly handle & payload.
+    st.begin_partial_commit([root]);
+    let mut dirty_s = root_s;
+    dirty_s.set_padding_all(4.0);
+    let m = st.begin_children();
+    st.push_child(row);
+    let _ = st.sync_node(1, 0, dirty_s, None, false, m, false);
+    assert_eq!(st.cache_overflow[root.0 as usize], crate::NO_OVERFLOW);
+    st.abort_partial_commit();
+    assert_eq!(st.cache_overflow[root.0 as usize], saved_ov);
+    assert_eq!(st.cache_overflows.live_count(), saved_live);
+    assert_eq!(st.content_size(root), saved_content);
+
+    st.trim_in_place(true);
+    assert_eq!(st.scratch.heap_bytes(), 0);
 }

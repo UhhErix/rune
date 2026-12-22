@@ -68,6 +68,7 @@ impl IndexStamp {
     #[doc(hidden)] pub next_overrides: HashMap<NodeId, MRect>,
     #[doc(hidden)] pub next_origins: Vec<[f32; 2]>,
     #[doc(hidden)] pub place: crate::runtime::anchor::layout::PlaceScratch,
+    #[doc(hidden)] pub measure: text_layout::MeasureScratch,
     #[doc(hidden)] pub released_text: text_layout::ReleasedTextMap,
     #[doc(hidden)] pub saved_flags: Vec<types::NodeGeomFlags>,
     #[doc(hidden)] pub saved_origins: Vec<[f32; 2]>,
@@ -78,6 +79,7 @@ impl IndexStamp {
     stamp: Option<IndexStamp>,
     prev_valid: bool,
     prev_live_paint_text_gen: u64,
+    prev_cull_gen: u64,
     prev_had_reflow_widths: bool,
     prev_has_zero_inline: bool,
     #[cfg(any(test, feature = "test-helpers"))]
@@ -100,7 +102,7 @@ impl LiveSizeScratch {
     #[inline]
     fn clear_transient(&mut self) {
         self.trailing_sizes.clear(); self.rows.clear(); self.resolved.clear();
-        self.next_overrides.clear(); self.next_origins.clear(); self.place.clear(); self.released_text.clear(); self.saved_flags.clear(); self.saved_origins.clear();
+        self.next_overrides.clear(); self.next_origins.clear(); self.place.clear(); self.measure.clear(); self.released_text.clear(); self.saved_flags.clear(); self.saved_origins.clear();
     }
 
     /// Clears all cached and per-pass contents while keeping allocated capacity warm.
@@ -110,13 +112,13 @@ impl LiveSizeScratch {
         self.scroll_nodes.clear(); self.trailing_nodes.clear();
         self.clear_transient();
         (self.has_trailing, self.has_auto_line_widgets, self.has_fit_above, self.has_inline) = (false, false, false, false);
-        (self.stamp, self.prev_valid, self.prev_has_zero_inline) = (None, false, false);
+        (self.stamp, self.prev_valid, self.prev_has_zero_inline, self.prev_cull_gen) = (None, false, false, 0);
     }
 
     /// Finishes an in-place `live_size` pass, clearing per-pass scratch while optionally keeping
     /// stamped static indices (and incrementally updated `prev` bounds) warm for the next tick.
     #[inline]
-    #[doc(hidden)] pub fn end_pass(&mut self, keep_indices: bool, keep_prev: bool, live_paint_text_gen: u64, had_reflow_widths: bool, has_zero_inline: bool) {
+    #[doc(hidden)] pub fn end_pass(&mut self, keep_indices: bool, keep_prev: bool, live_paint_text_gen: u64, had_reflow_widths: bool, has_zero_inline: bool, cull_gen: u64) {
         if !keep_indices { self.clear(); return; }
         self.clear_transient();
         if keep_prev {
@@ -124,9 +126,10 @@ impl LiveSizeScratch {
             self.prev_live_paint_text_gen = live_paint_text_gen;
             self.prev_had_reflow_widths = had_reflow_widths;
             self.prev_has_zero_inline = has_zero_inline;
+            self.prev_cull_gen = cull_gen;
         } else {
             self.prev.clear();
-            (self.prev_valid, self.prev_has_zero_inline) = (false, false);
+            (self.prev_valid, self.prev_has_zero_inline, self.prev_cull_gen) = (false, false, 0);
         }
     }
 
@@ -158,8 +161,9 @@ impl LiveSizeScratch {
 
     /// Prepares `prev` bounds and static structural indices for `nodes` (`subroot = 0`), reusing
     /// cached index lists when `(commit_gen, nodes_gen)` and slice identity match, and skipping
-    /// the `prev` scan when `allow_prev_reuse` holds and no inline text layout mutated between
-    /// passes. Returns `true` when `prev` was reused without rescanning.
+    /// the `prev` scan when `allow_prev_reuse` holds, `cull_gen` matches the previous pass's
+    /// `EagerScrollCullState::mutation_gen`, and no inline text layout mutated between passes.
+    /// Returns `true` when `prev` was reused without rescanning.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn prepare(
         &mut self,
@@ -170,6 +174,7 @@ impl LiveSizeScratch {
         allow_prev_reuse: bool,
         live_paint_text_gen: u64,
         has_reflow_widths: bool,
+        cull_gen: u64,
     ) -> bool {
         if !self.collect_indices() {
             self.snapshot_inner(nodes, geom, commit_gen, nodes_gen, false);
@@ -185,6 +190,7 @@ impl LiveSizeScratch {
             let prev_reused = self.prev_valid
                 && self.prev.len() == nodes.len()
                 && allow_prev_reuse
+                && self.prev_cull_gen == cull_gen
                 && (!self.has_inline
                     || (self.prev_live_paint_text_gen == live_paint_text_gen
                         && !self.prev_had_reflow_widths
@@ -351,13 +357,14 @@ impl LiveSizeScratch {
             .saturating_add(self.next_overrides.capacity().saturating_mul(size_of::<(NodeId, MRect)>().saturating_add(1)))
             .saturating_add(self.released_text.capacity().saturating_mul(size_of::<(usize, text_layout::ReleasedText)>().saturating_add(1)))
             .saturating_add(self.place.retained_bytes())
+            .saturating_add(self.measure.retained_bytes())
     }
 
     /// Clears and shrinks scratch buffers to bounded floors during rest and periodic trim.
     #[doc(hidden)] pub fn rest(&mut self) {
         use crate::runtime::rest::{shrink_clear, shrink_map};
         (self.has_trailing, self.has_auto_line_widgets, self.has_fit_above, self.has_inline) = (false, false, false, false);
-        (self.stamp, self.prev_valid, self.prev_has_zero_inline) = (None, false, false);
+        (self.stamp, self.prev_valid, self.prev_has_zero_inline, self.prev_cull_gen) = (None, false, false, 0);
         shrink_clear(&mut self.prev, 64); shrink_clear(&mut self.text_nodes, 64);
         shrink_clear(&mut self.aspect_fit_nodes, 16); shrink_clear(&mut self.scroll_nodes, 16);
         shrink_clear(&mut self.trailing_nodes, 16); shrink_clear(&mut self.trailing_sizes, 16);
@@ -367,6 +374,7 @@ impl LiveSizeScratch {
         shrink_clear(&mut self.saved_origins, 64);
         self.next_overrides.clear(); shrink_map(&mut self.next_overrides, 16);
         self.place.rest();
+        self.measure.rest();
         self.released_text.clear();
         if self.released_text.capacity() > 64 { self.released_text.shrink_to(64); }
     }
@@ -580,15 +588,17 @@ fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(us
     tables: &types::NodeTables,
     overrides: &HashMap<NodeId, MRect>,
     range: std::ops::Range<usize>,
+    text_nodes: Option<&[usize]>,
     text: &mut TextSystem,
     scale: f32,
     trailing_sizes: &[(usize, [f32; 2])],
     released: &mut text_layout::ReleasedTextMap,
+    measure: &mut text_layout::MeasureScratch,
     reuse_text: bool,
 ) {
     if reuse_text {
-        text_layout::compute_layout_with_trailing_live(
-            taffy, root, room, subtree, nodes, tables, overrides, range, text, scale, trailing_sizes, released,
+        text_layout::compute_layout_with_trailing_live_scratch(
+            taffy, root, room, subtree, nodes, tables, overrides, range, text_nodes, text, scale, trailing_sizes, released, measure,
         );
     } else if subtree {
         text_layout::compute_subtree_layout_with_trailing(

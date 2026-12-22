@@ -99,6 +99,9 @@ pub(crate) mod selection;
 mod selection_jni;
 #[cfg(test)]
 mod selection_tests;
+pub(crate) mod share;
+#[cfg(test)]
+mod share_tests;
 #[cfg(target_os = "android")]
 mod spell_jni;
 pub(crate) mod stack;
@@ -149,7 +152,6 @@ pub(crate) fn ensure_target_host_hooks() {
             clear: bridge::clipboard_clear,
         },
     );
-    #[cfg(feature = "desktop-shell")]
     crate::credentials::android::register_hooks(crate::credentials::android::AndroidCredHooks {
         get: credentials_jni::get,
         set: credentials_jni::set,

@@ -99,6 +99,8 @@ pub mod vulkan;
 pub use crate::vulkan::vk_ffi as vk;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub mod webgpu;
+#[cfg(test)]
+mod spv_stage_tests;
 pub mod wgsl_hooks;
 #[cfg(all(test, feature = "wgsl-compiler"))]
 mod wgsl_hooks_tests;
@@ -586,6 +588,21 @@ pub fn with_layer<R>(surface: &crate::Surface<'_>, f: impl FnOnce(&AnyObject) ->
     #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
     {
         Some(f(surface.layer()))
+    }
+    #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))))]
+    {
+        None
+    }
+}
+
+/// Runs `f` on the `CAMetalDrawable` backing `texture` (conforming to `MTLDrawable`), or `None`
+/// on non-Metal surfaces or after the drawable has been consumed.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))), allow(unused_variables))]
+pub fn with_drawable<R>(texture: &crate::SurfaceTexture, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
+    {
+        texture.drawable().map(f)
     }
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop"))))]
     {

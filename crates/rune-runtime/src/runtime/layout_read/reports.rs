@@ -181,16 +181,18 @@ fn capture_all_scrolls(scrolls: &HashMap<NodeId, ScrollState>, out: &mut Vec<(No
 
 impl RuntimeCore {
     /// Queues `on_layout` and `on_screen_layout` for elements whose laid-out rect changed (or
-    /// that were just laid out).
+    /// that were just laid out); true when it queued any, so the host draws a delivery frame.
     #[inline]
-    #[doc(hidden)] pub fn report_layout(&mut self) {
+    #[doc(hidden)] pub fn report_layout(&mut self) -> bool {
         let lists = self.node_lists();
         let has_layout = !lists.on_layout.is_empty() || !self.commit.layout_fired_empty(false);
         let has_screen = !lists.on_screen_layout.is_empty() || !self.commit.layout_fired_empty(true);
-        if !has_layout && !has_screen { return; }
+        if !has_layout && !has_screen { return false; }
         let quiet = !self.layout_feedback_open();
-        if has_layout { self.report_rects(quiet, false); }
-        if has_screen { self.report_rects(quiet, true); }
+        let mut queued = false;
+        if has_layout { queued |= self.report_rects(quiet, false); }
+        if has_screen { queued |= self.report_rects(quiet, true); }
+        queued
     }
 
     /// The host's window content moved to `origin`, its top-left in global screen points.
@@ -218,7 +220,7 @@ impl RuntimeCore {
         queued: &mut bool,
     ) -> (Option<([f32; 4], [f32; 4], u32)>, bool) {
         if self.subtree_exiting(i) { return (None, false); }
-        let Some(&drawn) = self.paint.drawn.get(i) else { return (None, false) };
+        let Some(drawn) = self.paint.drawn.get(i).map(|&d| self.spatial_offset_xywh(i, d)) else { return (None, false) };
         if self.rect_springing_memo(i, spring_memo, spring_touched) { return (old, true); }
         let laid = self.tree.static_layout(self.geom(), i);
         let rect_moved = moved(old.map(|o| o.0), Some(drawn));
@@ -280,7 +282,7 @@ impl RuntimeCore {
                     && gate.entries.iter().all(|e| !e.springing)
                     && *cached_sig.get_or_insert_with(|| observer_nodes_sig(&observers.on_drawn_layout, &self.tree.nodes, self.geom(), true)) == gate.observer_sig
                     && observers.on_drawn_layout.iter().zip(&gate.entries)
-                        .all(|(&i, e)| self.paint.drawn.get(i).map(|r| r.map(f32::to_bits)) == e.rect);
+                        .all(|(&i, e)| self.paint.drawn.get(i).map(|&r| self.spatial_offset_xywh(i, r).map(f32::to_bits)) == e.rect);
                 if skip_hit {
                     let gate = &mut self.tree.report_gates.drawn;
                     gate.commit_gen = commit_gen;
@@ -294,7 +296,7 @@ impl RuntimeCore {
         };
         if base_ok && exact_tree {
             let any_dirty = observers.on_drawn_layout.iter().zip(&self.tree.report_gates.drawn.entries)
-                .any(|(&i, e)| e.springing || self.paint.drawn.get(i).map(|r| r.map(f32::to_bits)) != e.rect);
+                .any(|(&i, e)| e.springing || self.paint.drawn.get(i).map(|&r| self.spatial_offset_xywh(i, r).map(f32::to_bits)) != e.rect);
             if !any_dirty { return false; }
             #[cfg(any(test, feature = "test-helpers"))]
             { self.tree.report_gates.drawn_passes += 1; }
@@ -304,7 +306,7 @@ impl RuntimeCore {
                 std::mem::take(&mut self.tree.report_gates.drawn.spring_touched);
             let mut queued = false;
             for (k, &i) in observers.on_drawn_layout.iter().enumerate() {
-                let cur_rect = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
+                let cur_rect = self.paint.drawn.get(i).map(|&r| self.spatial_offset_xywh(i, r).map(f32::to_bits));
                 if !entries[k].springing && cur_rect == entries[k].rect {
                     continue;
                 }
@@ -337,7 +339,7 @@ impl RuntimeCore {
         let mut queued = false;
         let (last, mut fired) = self.commit.take_drawn_fired();
         for &i in &observers.on_drawn_layout {
-            let cur_rect = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
+            let cur_rect = self.paint.drawn.get(i).map(|&r| self.spatial_offset_xywh(i, r).map(f32::to_bits));
             let id = self.tree.node(i).id;
             let old = last.get(&id).copied();
             let (next, springing) = self.eval_drawn_observer(i, scale, quiet, old, &mut spring_memo, &mut spring_touched, &mut queued);
@@ -390,7 +392,7 @@ impl RuntimeCore {
             let Some(live) = h.drawn_rect.as_ref() else {
                 continue;
             };
-            if let Some(&drawn) = self.paint.drawn.get(i)
+            if let Some(drawn) = self.paint.drawn.get(i).map(|&d| self.spatial_offset_xywh(i, d))
                 && !self.subtree_exiting(i)
             {
                 // A read-only measurement has no follower to repaint. An
@@ -402,8 +404,8 @@ impl RuntimeCore {
                 }
             }
         }
-        self.sync_captured_drawn_rects_latest();
         for &i in &lists.reveal_caret {
+            self.ensure_text_layouts_in_subtree(i);
             let Some(rect) = self.reveal_caret_of_node(i) else {
                 continue;
             };

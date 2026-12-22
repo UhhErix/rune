@@ -33,7 +33,7 @@ pub use diagram::{
 pub use fill::Census;
 #[doc(hidden)] pub use fill::fill_mask;
 #[doc(hidden)]
-pub use fill::{RowGroupsScratch, fill_shared, share_rows, share_rows_into};
+pub use fill::{RowGroupsScratch, fill_shared, fill_shared_arena, share_rows, share_rows_into};
 #[doc(hidden)]
 pub use lanes::{F4, F8, Lanes, Portable};
 #[doc(hidden)] pub use store::{Found, Glyph, Key};
@@ -351,7 +351,7 @@ pub fn extract_commands_into(
     glyph_scratch: &mut GlyphScratch,
 ) -> Option<f64> {
     commands.clear();
-    match hinting {
+    glyph_scratch.with_font_id(id, index, |glyph_scratch| match hinting {
         Hinting::None => {
             location.clear();
             location.extend(coords.iter().map(|&c| F2Dot14::from_raw(c)));
@@ -375,7 +375,7 @@ pub fn extract_commands_into(
             hinted_into(font, id, index, coords, glyph, ppem, HintKind::Mono, commands, location, glyph_scratch)?;
             Some(upem as f64 / ppem as f64)
         }
-    }
+    })
 }
 
 /// How many hinting instances a thread keeps: a screen's text is a few faces at a few sizes.

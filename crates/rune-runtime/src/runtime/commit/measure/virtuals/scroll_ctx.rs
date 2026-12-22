@@ -1,7 +1,10 @@
 //! Scroll-viewport context propagation, offscreen focused-input harvesting, and memo-subtree
 //! `virtual_rows` discovery during measurement.
 use super::*;
-use crate::runtime::virtual_list::enclosing_growth::{EnclosingGrowth, GrowthLink, OwnedGrowthLink};
+use crate::el::RowBottom;
+use crate::runtime::virtual_list::enclosing_growth::{
+    EnclosingGrowth, GrowthLink, GrowthRowLink, OwnedGrowthLink, RideBottomLink,
+};
 
 /// Collects a culled row's fields into `inputs` for the commit to apply.
 ///
@@ -13,6 +16,47 @@ use crate::runtime::virtual_list::enclosing_growth::{EnclosingGrowth, GrowthLink
 /// clears the request here, so the row a later remount builds reads `focused = false`.
 #[doc(hidden)] pub fn collect_virtual_inputs(el: &El, parent: &str, index: usize, inert: bool, in_secure: bool, inputs: &mut HashMap<String, Box<InputSpec>>) {
     collect_virtual_inputs_in(el, parent, index, inert, false, false, in_secure, inputs);
+}
+
+/// Collects a culled row's focused non-input control into `out` for the commit to apply.
+#[doc(hidden)] pub fn collect_virtual_focus(
+    el: &El,
+    row_key: &crate::el::virtual_list::RowKey,
+    ctx: &crate::runtime::input::focus::virtual_focus::CollectVirtualFocusCtx<'_>,
+    out: &mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
+) {
+    if out.is_none()
+        && let Some(vf) = crate::runtime::input::focus::virtual_focus::collect_virtual_focus(el, row_key, ctx)
+    {
+        *out = Some(Box::new(vf));
+    }
+}
+
+#[inline]
+fn cold_blocks_fixed_height(c: &crate::el::ElCold) -> bool {
+    c.memo.is_some() || c.input.is_some() || c.rare.get().is_some_and(|r| {
+        r.above.is_some() || r.portal.is_some() || r.span_y_of.is_some() || r.aspect_fit != 0.0
+            || r.ride_bottom.is_some() || r.growth.is_some() || r.sticky.is_some() || !r.live.is_empty()
+            || r.virtual_rows.is_some() || r.virtual_items.is_some() || r.on_path.is_some() || r.matched.is_some()
+    })
+}
+
+#[inline]
+#[doc(hidden)] pub fn fixed_uniform_cell_height(row: &El) -> Option<f32> {
+    use rune_layout::prelude::{BoxSizing, CompactLength, Display};
+    let len = |r: CompactLength| (r.tag() == CompactLength::LENGTH_TAG).then(|| r.value()).filter(|&v| v >= 0.0 && !v.is_sign_negative() && v.is_finite());
+    if row.text.is_some() || row.vis.cold.get().is_some_and(|v| v.border_layout) || row.cold.get().is_some_and(cold_blocks_fixed_height) { return None; }
+    let s = &row.style;
+    if s.display() == Display::None || s.position().is_out_of_flow() || s.box_sizing() != BoxSizing::BorderBox
+        || s.aspect_ratio().is_some() || s.is_replaced() || s.is_compressible_replaced()
+        || !s.min_size().height.is_auto() || !s.max_size().height.is_auto()
+    { return None; }
+    let m = s.margin();
+    if len(m.top.into_raw()) != Some(0.0) || len(m.bottom.into_raw()) != Some(0.0) { return None; }
+    let h = len(s.size().height.into_raw())?;
+    let (p, b) = (s.padding(), s.border());
+    let pb_h = len(p.top.into_raw())? + len(b.top.into_raw())? + len(p.bottom.into_raw())? + len(b.bottom.into_raw())?;
+    (h >= pb_h).then_some(h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,6 +161,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub rtl: bool,
     #[doc(hidden)] pub enclosing_growth: EnclosingGrowth<'a>,
     #[doc(hidden)] pub pending_growth_stack: Option<&'a str>,
+    #[doc(hidden)] pub has_ride_stop: bool,
 }
 
 /// Axis-independent scroll-viewport context propagated through `window_tree` and
@@ -145,7 +190,7 @@ impl<'a> ScrollCtx<'a> {
             nested: false, sole_child: true, no_anchor: e.no_anchor, anchor: e.viewport_anchor(), anchor_off_top: e.anchor_off_top(),
             resize_proportion: e.resize_proportion, overscroll_x: e.overscroll_x,
             overscroll_y: e.overscroll_y, rtl: flow == crate::el::Flow::Rtl,
-            enclosing_growth: EnclosingGrowth::Empty, pending_growth_stack: None,
+            enclosing_growth: EnclosingGrowth::Empty, pending_growth_stack: None, has_ride_stop: false,
         }
     }
 }
@@ -175,20 +220,32 @@ impl<'a> AxisScrollCtx<'a> {
     where
         'a: 'b,
     {
-        if el.cold.above.is_some()
-            || el.style.display() == Display::None
-            || el.style.position() == Position::Absolute
-        {
+        if el.cold.above.is_some() || el.style.display() == Display::None {
             return None;
         }
         let sc = self.y?;
-        let stack_path = sc.pending_growth_stack?;
-        Some(GrowthLink {
-            stack_path,
-            row_path: path,
-            virtual_mount: el.flags.has(ElFlags::VIRTUAL_MOUNT),
-            prev: sc.enclosing_growth,
-        })
+        let ride_bottom = el.cold.rare_get().and_then(|r| r.ride_bottom);
+        let row = if el.style.position() != Position::Absolute {
+            sc.pending_growth_stack.map(|stack_path| GrowthRowLink {
+                stack_path,
+                row_path: path,
+                virtual_mount: el.flags.has(ElFlags::VIRTUAL_MOUNT),
+                is_ride_stop: el.cold.growth.is_none() && ride_bottom != Some(RowBottom::Stretch),
+            })
+        } else {
+            None
+        };
+        let ride = if sc.has_ride_stop
+            && let Some(RowBottom::Move { min_top_bits }) = ride_bottom
+        {
+            Some(RideBottomLink { path, min_top_bits })
+        } else {
+            None
+        };
+        if row.is_none() && ride.is_none() {
+            return None;
+        }
+        Some(GrowthLink { row, ride, prev: sc.enclosing_growth })
     }
 
     #[inline]
@@ -206,12 +263,14 @@ impl<'a> AxisScrollCtx<'a> {
                 ScrollCtx {
                     enclosing_growth: EnclosingGrowth::Empty,
                     pending_growth_stack: None,
+                    has_ride_stop: false,
                     ..sc
                 }
             } else if let Some(link) = link {
                 ScrollCtx {
                     enclosing_growth: EnclosingGrowth::Linked(link),
                     pending_growth_stack: None,
+                    has_ride_stop: sc.has_ride_stop || link.row.is_some_and(|r| r.is_ride_stop),
                     ..sc
                 }
             } else {
@@ -270,7 +329,7 @@ impl<'a> AxisScrollCtx<'a> {
                 bound_w: viewport.0, bound: viewport.1, exact_w: None, exact_h: None,
                 nested: false, sole_child: false, no_anchor: true, anchor: false, anchor_off_top: false, resize_proportion: false,
                 overscroll_x: crate::el::OverscrollBehavior::Auto, overscroll_y: crate::el::OverscrollBehavior::Auto, rtl: false,
-                enclosing_growth: EnclosingGrowth::Empty, pending_growth_stack: None,
+                enclosing_growth: EnclosingGrowth::Empty, pending_growth_stack: None, has_ride_stop: false,
             },
         )
     }
@@ -291,17 +350,19 @@ impl<'a> AxisScrollCtx<'a> {
             );
         let sole_idx = scroll_allows_sole.then(|| sole_in_flow_child_index(kids)).flatten();
         let next_instant = self.el_instant(el);
-        let el_is_growth_stack = el.cold.growth.is_some()
-            && !next_instant
-            && !(is_virtual
-                && (el.cold.virtual_grid.is_some_and(|g| g.is_active())
-                    || crate::el::virtual_list::resolve_horizontal(el, self.effective_axes())));
+        let is_non_growth_virtual = is_virtual
+            && (el.cold.virtual_grid.is_some_and(|g| g.is_active())
+                || crate::el::virtual_list::resolve_horizontal(el, self.effective_axes()));
+        let el_is_growth_stack = el.cold.growth.is_some() && !next_instant && !is_non_growth_virtual;
         let pending_growth = el_is_growth_stack.then_some(path);
+        let blocks_ride_stop = el.cold.scroll.is_some()
+            || (el.cold.growth.is_some() && next_instant && !is_non_growth_virtual);
         let inherit_y = |sc: ScrollCtx<'a>| ScrollCtx {
             nested: sc.nested || is_virtual,
             sole_child: false,
             rtl: sc.rtl || flow == crate::el::Flow::Rtl,
             pending_growth_stack: pending_growth,
+            has_ride_stop: sc.has_ride_stop && !blocks_ride_stop,
             ..sc
         };
         let inherit_x = |sc: ScrollCtx<'a>| ScrollCtx {
@@ -309,6 +370,7 @@ impl<'a> AxisScrollCtx<'a> {
             sole_child: false,
             rtl: sc.rtl || flow == crate::el::Flow::Rtl,
             pending_growth_stack: None,
+            has_ride_stop: false,
             ..sc
         };
         let next_whole_rows = (self.in_whole_rows && el.cold.above.is_none() && el.cold.scroll.is_none())
@@ -364,7 +426,7 @@ fn sole_in_flow_child_index(children: &[El]) -> Option<usize> {
     path: String, sticky: bool, axes: crate::el::ScrollAxes, bound_w: f32, bound: f32,
     exact_w: Option<f32>, exact_h: Option<f32>, nested: bool, sole_child: bool, no_anchor: bool, anchor: bool, anchor_off_top: bool, resize_proportion: bool,
     overscroll_x: crate::el::OverscrollBehavior, overscroll_y: crate::el::OverscrollBehavior, rtl: bool,
-    enclosing_growth: Vec<OwnedGrowthLink>, pending_growth_stack: Option<String>,
+    enclosing_growth: Vec<OwnedGrowthLink>, pending_growth_stack: Option<String>, has_ride_stop: bool,
 }
 
 impl OwnedScrollCtx {
@@ -376,6 +438,7 @@ impl OwnedScrollCtx {
             overscroll_x: c.overscroll_x, overscroll_y: c.overscroll_y, rtl: c.rtl,
             enclosing_growth: c.enclosing_growth.to_owned_vec(),
             pending_growth_stack: c.pending_growth_stack.map(str::to_owned),
+            has_ride_stop: c.has_ride_stop,
         }
     }
     #[doc(hidden)] pub fn as_ref(&self) -> ScrollCtx<'_> {
@@ -390,6 +453,7 @@ impl OwnedScrollCtx {
                 EnclosingGrowth::Slice(&self.enclosing_growth)
             },
             pending_growth_stack: self.pending_growth_stack.as_deref(),
+            has_ride_stop: self.has_ride_stop,
         }
     }
 }

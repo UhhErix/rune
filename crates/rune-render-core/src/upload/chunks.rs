@@ -16,9 +16,13 @@ use std::ops::Range;
 use rune_core::fx::FxHashMap;
 use rune_staging::GrowBuffer;
 
-use crate::{BatchBind, Instance, RunKind};
+use crate::{BatchBind, Instance, Kind, NO_CLIP, RunKind};
 
+pub(crate) mod compact;
+mod layout;
 mod prepare;
+
+use compact::{ChunkCompactArena, ChunkCompactSlot, RangePool};
 
 /// Minimum per-chunk slice capacity in instances (`16 × 128 B = 2 KiB`).
 pub const MIN_CHUNK_CAP: u32 = 16;
@@ -38,6 +42,251 @@ pub const BUDGET_EVICT_FRAMES: u64 = 4;
 pub const COMPACT_MIN_CAP: u32 = 8_192;
 /// Soft `total_cap` budget (`65,536 × 128 B = 8 MiB`) that tightens stale-chunk eviction.
 pub const EVICT_BUDGET_CAP: u32 = 65_536;
+/// Instances grouped into one cached content-local bounding box inside [`ChunkSlot::block_bounds`]
+/// (`64 × 128 B = 8 KiB` of GPU instance data per `LocalBounds` entry).
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+pub(crate) const CHUNK_BOUNDS_BLOCK: usize = 64;
+/// IEEE-754 `f32` exponent limit matching WGSL `clip_finite`, `quad_finite`, and `sp_off_finite`
+/// (`(bits & 0x7F80_0000) < 0x7100_0000`, i.e. finite and `|v| < 2^99`).
+pub(crate) const SHADER_FINITE_EXP_LIMIT: u32 = 0x7100_0000;
+/// Maximum content-local coordinate/extent magnitude (`2^22 = 4,194,304 px`, where `f32` ULP
+/// reaches `0.5 px`). Larger inputs can collapse to zero extent in `f32` `Instance::quad_bounds`
+/// while `rect_fast.wgsl` translates by `SpatialNode::offset` first and recovers a non-empty quad,
+/// so they fail closed to [`LocalBounds::Unbounded`].
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+pub(crate) const MAX_SAFE_LOCAL_COORD: f32 = 4_194_304.0;
+/// Clip-edge magnitude at or above which `rect_fast.wgsl` leaves `Instance::clip` unshifted by
+/// `SpatialNode::offset`, matching [`NO_CLIP`] (`±1e6`).
+const INSTANCE_OPEN_CLIP_EDGE: f32 = 1.0e6;
+
+/// Returns `true` when `v` is finite with `|v| < 2^99`, matching the vertex shaders' bit check.
+#[inline]
+pub(crate) const fn shader_f32_finite(v: f32) -> bool {
+    (v.to_bits() & 0x7F80_0000) < SHADER_FINITE_EXP_LIMIT
+}
+
+#[inline]
+fn rect_shader_finite(r: [f32; 4]) -> bool {
+    r.iter().all(|&v| shader_f32_finite(v))
+}
+
+#[inline]
+fn rect_within_safe_local(r: [f32; 4]) -> bool {
+    r.iter()
+        .all(|&v| v.is_finite() && v.abs() <= MAX_SAFE_LOCAL_COORD)
+}
+
+/// Cached content-local bounding box for a chunk or [`CHUNK_BOUNDS_BLOCK`]-instance sub-block.
+///
+/// Coordinates are `[x0, y0, x1, y1]` in content-local pixels (before applying
+/// [`crate::SpatialNode`]) and satisfy [`shader_f32_finite`] with `x0 < x1 && y0 < y1` when
+/// [`Self::Bounded`]. Unpopulated slots, mixed `spatial_id`s, unknown or ineligible [`Kind`]s,
+/// negative-extent rotated glyphs, and non-finite or `>= 2^99` coordinates collapse to
+/// [`Self::Unbounded`] so draw-time culling fails closed.
+#[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum LocalBounds {
+    /// No instance in the range can rasterize any pixel.
+    Empty,
+    /// Every instance in the range shares `spatial_id` and every rasterizable instance lies within
+    /// `rect` (`[x0, y0, x1, y1]`).
+    Bounded { spatial_id: u16, rect: [f32; 4] },
+    /// Cannot prove a tight single-`SpatialNode` bound; draw-time culling must not skip it.
+    #[default]
+    Unbounded,
+}
+
+#[derive(Clone, Copy)]
+enum InstBounds {
+    Empty,
+    Rect([f32; 4]),
+    Unbounded,
+}
+
+#[inline]
+fn compute_instance_bounds(inst: &Instance) -> InstBounds {
+    let Some(kind) = inst.kind() else {
+        return InstBounds::Unbounded;
+    };
+    match kind {
+        Kind::Rect
+        | Kind::Shadow
+        | Kind::Glyph
+        | Kind::Inset
+        | Kind::Gradient
+        | Kind::Segment
+        | Kind::Triangle
+        | Kind::Image
+        | Kind::Dashed
+        | Kind::Radial => {}
+        Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur => {
+            return InstBounds::Unbounded;
+        }
+    }
+    if !rect_within_safe_local(inst.rect) || !rect_shader_finite(inst.clip) {
+        return InstBounds::Unbounded;
+    }
+    let rotated_glyph = kind == Kind::Glyph && inst.params[0] != 0.0;
+    if rotated_glyph
+        && (!shader_f32_finite(inst.params[0]) || inst.rect[2] < 0.0 || inst.rect[3] < 0.0)
+    {
+        return InstBounds::Unbounded;
+    }
+    let Some([mut x0, mut y0, mut x1, mut y1]) = inst.quad_bounds() else {
+        return InstBounds::Unbounded;
+    };
+    if !rect_within_safe_local([x0, y0, x1, y1]) {
+        return InstBounds::Unbounded;
+    }
+    if x1 <= x0 || y1 <= y0 {
+        // `rect_fast.wgsl` translates by `SpatialNode::offset` before forming `lo + size`, so a
+        // `Kind::Rect` whose `f32` sum collapsed in local space (or via a band clamp) can recover
+        // a non-empty quad after translation. Fail closed unless the `f64` extent is non-positive.
+        if kind == Kind::Rect {
+            if inst.uv[2] < 0.0 || !inst.params[2].is_finite() {
+                return InstBounds::Unbounded;
+            }
+            let grow = 1.0 + f64::from(inst.params[2]) * 2.0;
+            if f64::from(inst.rect[2]) + 2.0 * grow > 0.0
+                && f64::from(inst.rect[3]) + 2.0 * grow > 0.0
+            {
+                return InstBounds::Unbounded;
+            }
+        }
+        return InstBounds::Empty;
+    }
+    if rotated_glyph {
+        // Match `Instance::pixel_bounds`'s 1 px CPU/GPU trig rounding margin.
+        x0 -= 1.0;
+        y0 -= 1.0;
+        x1 += 1.0;
+        y1 += 1.0;
+        if !rect_within_safe_local([x0, y0, x1, y1]) {
+            return InstBounds::Unbounded;
+        }
+    }
+    let c = inst.clip;
+    if c != NO_CLIP {
+        let x0_local = c[0].abs() < INSTANCE_OPEN_CLIP_EDGE;
+        let y0_local = c[1].abs() < INSTANCE_OPEN_CLIP_EDGE;
+        let x1_local = c[2].abs() < INSTANCE_OPEN_CLIP_EDGE;
+        let y1_local = c[3].abs() < INSTANCE_OPEN_CLIP_EDGE;
+        if (x0_local && x1_local && c[2] <= c[0]) || (y0_local && y1_local && c[3] <= c[1]) {
+            return InstBounds::Empty;
+        }
+        if x0_local {
+            x0 = x0.max(c[0] - 1.0);
+        }
+        if y0_local {
+            y0 = y0.max(c[1] - 1.0);
+        }
+        if x1_local {
+            x1 = x1.min(c[2] + 1.0);
+        }
+        if y1_local {
+            y1 = y1.min(c[3] + 1.0);
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return InstBounds::Empty;
+        }
+    }
+    InstBounds::Rect([x0, y0, x1, y1])
+}
+
+#[inline]
+fn union_rect(acc: Option<[f32; 4]>, r: [f32; 4]) -> [f32; 4] {
+    match acc {
+        Some(a) => [
+            a[0].min(r[0]),
+            a[1].min(r[1]),
+            a[2].max(r[2]),
+            a[3].max(r[3]),
+        ],
+        None => r,
+    }
+}
+
+fn compute_block_bounds(block: &[Instance]) -> LocalBounds {
+    let Some(first) = block.first() else {
+        return LocalBounds::Empty;
+    };
+    let sid = first.spatial_id();
+    let mut acc = None;
+    for inst in block {
+        if inst.spatial_id() != sid {
+            return LocalBounds::Unbounded;
+        }
+        match compute_instance_bounds(inst) {
+            InstBounds::Unbounded => return LocalBounds::Unbounded,
+            InstBounds::Empty => {}
+            InstBounds::Rect(r) => acc = Some(union_rect(acc, r)),
+        }
+    }
+    match acc {
+        Some(rect) => LocalBounds::Bounded {
+            spatial_id: sid,
+            rect,
+        },
+        None => LocalBounds::Empty,
+    }
+}
+
+/// Computes the summary [`LocalBounds`] for `instances` and, when `instances.len()` exceeds
+/// [`CHUNK_BOUNDS_BLOCK`], populates `block_bounds` with one entry per 64-instance sub-block
+/// (leaving `block_bounds` empty with zero allocation for smaller chunks).
+pub(crate) fn compute_chunk_bounds(
+    instances: &[Instance],
+    block_bounds: &mut Vec<LocalBounds>,
+) -> LocalBounds {
+    block_bounds.clear();
+    let Some(first) = instances.first() else {
+        if block_bounds.capacity() > 0 {
+            block_bounds.shrink_to_fit();
+        }
+        return LocalBounds::Empty;
+    };
+    if instances.len() <= CHUNK_BOUNDS_BLOCK {
+        if block_bounds.capacity() > 0 {
+            block_bounds.shrink_to_fit();
+        }
+        return compute_block_bounds(instances);
+    }
+    let first_sid = first.spatial_id();
+    let mut uniform_sid = true;
+    let mut any_unbounded = false;
+    let mut acc = None;
+    block_bounds.reserve(instances.len().div_ceil(CHUNK_BOUNDS_BLOCK));
+    for block in instances.chunks(CHUNK_BOUNDS_BLOCK) {
+        if block[0].spatial_id() != first_sid {
+            uniform_sid = false;
+        }
+        let bb = compute_block_bounds(block);
+        block_bounds.push(bb);
+        match bb {
+            LocalBounds::Empty => {}
+            LocalBounds::Bounded { spatial_id, rect } => {
+                if spatial_id != first_sid {
+                    uniform_sid = false;
+                }
+                acc = Some(union_rect(acc, rect));
+            }
+            LocalBounds::Unbounded => any_unbounded = true,
+        }
+    }
+    if any_unbounded {
+        return LocalBounds::Unbounded;
+    }
+    let Some(rect) = acc else {
+        return LocalBounds::Empty;
+    };
+    if !uniform_sid {
+        return LocalBounds::Unbounded;
+    }
+    LocalBounds::Bounded {
+        spatial_id: first_sid,
+        rect,
+    }
+}
 
 /// Borrowed input slice for one content-local draw chunk submitted to
 /// [`crate::Renderer::prepare_chunks`].
@@ -62,6 +311,59 @@ pub struct ChunkSlot {
     pub(crate) epoch: u64,
     pub(crate) kinds: Vec<RunKind>,
     pub(crate) batches: Vec<(Range<u32>, BatchBind)>,
+    #[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
+    pub(crate) bounds: LocalBounds,
+    pub(crate) block_bounds: Vec<LocalBounds>,
+    pub(crate) compact_flags: u8,
+    pub(crate) compact: Option<Box<ChunkCompactSlot>>,
+}
+
+impl ChunkSlot {
+    #[inline]
+    pub(super) fn empty(
+        offset: u32,
+        len: u32,
+        cap: u32,
+        revision: u64,
+        last_used_frame: u64,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            offset,
+            len,
+            cap,
+            revision,
+            last_used_frame,
+            epoch,
+            kinds: Vec::new(),
+            batches: Vec::new(),
+            bounds: LocalBounds::Unbounded,
+            block_bounds: Vec::new(),
+            compact_flags: 0,
+            compact: None,
+        }
+    }
+
+    /// Number of non-compacted `128 B` wide instances packed into `ChunkArena::buffer`.
+    #[inline]
+    pub(crate) fn wide_len(&self) -> u32 {
+        self.len.saturating_sub(self.compact_glyph_len())
+    }
+
+    #[inline]
+    pub(crate) fn compact_glyph_len(&self) -> u32 {
+        self.compact.as_deref().map_or(0, |c| c.glyph_len)
+    }
+
+    #[inline]
+    pub(crate) fn compact_style_blocks(&self) -> u32 {
+        self.compact.as_deref().map_or(0, |c| c.style_blocks)
+    }
+
+    #[inline]
+    pub(crate) fn has_compact_lcd(&self) -> bool {
+        self.compact.as_deref().is_some_and(|c| c.has_lcd)
+    }
 }
 
 /// Ordered active chunk drawn by `Renderer::draw_chunks_inner` for the current frame.
@@ -71,6 +373,7 @@ pub(crate) struct ActiveChunk {
     pub(crate) chunk_id: u64,
     pub(crate) offset: u32,
     pub(crate) len: u32,
+    pub(crate) wide_len: u32,
     pub(crate) logical_start: u32,
 }
 
@@ -110,15 +413,16 @@ pub const fn bucket_capacity(len: u32) -> u32 {
 pub struct ChunkArena {
     pub(crate) buffer: Option<GrowBuffer>,
     pub(crate) slots: FxHashMap<u64, ChunkSlot>,
-    free: Vec<(u32, u32)>,
-    free_instances: u32,
-    total_cap: u32,
-    global_chunk_epoch: u64,
+    pub(super) wide: RangePool,
+    pub(super) compact: Option<Box<ChunkCompactArena>>,
+    pub(super) global_chunk_epoch: u64,
     last_atlas_resets: u64,
     frame: u64,
     active: bool,
     pub(crate) active_chunks: Vec<ActiveChunk>,
-    held_paint: Option<(u64, usize)>,
+    id_scratch: Vec<u64>,
+    demand_scratch: Vec<layout::ChunkDemand>,
+    pub(crate) held_paint: Option<(u64, usize)>,
     pub chunk_hits: u64,
     pub chunk_misses: u64,
     pub chunk_bytes_uploaded: u64,
@@ -138,14 +442,15 @@ impl ChunkArena {
         Self {
             buffer: None,
             slots: FxHashMap::default(),
-            free: Vec::new(),
-            free_instances: 0,
-            total_cap: 0,
+            wide: RangePool::default(),
+            compact: None,
             global_chunk_epoch: 1,
             last_atlas_resets: atlas_resets,
             frame: 0,
             active: false,
             active_chunks: Vec::new(),
+            id_scratch: Vec::new(),
+            demand_scratch: Vec::new(),
             held_paint: None,
             chunk_hits: 0,
             chunk_misses: 0,
@@ -156,7 +461,15 @@ impl ChunkArena {
 
     #[inline]
     pub fn is_active(&self) -> bool {
-        self.active && self.buffer.is_some()
+        self.active && (self.buffer.is_some() || self.has_any_compact())
+    }
+    #[inline]
+    pub(crate) fn has_any_compact(&self) -> bool {
+        self.compact.as_deref().is_some_and(|c| !c.is_empty())
+    }
+    #[inline]
+    pub(crate) fn compact_gpu_generation(&self) -> u64 {
+        self.compact.as_deref().map_or(0, |c| c.gpu_generation)
     }
     #[inline]
     pub(crate) fn matches_ui_baseline(&self, paint: u64, len: usize) -> bool {
@@ -178,15 +491,15 @@ impl ChunkArena {
     }
     #[inline]
     pub fn total_cap(&self) -> u32 {
-        self.total_cap
+        self.wide.total_cap
     }
     #[inline]
     pub fn free_instances(&self) -> u32 {
-        self.free_instances
+        self.wide.free_len
     }
     #[inline]
     pub fn free_list(&self) -> &[(u32, u32)] {
-        &self.free
+        &self.wide.free
     }
     #[inline]
     pub fn slot(&self, chunk_id: u64) -> Option<&ChunkSlot> {
@@ -244,15 +557,14 @@ impl ChunkArena {
     /// recreation.
     pub fn reset_slots(&mut self) {
         self.slots.clear();
-        self.free.clear();
-        self.free_instances = 0;
-        self.total_cap = 0;
+        self.wide.clear();
+        self.compact = None;
         self.invalidate();
     }
 
     #[inline]
-    pub fn is_hit(&self, chunk: &DrawChunkRef<'_>) -> bool {
-        self.slots.get(&chunk.chunk_id).is_some_and(|s| {
+    pub(super) fn hit_slot(&self, chunk: &DrawChunkRef<'_>) -> Option<&ChunkSlot> {
+        self.slots.get(&chunk.chunk_id).filter(|s| {
             s.epoch == self.global_chunk_epoch
                 && s.revision == chunk.revision
                 && s.len as usize == chunk.instances.len()
@@ -260,164 +572,137 @@ impl ChunkArena {
     }
 
     #[inline]
+    pub fn is_hit(&self, chunk: &DrawChunkRef<'_>) -> bool {
+        self.hit_slot(chunk).is_some()
+    }
+
+    #[inline]
     pub(crate) fn has_nonempty_slot(&self, chunk_id: u64) -> bool {
-        self.slots.get(&chunk_id).is_some_and(|s| s.cap > 0)
+        self.slots
+            .get(&chunk_id)
+            .is_some_and(|s| s.cap > 0 || s.compact.is_some())
     }
 
     /// Allocates a best-fit slice of `cap` instances from the free list or bumps `total_cap`.
+    #[inline]
     pub fn alloc_range(&mut self, cap: u32) -> Option<u32> {
-        if cap == 0 {
-            return Some(0);
-        }
-        let mut best: Option<(usize, u32)> = None;
-        for (idx, &(_, c)) in self.free.iter().enumerate() {
-            if c >= cap && best.is_none_or(|(_, bc)| c < bc) {
-                best = Some((idx, c));
-                if c == cap {
-                    break;
-                }
-            }
-        }
-        if let Some((idx, c)) = best {
-            let o = self.free[idx].0;
-            self.free_instances = self.free_instances.saturating_sub(cap);
-            if c == cap {
-                self.free.remove(idx);
-            } else {
-                self.free[idx] = (o.saturating_add(cap), c - cap);
-            }
-            Some(o)
-        } else {
-            let o = self.total_cap;
-            self.total_cap = o.checked_add(cap)?;
-            Some(o)
-        }
+        self.wide.alloc(cap)
     }
 
     /// Returns `[offset .. offset + cap)` to the sorted coalescing free list, trimming `total_cap`
     /// when the coalesced span reaches the end of the arena.
+    #[inline]
     pub fn free_range(&mut self, offset: u32, cap: u32) {
-        if cap == 0 {
-            return;
-        }
-        let mut start = offset;
-        let mut len = cap;
-        self.free_instances = self.free_instances.saturating_add(cap);
-        let mut idx = self.free.partition_point(|&(o, _)| o < start);
-        if idx > 0 {
-            let (po, pc) = self.free[idx - 1];
-            if po.saturating_add(pc) == start {
-                start = po;
-                len = len.saturating_add(pc);
-                self.free.remove(idx - 1);
-                idx -= 1;
-            }
-        }
-        if idx < self.free.len() {
-            let (no, nc) = self.free[idx];
-            if start.saturating_add(len) == no {
-                len = len.saturating_add(nc);
-                self.free.remove(idx);
-            }
-        }
-        if start.saturating_add(len) == self.total_cap {
-            self.total_cap = start;
-            self.free_instances = self.free_instances.saturating_sub(len);
-        } else {
-            self.free.insert(idx, (start, len));
-        }
+        self.wide.free(offset, cap);
     }
 
     /// Inserts or updates a logical slot for `chunk_id`, returning `Some((offset, needs_upload))`.
     pub fn place_chunk(&mut self, chunk_id: u64, len: u32, revision: u64) -> Option<(u32, bool)> {
         if len == 0 {
             if let Some(old) = self.slots.remove(&chunk_id) {
-                self.free_range(old.offset, old.cap);
+                self.wide.free(old.offset, old.cap);
+                Self::release_slot_compact(&mut self.compact, old.compact);
             }
             return Some((0, false));
         }
         let (frame, epoch) = (self.frame, self.global_chunk_epoch);
-        if let Some(slot) = self.slots.get_mut(&chunk_id) {
-            if slot.epoch == epoch && slot.revision == revision && slot.len == len {
-                slot.last_used_frame = frame;
-                return Some((slot.offset, false));
-            }
-            if len <= slot.cap {
-                (slot.len, slot.revision, slot.last_used_frame, slot.epoch) =
-                    (len, revision, frame, epoch);
-                return Some((slot.offset, true));
+        {
+            let Self { slots, compact, .. } = self;
+            if let Some(slot) = slots.get_mut(&chunk_id) {
+                if slot.epoch == epoch && slot.revision == revision && slot.len == len {
+                    slot.last_used_frame = frame;
+                    return Some((slot.offset, false));
+                }
+                if len <= slot.cap {
+                    (slot.len, slot.revision, slot.last_used_frame, slot.epoch) =
+                        (len, revision, frame, epoch);
+                    slot.bounds = LocalBounds::Unbounded;
+                    slot.block_bounds.clear();
+                    if (len as usize) <= CHUNK_BOUNDS_BLOCK && slot.block_bounds.capacity() > 0 {
+                        slot.block_bounds.shrink_to_fit();
+                    }
+                    slot.compact_flags = 0;
+                    Self::release_slot_compact(compact, slot.compact.take());
+                    return Some((slot.offset, true));
+                }
             }
         }
         if let Some(old) = self.slots.remove(&chunk_id) {
-            self.free_range(old.offset, old.cap);
+            self.wide.free(old.offset, old.cap);
+            Self::release_slot_compact(&mut self.compact, old.compact);
         }
         let cap = bucket_capacity(len);
-        let offset = self.alloc_range(cap)?;
-        self.slots.insert(
-            chunk_id,
-            ChunkSlot {
-                offset,
-                len,
-                cap,
-                revision,
-                last_used_frame: frame,
-                epoch,
-                kinds: Vec::new(),
-                batches: Vec::new(),
-            },
-        );
+        let offset = self.wide.alloc(cap)?;
+        self.slots
+            .insert(chunk_id, ChunkSlot::empty(offset, len, cap, revision, frame, epoch));
         Some((offset, true))
     }
 
     /// Evicts chunks unused past [`STALE_EVICT_FRAMES`] (or [`BUDGET_EVICT_FRAMES`] above
     /// [`EVICT_BUDGET_CAP`]). Never evicts slots used on the current frame.
     pub fn evict_stale(&mut self) -> usize {
-        let stale_age = if self.total_cap > EVICT_BUDGET_CAP {
+        let stale_age = if self.wide.total_cap > EVICT_BUDGET_CAP {
             BUDGET_EVICT_FRAMES
         } else {
             STALE_EVICT_FRAMES
         };
         let frame = self.frame;
-        let mut freed: Vec<(u32, u32)> = Vec::new();
-        self.slots.retain(|_, s| {
+        let mut count = 0usize;
+        let Self {
+            slots,
+            wide,
+            compact,
+            ..
+        } = self;
+        slots.retain(|_, s| {
             let stale =
                 s.last_used_frame < frame && s.last_used_frame.saturating_add(stale_age) < frame;
             if stale {
-                freed.push((s.offset, s.cap));
+                wide.free(s.offset, s.cap);
+                Self::release_slot_compact(compact, s.compact.take());
+                count += 1;
             }
             !stale
         });
-        let count = freed.len();
-        for (o, c) in freed {
-            self.free_range(o, c);
-        }
         count
     }
 
     /// Drops slots not referenced on the latest active frame during visible idle rest.
     pub(crate) fn evict_unused_for_idle(&mut self) {
         let frame = self.frame;
-        let mut freed: Vec<(u32, u32)> = Vec::new();
-        self.slots.retain(|_, s| {
+        let Self {
+            slots,
+            wide,
+            compact,
+            active_chunks,
+            ..
+        } = self;
+        slots.retain(|_, s| {
             let keep = s.last_used_frame == frame;
             if !keep {
-                freed.push((s.offset, s.cap));
+                wide.free(s.offset, s.cap);
+                Self::release_slot_compact(compact, s.compact.take());
             }
             keep
         });
-        for (o, c) in freed {
-            self.free_range(o, c);
+        if let Some(ca) = compact.as_deref_mut() {
+            ca.pending.release_for_idle();
+            if ca.is_empty() {
+                *compact = None;
+            }
         }
-        self.active_chunks.shrink_to_fit();
+        active_chunks.shrink_to_fit();
+        self.id_scratch.clear();
+        self.id_scratch.shrink_to_fit();
+        self.demand_scratch.clear();
+        self.demand_scratch.shrink_to_fit();
     }
 
     /// Returns `true` when fragmentation exceeds 50% above `1 MiB` and no drawn encoder is
     /// outstanding.
     #[inline]
     pub fn should_compact(&self, outstanding_encoders: usize) -> bool {
-        outstanding_encoders == 0
-            && self.total_cap > COMPACT_MIN_CAP
-            && self.free_instances.saturating_mul(2) > self.total_cap
+        self.wide.should_compact(outstanding_encoders, COMPACT_MIN_CAP)
     }
 
     /// Resets logical slots and bumps the epoch when [`Self::should_compact`] holds.
@@ -446,14 +731,27 @@ impl ChunkArena {
                     + s.batches
                         .capacity()
                         .saturating_mul(size_of::<(Range<u32>, BatchBind)>())
+                    + s.block_bounds
+                        .capacity()
+                        .saturating_mul(size_of::<LocalBounds>())
+                    + s.compact
+                        .as_deref()
+                        .map_or(0, |c| size_of::<ChunkCompactSlot>() + c.heap_bytes())
             })
             .sum();
+        let compact = self
+            .compact
+            .as_deref()
+            .map_or(0, |c| size_of::<ChunkCompactArena>() + c.heap_bytes());
         map + nested
-            + self.free.capacity().saturating_mul(size_of::<(u32, u32)>())
+            + compact
+            + self.wide.heap_bytes()
             + self
                 .active_chunks
                 .capacity()
                 .saturating_mul(size_of::<ActiveChunk>())
+            + self.id_scratch.capacity().saturating_mul(size_of::<u64>())
+            + self.demand_scratch.capacity().saturating_mul(size_of::<layout::ChunkDemand>())
     }
 
     #[inline]
@@ -463,7 +761,7 @@ impl ChunkArena {
         let live: u32 = self
             .active_chunks
             .iter()
-            .map(|c| c.len)
+            .map(|c| c.wide_len)
             .fold(0u32, u32::saturating_add);
         let used = u64::from(live)
             .saturating_mul(size_of::<Instance>() as u64)

@@ -34,6 +34,16 @@ use super::util::{
 };
 use super::wrapper::NodeWrapper;
 
+struct Once<F, T>(Option<F>, Option<T>);
+trait TreeContextCb { fn call(&mut self, tree: &A11yTree, context: &Arc<Context>) -> ComResult<()>; }
+impl<F: FnOnce(&A11yTree, &Arc<Context>) -> ComResult<T>, T> TreeContextCb for Once<F, T> {
+    fn call(&mut self, tree: &A11yTree, context: &Arc<Context>) -> ComResult<()> { self.1 = Some(self.0.take().unwrap()(tree, context)?); Ok(()) }
+}
+trait ActionCb { fn call(&mut self, node: NodeRef<'_>, target_node: NodeId, target_tree: TreeId) -> ComResult<Option<ActionRequest>>; }
+impl<F: for<'a> FnOnce(NodeRef<'a>, NodeId, TreeId) -> ComResult<Option<ActionRequest>>> ActionCb for Option<F> {
+    fn call(&mut self, node: NodeRef<'_>, target_node: NodeId, target_tree: TreeId) -> ComResult<Option<ActionRequest>> { self.take().unwrap()(node, target_node, target_tree) }
+}
+
 pub(crate) const RUNTIME_ID_SIZE: usize = 4;
 
 pub(crate) fn runtime_id_from_node_id(tree_id: TreeId, id: NodeId) -> [i32; RUNTIME_ID_SIZE] {
@@ -271,14 +281,17 @@ impl PlatformNode {
         Context::upgrade(&self.context)
     }
 
+    #[inline]
     pub(crate) fn with_tree_and_context<F, T>(&self, f: F) -> ComResult<T>
     where
         F: FnOnce(&A11yTree, &Arc<Context>) -> ComResult<T>,
-    {
+    { let mut state = Once(Some(f), None); self.with_tree_and_context_dyn(&mut state)?; Ok(state.1.unwrap()) }
+    #[inline(never)]
+    fn with_tree_and_context_dyn(&self, cb: &mut dyn TreeContextCb) -> ComResult<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.upgrade_context()?;
             let tree = context.read_tree();
-            f(&tree, &context)
+            cb.call(&tree, &context)
         }))
         .unwrap_or_else(|_| Err(element_not_available()))
     }
@@ -302,54 +315,49 @@ impl PlatformNode {
         Ok((node, local_id, tree_id))
     }
 
+    #[inline]
     pub(crate) fn resolve_with_context<F, T>(&self, f: F) -> ComResult<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>, &Arc<Context>) -> ComResult<T>,
-    {
-        self.with_tree_and_context(|tree, context| f(self.node(tree)?, context))
-    }
+    { self.with_tree_and_context(|tree, context| f(self.node(tree)?, context)) }
 
+    #[inline]
     pub(crate) fn resolve_with_tree_and_context<F, T>(&self, f: F) -> ComResult<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>, &A11yTree, &Arc<Context>) -> ComResult<T>,
-    {
-        self.with_tree_and_context(|tree, context| f(self.node(tree)?, tree, context))
-    }
+    { self.with_tree_and_context(|tree, context| f(self.node(tree)?, tree, context)) }
 
+    #[inline]
     pub(crate) fn resolve<F, T>(&self, f: F) -> ComResult<T>
     where
         for<'a> F: FnOnce(NodeRef<'a>) -> ComResult<T>,
-    {
-        self.resolve_with_context(|node, _| f(node))
-    }
+    { self.resolve_with_context(|node, _| f(node)) }
 
+    #[inline]
     pub(crate) fn do_complex_action<F>(&self, f: F) -> ComResult<()>
     where
         for<'a> F: FnOnce(NodeRef<'a>, NodeId, TreeId) -> ComResult<Option<ActionRequest>>,
-    {
+    { self.do_complex_action_dyn(&mut Some(f)) }
+    #[inline(never)]
+    fn do_complex_action_dyn(&self, cb: &mut dyn ActionCb) -> ComResult<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let context = self.upgrade_context()?;
-            if context.is_placeholder.load(Ordering::SeqCst) {
-                return Err(element_not_enabled());
-            }
+            if context.is_placeholder.load(Ordering::SeqCst) { return Err(element_not_enabled()); }
             let tree = context.read_tree();
             let (node, target_node, target_tree) = self.node_with_location(&tree)?;
-            if let Some(request) = f(node, target_node, target_tree)? {
-                context.submit_action(tree, request);
-            }
+            if let Some(request) = cb.call(node, target_node, target_tree)? { context.submit_action(tree, request); }
             Ok(())
         }))
         .unwrap_or_else(|_| Err(element_not_available()))
     }
 
+    #[inline]
     pub(crate) fn do_action<F>(&self, f: F) -> ComResult<()>
     where
         F: FnOnce() -> (Action, Option<ActionData>),
     {
         self.do_complex_action(|node, target_node, target_tree| {
-            if node.is_disabled() {
-                return Err(element_not_enabled());
-            }
+            if node.is_disabled() { return Err(element_not_enabled()); }
             let (action, data) = f();
             Ok(Some(ActionRequest { action, target_tree, target_node, data }))
         })
@@ -491,11 +499,14 @@ unsafe extern "system" fn simple_provider_options(
     ret_val: *mut ProviderOptions,
 ) -> HResult {
     // SAFETY: `com_out_ptr` validates `this` (live slot 0) and `ret_val` before calling the closure;
-    // both `PlatformNodeCom` and `PlatformRangeCom` implement `AgileComServer` (FTM) over sync state.
+    // both `PlatformNodeCom` and `PlatformRangeCom` are `Send + Sync` (FTM-agile). Omit
+    // `ProviderOptions_UseComThreading` so UIA dispatches server calls on its own RPC/MTA thread
+    // instead of marshaling `WM_GETOBJECT` providers onto the UI STA thread and failing
+    // `RangeFromChild` with `E_FAIL` when mixed with MTA `UiaRaiseAutomationEvent` elements.
     unsafe {
         com_out_ptr(this, ret_val, 0, || {
             (*base_from_slot::<PlatformNodeCom, 0>(this)).inner.upgrade_context().ok();
-            Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+            Ok(ProviderOptions_ServerSideProvider)
         })
     }
 }
@@ -713,8 +724,7 @@ unsafe extern "system" fn fragment_set_focus(this: *mut c_void) -> HResult {
     }
     ffi_guard_or(element_not_available(), || {
         // SAFETY: `this` is non-null slot 1 of a live `PlatformNodeCom`.
-        unsafe { &(*base_from_slot::<PlatformNodeCom, 1>(this)).inner }
-            .do_action(|| (Action::Focus, None))
+        unsafe { &(*base_from_slot::<PlatformNodeCom, 1>(this)).inner }.set_focus()
     })
 }
 

@@ -80,7 +80,9 @@ impl RuntimeCore {
             if scale <= 1e-4 {
                 return false;
             }
-            let delta = (self.paint.drawn[i][1] - self.paint.drawn[s][1]) / scale - keep.was;
+            let yi = self.spatial_offset_xywh(i, self.paint.drawn[i])[1];
+            let ys = self.spatial_offset_xywh(s, self.paint.drawn[s])[1];
+            let delta = (yi - ys) / scale - keep.was;
             if !delta.is_finite() || delta.abs() >= 1.0 / 64.0 {
                 return false;
             }
@@ -121,6 +123,7 @@ impl RuntimeCore {
         allow_caret_pulse: bool,
         allow_tooltip_fade: bool,
         allow_tracks: bool,
+        allow_hover_held: bool,
     ) -> bool {
         let interaction_active = self.pointer.pos.is_some()
             || self.kbd.focus.keyboard()
@@ -166,7 +169,7 @@ impl RuntimeCore {
             && !self.edit.app_ime_composing()
             && self.scroll_keeps_passive_and_unchanged()
             && (!interaction_active || !self.pointer.hover_dirty)
-            && !self.pointer.hover_held()
+            && (allow_hover_held || !self.pointer.hover_held())
             && !self.pointer.any_button_down()
             && !self.pointer_captured()
             && !self.pointer.hover_delays.waiting()
@@ -192,10 +195,31 @@ impl RuntimeCore {
     /// externally-polled paint inputs, so a subsequent quiet frame with an identical
     /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
     #[doc(hidden)] pub fn idle_paint_eligible(&self) -> bool {
-        self.idle_paint_eligible_with_moved(false)
+        self.idle_paint_eligible_inner(false, false, false)
+    }
+
+    /// Like [`Self::idle_paint_eligible`], except allowing a steady `self.pointer.hover_held()`
+    /// during continuous spatial pure scrolling, plus optional caller-verified `keep.moved` and
+    /// strictly-waiting (`Mode::Waiting`) animation tracks. Hover/hold changes still fail closed
+    /// via `IdlePaintStamp`, `hover_dirty`, or a due `scroll_hold_wake`.
+    #[doc(hidden)] pub fn idle_paint_eligible_for_spatial_scroll(
+        &self,
+        allow_moved: bool,
+        allow_tracks: bool,
+    ) -> bool {
+        self.idle_paint_eligible_inner(allow_moved, true, allow_tracks)
     }
 
     fn idle_paint_eligible_with_moved(&self, allow_slide_moved: bool) -> bool {
+        self.idle_paint_eligible_inner(allow_slide_moved, false, false)
+    }
+
+    fn idle_paint_eligible_inner(
+        &self,
+        allow_slide_moved: bool,
+        allow_hover_held: bool,
+        allow_tracks: bool,
+    ) -> bool {
         // Inspect each wake lane separately (`raw_loop_wake`, `image_wake`, `scroll_hold_wake`)
         // instead of only the combined min `motion.loop_wake()`, so an earlier `scroll_hold_wake`
         // can never mask (or drop upon expiry) a pending delayed loop wake or animated-image wake.
@@ -220,10 +244,22 @@ impl RuntimeCore {
                         .is_some_and(|(_, blink_due)| (due - blink_due).abs() < 1e-6)
                         || self
                             .slack_hold_wake_at()
-                            .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
+                            .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6)
+                        || (allow_tracks
+                            && self
+                                .paint
+                                .spatial
+                                .waiting_wake_at
+                                .is_some_and(|wait_at| (at - wait_at).abs() < 1e-6)))
             }
         };
-        self.idle_paint_base_eligible(allow_slide_moved, false, false, false)
+        self.idle_paint_base_eligible(
+            allow_slide_moved,
+            false,
+            false,
+            allow_tracks,
+            allow_hover_held,
+        )
             && !self.motion.loops_active()
             && scroll_hold_ok
             && image_wake_ok
@@ -246,7 +282,7 @@ impl RuntimeCore {
             && !self.pointer.help_wait_due(self.clock)
             && start <= end
             && end == self.instances.len()
-            && self.idle_paint_base_eligible(false, false, true, false)
+            && self.idle_paint_base_eligible(false, false, true, false, false)
             && !self.motion.loops_active()
             && !hooks::paint::has_running_painted_loop(self)
             && !self.paint.animated_icons()
@@ -305,11 +341,11 @@ impl RuntimeCore {
             // Bail before `idle_paint_eligible_with_moved` when custom shader/layer/backdrop draws
             // are present so we skip the O(N) owner scans in `cycle/quiet.rs` and `upload_prefix.rs`.
             if !self.paint.has_custom_layer_draws()
-                && self.scene.changed().iter().all(|p| {
+                && self.scene.changed_ids().iter().all(|&id| {
                     self.frame
                         .last_latch_direct_fills
                         .iter()
-                        .any(|&(_, id)| id == p.node)
+                        .any(|&(_, fid)| fid == id)
                 })
                 && self.idle_paint_eligible_with_moved(true)
             {
@@ -553,7 +589,7 @@ impl RuntimeCore {
                 self.paint.passive_shape_mode,
                 crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
             )
-            || !self.idle_paint_base_eligible(true, true, false, true)
+            || !self.idle_paint_base_eligible(true, true, false, true, false)
             || !hooks::paint::quiet_scene_and_moved_clean(self)
             || !hooks::paint::quiet_loop_slots_eligible(self)
         {
@@ -658,7 +694,7 @@ impl RuntimeCore {
                     || (!is_snap && self.tooltip_fade_only_eligible())))
                 || (!is_snap
                     && only_quiet_anim
-                    && self.idle_paint_base_eligible(true, true, false, true)
+                    && self.idle_paint_base_eligible(true, true, false, true, false)
                     && hooks::paint::quiet_moved_clean(self)
                     && hooks::paint::quiet_loop_slots_eligible(self)));
         let stamp = eligible.then(|| self.compute_idle_paint_stamp());

@@ -212,7 +212,7 @@ impl TileCaptureSlot {
 /// One ordered draw command inside an atlas page's Pass 0 capture.
 #[derive(Clone, Copy, Debug)]
 pub enum CaptureCmd {
-    /// Draws translated plain instances `range.0..range.1` from `page.capture_instances`.
+    /// Draws translated plain instances `range.0..range.1` from `page.vertices`.
     Plain {
         bind: BatchBind,
         scissor: [u32; 4],
@@ -288,10 +288,8 @@ pub struct AtlasPage {
     pub reduced_scratch_gen: u64,
     pub capture: AtlasCaptureSlot,
     pub tile_slots: Vec<Option<TileCaptureSlot>>,
-    pub capture_instances: rune_staging::OwnedBuffer,
-    pub capture_instances_cap: usize,
-    pub nested_quads: rune_staging::OwnedBuffer,
-    pub nested_quads_cap: usize,
+    /// Single packed vertex buffer (`capture`, `nested`, `direct`, `reduced`, `composite`).
+    pub(crate) vertices: rebind::PageVertexSlab,
     pub capture_cmds: Vec<CaptureCmd>,
     pub capture_mode: PageCaptureMode,
     pub skip_blur: bool,
@@ -302,22 +300,17 @@ pub struct AtlasPage {
     pub direct_count: u32,
     pub reduced_extent: [u32; 2],
     pub reduced_count: u32,
-    /// [0] Direct H, [1] Reduced Pre, [2] Reduced H, [3] Reduced V.
-    pub pass_uniforms: [rune_staging::OwnedBuffer; 4],
+    /// Packed uniform buffer: `[0]` Direct H, `[1]` Reduced Pre, `[2]` Reduced H, `[3]` Reduced V.
+    pub pass_uniforms: rune_staging::OwnedBuffer,
+    pub(super) pass_uniform_stride: u64,
     /// [0] Direct H, [1] Reduced Pre (both reading immutable `self.view`).
     pub atlas_binds: [rune_gpu::BindGroup; 2],
-    /// Reduced V reading `ScratchPool::primary` with `pass_uniforms[3]`.
+    /// Reduced V reading `ScratchPool::primary` with `pass_uniforms` slot 3.
     pub primary_v_bind: Option<rune_gpu::BindGroup>,
     pub primary_gen: u64,
-    /// Reduced H reading `ScratchPool::work` with `pass_uniforms[2]` (exclusive mode).
+    /// Reduced H reading `ScratchPool::work` with `pass_uniforms` slot 2 (exclusive mode).
     pub work_h_bind: Option<rune_gpu::BindGroup>,
     pub work_gen: u64,
-    pub direct_quads: rune_staging::OwnedBuffer,
-    pub direct_quads_cap: usize,
-    pub reduced_quads: rune_staging::OwnedBuffer,
-    pub reduced_quads_cap: usize,
-    pub composite_quads: rune_staging::OwnedBuffer,
-    pub composite_quads_cap: usize,
     pub main_composite: rune_gpu::BindGroup,
     pub parent_composites: Vec<((u64, u32), rune_gpu::BindGroup)>,
     pub direct_main_composite: Option<rune_gpu::BindGroup>,
@@ -464,7 +457,12 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
 pub(super) struct BlurAtlasScratch {
     pub(super) eligible: Vec<bool>,
     pub(super) rects: Vec<[i32; 4]>,
-    pub(super) by_depth: Vec<Vec<(usize, [i32; 4])>>,
+    pub(super) plan_flags: Vec<u8>,
+    pub(super) depths: Vec<u32>,
+    pub(super) depth_offsets: Vec<usize>,
+    pub(super) depth_items: Vec<(usize, [i32; 4])>,
+    #[cfg(feature = "media")]
+    pub(super) media_before: Vec<u32>,
     pub(super) pack_inputs: Vec<PackInput>,
     pub(super) pack_sort: Vec<PackInput>,
     pub(super) pack_keep: Vec<PackInput>,
@@ -504,7 +502,10 @@ impl BlurAtlasScratch {
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        let by_depth_inner: usize = self.by_depth.iter().map(vec_cap_bytes).sum();
+        #[cfg(feature = "media")]
+        let media_before = vec_cap_bytes(&self.media_before);
+        #[cfg(not(feature = "media"))]
+        let media_before = 0;
         let pages_inner: usize = self
             .plan_pages_pool
             .iter()
@@ -518,7 +519,9 @@ impl BlurAtlasScratch {
             .sum();
         [
             vec_cap_bytes(&self.eligible), vec_cap_bytes(&self.rects),
-            vec_cap_bytes(&self.by_depth), by_depth_inner,
+            vec_cap_bytes(&self.plan_flags), vec_cap_bytes(&self.depths),
+            vec_cap_bytes(&self.depth_offsets), vec_cap_bytes(&self.depth_items),
+            media_before,
             vec_cap_bytes(&self.pack_inputs), vec_cap_bytes(&self.pack_sort),
             vec_cap_bytes(&self.pack_keep), vec_cap_bytes(&self.pack_tiles),
             vec_cap_bytes(&self.depth0_page_indices), vec_cap_bytes(&self.flat_matched),
@@ -556,6 +559,8 @@ pub struct BlurAtlasState {
     pub(super) scratch: BlurAtlasScratch,
     #[cfg(any(test, feature = "test-hooks"))]
     pub max_atlas_dim_override: Option<u32>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) max_vertex_slab_bytes_override: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub uniform_writes: usize,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -754,17 +759,8 @@ impl BlurAtlasState {
                 + u32::from(p.direct_scratch.is_some())
                 + u32::from(p.reduced_scratch.is_some());
             out.kind_mut(kind).add(p.texture_bytes(), tex_count);
-            let u_bytes: u64 = p.pass_uniforms.iter().map(|b| b.size()).sum();
-            out.kind_mut(K::UniformBuffers)
-                .add(u_bytes, p.pass_uniforms.len() as u32);
-            let v_bytes = p
-                .capture_instances
-                .size()
-                .saturating_add(p.nested_quads.size())
-                .saturating_add(p.direct_quads.size())
-                .saturating_add(p.reduced_quads.size())
-                .saturating_add(p.composite_quads.size());
-            out.kind_mut(K::InstanceBuffers).add(v_bytes, 5);
+            out.kind_mut(K::UniformBuffers).add(p.pass_uniforms.size(), 1);
+            out.kind_mut(K::InstanceBuffers).add(p.vertices.size(), 1);
         }
     }
 }

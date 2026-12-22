@@ -230,7 +230,7 @@ fn cpu_painter_requests_gpu_handover_and_degraded_falls_back_unshaded() {
     rt.frame(0.0);
     let mut painter = CpuPainter::new(1);
     let mut bgra = vec![0u8; 64 * 64 * 4];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt.spatial_nodes());
     assert!(NeedsGpu::ElementShader.is_degradable());
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::ElementShader));
     assert_eq!(
@@ -262,7 +262,7 @@ fn cpu_painter_requests_gpu_handover_and_degraded_falls_back_unshaded() {
         Env::new(true, 1.0),
     );
     rt_quarter.frame(0.0);
-    let quarter_scene = CpuScene::new(&rt_quarter.instances, &rt_quarter.text.atlas, &rt_quarter.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
+    let quarter_scene = CpuScene::new(&rt_quarter.instances, &rt_quarter.text.atlas, &rt_quarter.images, (64, 64), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt_quarter.spatial_nodes());
     assert_eq!(quarter_scene.needs_gpu(), Some(NeedsGpu::ElementShader));
 
     // A zero-opacity shader element emits no shader marker and stays CPU-paintable.
@@ -280,7 +280,7 @@ fn cpu_painter_requests_gpu_handover_and_degraded_falls_back_unshaded() {
         Env::new(true, 1.0),
     );
     rt_hidden.frame(0.0);
-    let hidden_scene = CpuScene::new(&rt_hidden.instances, &rt_hidden.text.atlas, &rt_hidden.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
+    let hidden_scene = CpuScene::new(&rt_hidden.instances, &rt_hidden.text.atlas, &rt_hidden.images, (64, 64), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt_hidden.spatial_nodes());
     assert_eq!(hidden_scene.needs_gpu(), None);
 }
 
@@ -611,6 +611,8 @@ fn gpu_two_renderers_share_element_shader_pipeline_and_base_on_same_device() {
     rt_plain.transparent = true;
     rt_plain.frame(0.0);
     r2.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t2, &mut rt_plain);
+    r1.wait_pinned();
+    r2.wait_pinned();
 
     #[cfg(feature = "test-gpu-counters")]
     let before = hal_counters(&gpu.device);

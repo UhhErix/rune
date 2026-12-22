@@ -70,7 +70,7 @@ fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
         &rt.core().images,
         (w, h),
         [BG.r, BG.g, BG.b, BG.a],
-    );
+    ).spatial_nodes(rt.spatial_nodes());
     let mut target = cpu_boot::Target::new(&mut pixels, w, h);
     cpu_boot::paint(&scene, &mut target, 1).expect("cpu_boot paint succeeds");
     pixels
@@ -458,7 +458,7 @@ fn glyph_instance_count<S: 'static>(rt: &Runtime<S>) -> usize {
     rt.core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == crate::render::KIND_GLYPH)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
         .count()
 }
 

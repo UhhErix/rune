@@ -382,11 +382,13 @@ fn has_ancestor_scale(nodes: &[Node], mut at: Option<usize>) -> bool {
 /// anchor's ancestors (through any anchored overlay the anchor is in). It is 1 when the overlay
 /// opts out with `El::anchored_unscaled`, or scales itself with `El::scale`, as an app that
 /// already zooms its popovers by hand does. `own` reads a node's own `El::scale`.
+#[inline]
 #[doc(hidden)] pub fn inherited_zoom(nodes: &[Node], i: usize, own: &impl Fn(&Node) -> f32) -> f32 {
     inherited_zoom_inner(nodes, None, i, own, 0)
 }
 
-fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &impl Fn(&Node) -> f32, depth: usize) -> f32 {
+#[inline(never)]
+fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &dyn Fn(&Node) -> f32, depth: usize) -> f32 {
     let k = inherited_zoom_f64(nodes, index, i, own, depth);
     if k == 0.0 {
         0.0
@@ -397,7 +399,8 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
     }
 }
 
-fn inherited_zoom_f64(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &impl Fn(&Node) -> f32, depth: usize) -> f64 {
+#[inline(never)]
+fn inherited_zoom_f64(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &dyn Fn(&Node) -> f32, depth: usize) -> f64 {
     if depth >= MAX_ANCHOR_CHAIN { return 1.0; }
     let n = &nodes[i];
     let Some(a) = n.above.as_ref().filter(|a| !a.unscaled && a.rect.is_none()) else { return 1.0 };
@@ -523,6 +526,7 @@ impl RuntimeCore {
         };
         let d = self.paint.drawn[b];
         let raw = if d != [0.0; 4] {
+            let d = self.spatial_offset_xywh(b, d);
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         } else {
             let geo = self.anchor_geo(inset_win);
@@ -547,7 +551,10 @@ impl RuntimeCore {
         let k = sanitize_zoom(inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0));
         let inset_win = self.anchor_window_bounds(false);
         let d = self.paint.drawn[j];
-        let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
+        let target = if d != [0.0; 4] {
+            let d = self.spatial_offset_xywh(j, d);
+            [d[0], d[1], d[0] + d[2], d[1] + d[3]]
+        } else {
             let geo = self.anchor_geo(inset_win);
             let t = geo.anchored_target(j, 0);
             let mut r = if k == 1.0 { t } else { geo.zoomed_rect(j, t, 0) };

@@ -5,7 +5,7 @@ use crate::platform::web::app::WebAppExt as _;
 use rune_window::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
 
 #[cfg(feature = "webgl")]
-use super::deliver_gpu;
+use super::{DeliverGpu, deliver_gpu};
 #[cfg(feature = "webgl")]
 use super::super::gpu;
 use super::super::{
@@ -144,7 +144,6 @@ impl Browser {
                 side.gpu.device.destroy();
                 drop(side);
                 r.mark_gpu_device_lost(Some(lost_epoch));
-                r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
                 r.in_canvas.release_gpu(None);
                 let rt = r.app.rt_mut();
@@ -338,7 +337,6 @@ impl Browser {
         let window = self.window.clone();
         if let Some(r) = &mut *self.running.borrow_mut() {
             r.last_presented = None;
-            r.shutdown_retained_present();
             let lost_epoch = r.draw.gpu().map(|s| s.gpu.device_key().as_u64());
             let destroy_device = destroy_shared_device || r.owns_gpu_device;
             r.draw.enter_terminal_failed(destroy_device);
@@ -444,7 +442,10 @@ impl Browser {
             rune_core::web_promise::spawn_local(async move {
                 let result =
                     gpu::try_webgl2(&canvas, features, &shared.quitting, reject_software).await;
-                deliver_gpu(result, canvas_now, srgb_blend, prewarm_effects, pending, proxy, shared, false).await;
+                deliver_gpu(DeliverGpu {
+                    result, canvas_now, srgb_blend, prewarm_effects,
+                    pending, proxy, shared, mark_answered: false,
+                }).await;
             });
         }
         #[cfg(not(feature = "webgl"))]

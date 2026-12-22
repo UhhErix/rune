@@ -3,7 +3,6 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
-use crate::render::KIND_GLYPH;
 use crate::text::outline::Support;
 use crate::{
     Color, Cx, El, Env, Family, FontSmoothing, Live, Runtime, ScrollSpec, Spring, TextStyle, col,
@@ -11,7 +10,7 @@ use crate::{
 };
 
 fn glyph_instances<S>(rt: &Runtime<S>) -> Vec<&crate::render::Instance> {
-    rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect()
+    rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Glyph)).collect()
 }
 
 /// With `outline_gliding = false` (low-fill-rate legacy Intel iGPU / software GPU) and
@@ -183,6 +182,7 @@ fn low_tier_outline_gliding_off_keeps_fixed_scale_glides_on_atlas_while_live_sca
 /// streaming growth or exact integer-pixel scroll steps — stays on `Emit::Atlas` + `TextQuads`.
 #[test]
 fn stationary_height_growth_and_integer_scroll_stay_on_atlas_with_outline_gliding_enabled() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR8: EG1-PR5B emits Emit::Outline during active rigid scroll glide even on integer steps
     // 1. Stationary height-only streaming growth (`by_line().reveal(...)`).
     #[derive(Clone)]
     struct StreamState {

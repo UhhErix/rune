@@ -22,7 +22,8 @@ use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::{
-    a11y, document, incoming_share, links, logcat, notify, presence_jni, selection_jni, spell_jni,
+    a11y, document, incoming_share, links, logcat, notify, presence_jni, selection_jni, share,
+    spell_jni,
 };
 use crate::Key;
 
@@ -56,7 +57,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)Z", native_surface_created as *const () as *mut c_void),
             jni_method(c"nativeSurfaceChanged", c"(IIF)V", native_surface_changed as *const () as *mut c_void),
             jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
-            jni_method(c"nativeFrame", c"(J)V", native_frame as *const () as *mut c_void),
+            jni_method(c"nativeFrame", c"(JJ)V", native_frame as *const () as *mut c_void),
             jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
@@ -79,7 +80,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeTrimMemory", c"(I)V", native_trim_memory as *const () as *mut c_void),
             jni_method(c"nativeClockChanged", c"(I)V", super::native_clock_changed as *const () as *mut c_void),
             jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
-            jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
+            jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[J)V", document::native_file_pick_result as *const () as *mut c_void),
             jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
             jni_method(c"nativeFilePickError", c"(JLjava/lang/String;)V", document::native_file_pick_error as *const () as *mut c_void),
             jni_method(c"nativeUserPresenceResult", c"(JILjava/lang/String;)V", presence_jni::native_user_presence_result as *const () as *mut c_void),
@@ -96,6 +97,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         methods.extend(spell_jni::native_methods());
         methods.extend(super::inspect::native_methods());
         methods.extend(notify::native_methods());
+        methods.extend(share::jni::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
@@ -110,13 +112,24 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
     })
 }
 
-pub(crate) fn deliver_file_pick_from_jni(env: *mut JNIEnv, id: u64, answer: PickAnswer) {
-    HOST.with(|slot| {
+pub(crate) fn deliver_file_pick_from_jni(
+    env: *mut JNIEnv,
+    view_obj: jobject,
+    id: u64,
+    answer: PickAnswer,
+) {
+    let delivered = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
-        let Some(host) = borrow.as_mut() else { return };
+        let Some(host) = borrow.as_mut() else { return false };
+        if host.state.is_inactive() || !host.matches_view(env, view_obj) {
+            return false;
+        }
         host.stack.deliver_file_pick(id, answer, &host.bridge);
+        true
     });
-    let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+    if delivered {
+        let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+    }
 }
 
 pub(crate) fn deliver_user_presence_from_jni(
@@ -130,6 +143,26 @@ pub(crate) fn deliver_user_presence_from_jni(
         host.stack.deliver_user_presence(id, result);
     });
     dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+}
+
+pub(crate) fn deliver_share_result_from_jni(
+    env: *mut JNIEnv,
+    view_obj: jobject,
+    id: u64,
+    result: crate::ShareResult,
+) {
+    let reply = HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let host = borrow.as_mut()?;
+        if host.state.is_inactive() || !host.matches_view(env, view_obj) {
+            return None;
+        }
+        host.stack.take_active_share(id)
+    });
+    if let Some(reply) = reply {
+        reply.send(result);
+        dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+    }
 }
 
 pub(crate) fn deliver_text_input(env: *mut JNIEnv, action: TextInputAction) -> bool {
@@ -307,11 +340,18 @@ unsafe extern "system" fn native_surface_destroyed(env: *mut JNIEnv, this: jobje
     jni_guard((), || { let _ = dispatch(env, this, Event::SurfaceDestroyed, ptr::null_mut()); })
 }
 
-unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject, lag_nanos: jlong) {
+unsafe extern "system" fn native_frame(
+    env: *mut JNIEnv,
+    this: jobject,
+    frame_time_ns: jlong,
+    expected_present_ns: jlong,
+) {
     jni_guard((), || {
-        let target = crate::platform::android::surface::frame_target_from_lag_nanos(
+        let target = crate::platform::android::surface::choreographer_target_from_mono_ns(
             crate::time::now(),
-            lag_nanos,
+            crate::frame::host_clock::now_ns(),
+            frame_time_ns,
+            expected_present_ns,
         );
         dispatch_with_target(env, this, Event::Frame, ptr::null_mut(), target);
     })

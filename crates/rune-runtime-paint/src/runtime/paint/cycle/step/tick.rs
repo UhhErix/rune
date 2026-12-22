@@ -99,7 +99,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let Some((due, _)) = self.motion.loop_wake() else { return false };
         let wall = self.now_clock();
         let keep = &self.paint.keep.or_init().cycles;
-        if !self.loop_wake_due(due, wall) || keep.mixed || keep.retained_conflict || self.paint.has_busy_retained_layers()
+        if !self.loop_wake_due(due, wall) || keep.mixed
             || !keep.icons.is_empty() || keep.generation != self.commit.commits
             // No slot, no tick: under reduced motion only an essential cycle or dot cycle has one.
             || (keep.slots.is_empty() && keep.dot_cycles.is_empty())
@@ -111,7 +111,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
             || (self.motion.rewind_recording() && keep.has_inexact_rewind_cycle)
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
             || self.motion.scroll_hold_wake().is_some_and(|(d, _)| wall >= d || self.loop_wake_due(d, wall))
-            || self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || self.loop_wake_due(d, wall))
+            || (!self.paint.caret_offloaded() && self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || self.loop_wake_due(d, wall)))
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
         if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { return false; }
@@ -129,6 +129,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         // No poll: as on a window resting without a loop, the app's poll runs when its timers,
         // wakes or input ask, each of which takes an ordinary frame.
         let stamp_snap = self.idle_stamp_loop_snapshot();
+        let spatial_patch = super::begin_loop_spatial_patch(self, &[], false, None, &[], shape_plan.as_ref());
         let (pre_paint, pre_len) = (self.paint_count(), self.instances.len());
         self.clock = wall;
         let _ = self.text.mask_cache_frame(false);
@@ -151,10 +152,13 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         }
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         self.record_cycle_rewind();
+        rune_core::sort::sort_u32(&mut patched);
+        patched.dedup();
         if !patched.is_empty() {
             let fast = self.paint.fast.or_insert();
             fast.loop_steps = fast.loop_steps.wrapping_add(1);
         }
+        spatial_patch.finish(self, &patched);
         self.sync_loop_step_upload_prefix(&patched, spliced_shape.then_some((pre_paint, pre_len)));
         patched.clear();
         self.paint.keep.or_insert().cycles.quiet_patched = patched;
@@ -198,7 +202,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         if self.paint.keep.or_init().cycles.scrolls.iter().any(|sl| cp.rects.iter().any(|&(at, _)| sl.inst.contains(&at))) {
             return Err(err_overlap);
         }
-        let Some(n) = self.tree.nodes.get(cp.node).filter(|n| n.id == cp.node_id) else {
+        let Some(n) = self.tree.get_node(cp.node).filter(|n| n.id == cp.node_id) else {
             return Err(err_changed);
         };
         match &n.input {
@@ -327,7 +331,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
             {
                 continue;
             }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if self.motion.loop_held(n.id, self.reduced_motion) { return "a held loop still settling"; }
             match n.looping.as_ref().map(|l| l.kind) {
                 Some(rune_motion::LoopKind::OpacityCycle(_)) => {
@@ -346,16 +350,18 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
                     let parent = n.parent().map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
                     return if inh.in_cache() || inh.skip_paint() || self.paint.inh_mod_of(&inh).turn != 0 || parent.in_cache() || parent.skip_paint() || self.paint.inh_mod_of(&parent).turn != 0 { "a rotation in a layer" }
                         else if !self.paint.seen.get(i).copied().unwrap_or(false) { "a rotation out of sight" }
-                        else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent() == Some(i)) { "a rotation with children" }
+                        else if crate::runtime::paint::helpers::tree_has_child(&self.tree, i) { "a rotation with children" }
                         else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a rotation that takes input" }
                         else if n.vis.icon.is_none() { "a rotation without an icon" }
                         else { "a rotation paint didn't record" };
                 }
                 Some(rune_motion::LoopKind::Sequence(seq)) => {
-                    return if self.motion.loop_track(n.id).is_none_or(rune_motion::LoopTrack::is_finite) { "a finite sequence" }
-                        else if seq.moves() { "a sequence that moves" }
+                    let node_t = self.scene.store().node_time(n.id);
+                    let track = self.motion.loop_track(n.id);
+                    return if seq.moves() { "a sequence that moves" }
+                        else if track.is_none_or(|tr| !tr.active(node_t) && tr.pending_start(node_t).is_none()) { "a sequence stopped" }
                         else if !n.a11y.hidden { "a sequence screen readers see" }
-                        else if self.motion.loop_track(n.id).and_then(|tr| tr.pose(self.scene.store().node_time(n.id), self.reduced_motion)).is_some_and(|p| p.scale != 1.0) { "a sequence that scales" }
+                        else if track.and_then(|tr| tr.pose(node_t, self.reduced_motion)).is_some_and(|p| p.scale != 1.0) { "a sequence that scales" }
                         else { "a sequence paint didn't record" };
                 }
                 _ => return "a loop that isn't a cycle, a rotation or a window",
@@ -367,21 +373,29 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
     /// The angle (radians) each recorded rotation slot takes at animation time `t`, or why a step
     /// can't draw it.
     fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str> {
+        let mut turns = Vec::new();
+        self.rotation_turns_into(wall, t, &mut turns)?;
+        Ok(turns)
+    }
+
+    /// Like `rotation_turns`, reusing caller-owned `out` storage.
+    fn rotation_turns_into(&self, wall: f64, t: f64, out: &mut Vec<f32>) -> Result<(), &'static str> {
+        out.clear();
         let rotations = &self.paint.keep.or_init().cycles.rotations;
         if rotations.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let store = self.scene.store();
-        let mut turns = Vec::with_capacity(rotations.len());
+        out.reserve(rotations.len());
         for s in rotations {
             let track = self.motion.loop_track(s.node_id).ok_or("a rotation stopped")?;
             let time = store.node_time(s.node_id) + (t - self.t) * f64::from(store.node_time_scale(s.node_id));
             if !track.active(time) {
                 return Err("a rotation stopped");
             }
-            turns.push(s.base_turn + track.sample_at(time, wall, self.reduced_motion));
+            out.push(s.base_turn + track.sample_at(time, wall, self.reduced_motion));
         }
-        Ok(turns)
+        Ok(())
     }
 
     /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance, preserving
@@ -418,13 +432,15 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let prev_scroll_hold = self.motion.scroll_hold_wake();
         self.motion.clear_loop_wake();
         let c = &self.paint.keep.or_init().cycles;
-        let has_other_loops = !c.slots.is_empty() || !c.sequences.is_empty() || !c.rotations.is_empty() || !c.slides.is_empty();
+        let has_other_loops = !c.slots.is_empty()
+            || c.sequences.iter().any(|s| !s.was_pending)
+            || !c.rotations.is_empty()
+            || !c.slides.is_empty();
         let store = self.scene.store();
         for s in &c.dot_cycles {
             let node_time_scale = self
                 .tree
-                .nodes
-                .get(s.node)
+                .get_node(s.node)
                 .map_or(0.0, |n| store.node_time_scale(n.id));
             if node_time_scale > 0.0
                 && !s.spec.held(self.reduced_motion)
@@ -448,6 +464,31 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         {
             self.motion
                 .arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
+        }
+        if self.time_scale > 0.0 {
+            for s in &c.sequences {
+                if !s.pending_wake {
+                    continue;
+                }
+                let node_k = f64::from(store.node_time_scale(s.node_id));
+                if node_k <= 0.0 {
+                    continue;
+                }
+                let node_t = store.node_time(s.node_id);
+                let Some(start) = self
+                    .motion
+                    .loop_track(s.node_id)
+                    .filter(|tr| !tr.held(self.reduced_motion))
+                    .and_then(|tr| tr.pending_start(node_t))
+                else {
+                    continue;
+                };
+                let window_start = self.t + (start - node_t) / node_k;
+                let wake = self.clock + (window_start - self.t) / f64::from(self.time_scale);
+                if wake.is_finite() && window_start.is_finite() {
+                    self.motion.arm_loop_wake(wake, window_start);
+                }
+            }
         }
         if let Some(at) = icon_wake && self.time_scale > 0.0 {
             let wake = self.clock + (at - self.t).max(0.0) / f64::from(self.time_scale);
@@ -524,6 +565,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
     fn record_cycle_rewind(&mut self);
     fn loop_refusal(&self) -> &'static str;
     fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str>;
+    fn rotation_turns_into(&self, wall: f64, t: f64, out: &mut Vec<f32>) -> Result<(), &'static str>;
     fn apply_rotations(&mut self, turns: &[f32], patched: &mut Vec<u32>);
     fn apply_rotations_with(&mut self, turns: &[f32], patched: &mut Vec<u32>, include_prior_dirty: bool);
     fn rearm_loop_wake(&mut self, icon_wake: Option<f64>);

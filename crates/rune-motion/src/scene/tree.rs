@@ -2,11 +2,12 @@
 
 use super::*;
 
-/// A change to `p` shows on its node alone: the fill and corner radius a node draws are read
-/// by no descendant. (The renderer clips children to a rounded parent through its own
-/// inherited state, not through the children's presented values.)
+/// A change to `p` shows on its node alone: the fill, corner radius, and custom properties
+/// (`id >= 64`, never read by `Scene::compute` or `Scene`'s built-in intent/coordinate cascade)
+/// are read by no descendant through `Scene`'s presented values. (The renderer clips children to
+/// a rounded parent and applies custom props through its own inherited state and `scene.get`.)
 fn self_only(p: PropId) -> bool {
-    p == prop::FILL.id || p == prop::RADIUS.id
+    p == prop::FILL.id || p == prop::RADIUS.id || p.0 >= 64
 }
 
 impl Scene {
@@ -59,6 +60,17 @@ impl Scene {
             SlotRef::Resting(r) => self.presented_resting(r),
         }
     }
+    /// Whether `id` currently has a presented snapshot, matching `self.presented(id).is_some()`
+    /// without constructing a `Presented` struct or accumulating world coordinates.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_presented(&self, id: NodeId) -> bool {
+        match self.slot_ref(id) {
+            Some(SlotRef::Active(i)) => self.nodes[i].last.is_presented(),
+            Some(SlotRef::Resting(r)) => self.resting_is_presented(r),
+            None => false,
+        }
+    }
     /// The last presented rect in root-space points before 1/64 device-px snapping
     /// (for subtrees opting out of pixel snapping). Returns `None` before the first present.
     pub fn exact_rect(&self, id: NodeId) -> Option<Rect> {
@@ -83,8 +95,8 @@ impl Scene {
                 }
                 let n = &self.nodes[i];
                 let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
-                let target = snap_rect(r.rect(), self.presented_scale);
-                (target != snap_rect(shown, self.presented_scale)).then_some(target)
+                let target = self.presented_snap.snap_rect(r.rect());
+                (target != self.presented_snap.snap_rect(shown)).then_some(target)
             }
             SlotRef::Resting(r) => self.resting_rest(r),
         }
@@ -261,6 +273,20 @@ impl Scene {
     #[inline]
     pub(crate) fn bump_presence_gen(&mut self) {
         self.presence_gen = self.presence_gen.wrapping_add(1);
+    }
+
+    /// Monotonic counter bumped on direct frame writes (`land_frame`, `set_frame`,
+    /// `translate_root_y`, and flushed resting pending frames), catching updates that bypass
+    /// `AnimationStore::touch_seq`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn frame_land_gen(&self) -> u64 {
+        self.frame_land_gen
+    }
+
+    #[inline]
+    pub(crate) fn bump_frame_land_gen(&mut self) {
+        self.frame_land_gen = self.frame_land_gen.wrapping_add(1);
     }
 
     #[inline]

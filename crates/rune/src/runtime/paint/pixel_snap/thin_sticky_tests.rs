@@ -1,5 +1,4 @@
 use super::{snap, snap_with};
-use crate::render::KIND_RECT;
 use crate::runtime::scroll::drawn::SnapEvent;
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
 
@@ -7,7 +6,7 @@ fn fills<S: 'static>(rt: &Runtime<S>) -> Vec<[f32; 4]> {
     rt.core()
         .instances
         .iter()
-        .filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0)
+        .filter(|i| i.kind() == Some(crate::render::Kind::Rect) && i.fill[3] > 0.0)
         .map(|i| i.rect)
         .collect()
 }
@@ -354,6 +353,7 @@ fn non_flush_sticky_header_pins_monotonically_with_nonzero_snap_phase() {
 
 #[test]
 fn non_flush_sticky_header_keeps_scroll_snap_until_reaching_edge() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let header = el()
             .key("sticky-hdr")

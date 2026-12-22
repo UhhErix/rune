@@ -98,19 +98,25 @@ impl Pixmap {
         if straight.len() != expected {
             return None;
         }
-        let mut data = vec![0u8; expected];
-        for (dst, src) in data.chunks_exact_mut(4).zip(straight.chunks_exact(4)) {
-            let a = u16::from(src[3]);
-            if a == 255 {
-                dst.copy_from_slice(src);
-            } else if a == 0 {
-                dst.copy_from_slice(&[0, 0, 0, 0]);
-            } else {
-                dst[0] = ((u16::from(src[0]) * a + 127) / 255) as u8;
-                dst[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
-                dst[2] = ((u16::from(src[2]) * a + 127) / 255) as u8;
-                dst[3] = src[3];
+        let mut data = Vec::new();
+        data.try_reserve_exact(expected).ok()?;
+        let mut tile = [0u8; 1024];
+        for chunk in straight.chunks(tile.len()) {
+            let out = &mut tile[..chunk.len()];
+            for (dst, src) in out.chunks_exact_mut(4).zip(chunk.chunks_exact(4)) {
+                let a = u16::from(src[3]);
+                if a == 255 {
+                    dst.copy_from_slice(src);
+                } else if a == 0 {
+                    dst.copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    dst[0] = ((u16::from(src[0]) * a + 127) / 255) as u8;
+                    dst[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
+                    dst[2] = ((u16::from(src[2]) * a + 127) / 255) as u8;
+                    dst[3] = src[3];
+                }
             }
+            data.extend_from_slice(out);
         }
         Some(Self { width, height, data })
     }
@@ -510,7 +516,7 @@ fn hard_light(cb: f32, cs: f32) -> f32 {
 
 /// Q16 ceiling reciprocals `ceil(255 * 2^16 / a)` matching exact rational `round(c * 255 / a)`
 /// across all `65,024` `(c, a)` pairs (`c in 0..=255`, `a in 1..=254`).
-const UNPREMUL_RECIP_Q16: [u32; 256] = {
+static UNPREMUL_RECIP_Q16: [u32; 256] = {
     let mut t = [0u32; 256];
     let mut a = 1usize;
     while a < 256 {

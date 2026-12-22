@@ -57,6 +57,27 @@ pub const fn unpack_spatial_id(v: f32) -> u16 {
     }
 }
 
+/// Decodes `(kind, spatial_id)` from `Instance::params[1]` in a single pass.
+///
+/// Equivalent to `(Kind::from_f32(v), unpack_spatial_id(v))`.
+#[inline(always)]
+pub const fn unpack_kind_spatial(v: f32) -> (Option<Kind>, u16) {
+    let bits = v.to_bits();
+    if (bits << 1) == 0 {
+        return (Some(Kind::Rect), 0);
+    }
+    if let Some(kind) = unpack_tagged_kind(bits) {
+        return (Some(kind), ((bits >> 4) & 0xFFFF) as u16);
+    }
+    let slot = crate::instance::kind_slot(bits);
+    let kind = if slot < crate::instance::KIND_SLOT_LUT.len() as u32 {
+        crate::instance::KIND_SLOT_LUT[slot as usize]
+    } else {
+        None
+    };
+    (kind, 0)
+}
+
 /// Maximum number of entries in a frame's GPU spatial table (slot `0` = identity; slots `1..=255`
 /// active).
 pub const MAX_SPATIAL_NODES: usize = 256;
@@ -110,6 +131,13 @@ impl SpatialNode {
         clip: NO_CLIP,
         fade: [0; 4],
     };
+
+    /// Returns `true` when every byte of `self` equals [`Self::IDENTITY`] (conservatively
+    /// treating `-0.0` as non-identity, matching GPU spatial upload dirty tracking).
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        bytemuck::bytes_of(self) == bytemuck::bytes_of(&Self::IDENTITY)
+    }
 
     /// Returns [`Self::meta`] with bits `0..=4` (`HAS_FADE`, `HAS_ROUND_CLIP`, `HAS_OPACITY`,
     /// `FRAC_OFFSET`, `FRAC_CLIP`) ORed with the flags derived directly from `self`'s fields,
@@ -331,5 +359,17 @@ mod tests {
             ..SpatialNode::IDENTITY
         };
         assert_ne!(nan_clip.effective_meta() & SPATIAL_FLAG_FRAC_CLIP, 0);
+    }
+
+    #[test]
+    fn is_identity_matches_exact_identity_bytes() {
+        assert!(SpatialNode::IDENTITY.is_identity());
+        assert!(!SpatialNode { offset: [-0.0, 0.0], ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { offset: [1.0, 0.0], ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { opacity: 0.5, ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { opacity: f32::NAN, ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { meta: 1, ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { clip: [0.0, 0.0, 10.0, 10.0], ..SpatialNode::IDENTITY }.is_identity());
+        assert!(!SpatialNode { fade: [0, 0, 0, 1], ..SpatialNode::IDENTITY }.is_identity());
     }
 }

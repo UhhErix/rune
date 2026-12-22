@@ -26,7 +26,7 @@ use crate::window::surface::{BackoffEvent, Missed, Presented, Win, reblend_core}
 use crate::window::surface::RedrawEvent;
 #[cfg(target_os = "macos")]
 use crate::window::surface::{
-    TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
+    TIMER_FRAME, TimeoutCause, acquire_with_cause,
     frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
 };
 #[cfg(target_os = "windows")]
@@ -85,8 +85,6 @@ impl Host {
 
     fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
         let Some(guard) = frame::DrawGuard::enter(self) else { return };
-        #[cfg(target_os = "macos")]
-        guard.host.revoke_metal_pose_lease();
         #[cfg(target_os = "macos")]
         rune_objc::autoreleasepool(|| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]
@@ -199,8 +197,6 @@ impl Host {
     #[cfg(target_os = "macos")]
     timeout_cause: Option<TimeoutCause>,
     frame_decision: crate::window::surface::FrameDecision,
-    #[doc(hidden)] pub pose_plan: Option<crate::present::PosePlan>,
-    encoded_present_frame_id: Option<crate::present::FrameId>,
     #[doc(hidden)] pub quiet_tick: QuietTick,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
@@ -464,8 +460,8 @@ impl WindowFrame<'_> {
         ok
     }
 
-    #[cfg(target_os = "macos")]
-    fn wants_native_dot_cycles(hidden: bool, rt: &RuntimeCore, tracing: bool) -> bool {
+    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn wants_native_dot_cycles(hidden: bool, rt: &RuntimeCore, tracing: bool) -> bool {
         !hidden
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
@@ -473,13 +469,61 @@ impl WindowFrame<'_> {
             && !rt.loop_check_on()
     }
 
+    #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn wants_native_carets(
+        hidden: bool,
+        full_screen: bool,
+        rt: &RuntimeCore,
+        tracing: bool,
+        setup_failed: bool,
+        env_enabled: bool,
+    ) -> bool {
+        env_enabled
+            && !full_screen
+            && !setup_failed
+            && Self::wants_native_dot_cycles(hidden, rt, tracing)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_macos_native_paint_flags(hidden: bool, tracing: bool, l: &Win, rt: &mut RuntimeCore) {
+        let nd = Self::wants_native_dot_cycles(hidden, rt, tracing);
+        let nc = Self::wants_native_carets(
+            hidden,
+            l.is_full_screen(),
+            rt,
+            tracing,
+            l.native.carets.setup_failed(),
+            crate::platform::macos::caret::ca_carets_enabled(),
+        );
+        rt.paint.set_native_materials(l.native.materials.native());
+        rt.paint.set_native_dot_cycles(nd);
+        rt.paint.set_native_carets(nc);
+    }
+
     #[cfg(target_os = "macos")]
     fn ensure_dot_cycles_for_capture(&mut self, info: &mut StepInfo) {
         let tracing = self.host.is_tracing();
-        if !Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing)
-            && !self.host.app.rt().paint.host_dot_cycles().is_empty()
-        {
-            self.host.app.rt_mut().paint.set_native_dot_cycles(false);
+        let (full_screen, setup_failed) = self
+            .host
+            .win
+            .as_ref()
+            .map_or((false, false), |l| (l.is_full_screen(), l.native.carets.setup_failed()));
+        let rt = self.host.app.rt();
+        let wants_dc = Self::wants_native_dot_cycles(self.state.hidden, rt, tracing);
+        let wants_ca = Self::wants_native_carets(
+            self.state.hidden,
+            full_screen,
+            rt,
+            tracing,
+            setup_failed,
+            crate::platform::macos::caret::ca_carets_enabled(),
+        );
+        let demote_dc = !wants_dc && !rt.paint.host_dot_cycles().is_empty();
+        let demote_ca = !wants_ca && !rt.paint.host_carets().is_empty();
+        if demote_dc || demote_ca {
+            let paint = &mut self.host.app.rt_mut().paint;
+            if !wants_dc { paint.set_native_dot_cycles(false); }
+            if !wants_ca { paint.set_native_carets(false); }
             self.state.ran_loop_step = false;
             self.state.looped = None;
             let more = self.host.app.frame(0.0);
@@ -506,15 +550,31 @@ impl WindowFrame<'_> {
     #[cfg(target_os = "macos")]
     fn prepare_macos_acquire(&mut self) -> bool {
         let may_restore = self.host.life.shown() && self.host.life.uncovered() || self.host.launcher();
+        let rt = self.host.app.rt();
+        let want_after = !self.state.hidden && rt.has_pending_after_presented();
+        let keep_after = want_after || self.host.after_presented.has_pending_drawable();
+        let obs_on = self.host.frame_reports.obs_fast_path_target().is_some();
         if let Some(l) = self.host.win.as_mut() {
             if may_restore {
                 let _ = l.restore_hidden_drawable_internal();
             }
-            if !self.state.hidden
-                && (self.host.app.rt().has_pending_after_presented()
-                    || self.host.app.rt().wants_present_feedback())
-            {
+            if want_after {
                 l.ensure_after_presented_hook();
+            }
+            if let Some(log) = l.native.present_log.as_ref() {
+                if !keep_after && log.has_temporary_callbacks() {
+                    log.set_after_presented_active(false);
+                }
+                let hw_period = l.native.pacing.as_ref().map(|p| p.hw_period());
+                if obs_on && let Some(period) = hw_period {
+                    log.set_expected_period(period);
+                }
+                log.set_obs_active(obs_on);
+                let tracks_fifo = !self.state.hidden
+                    && !self.state.live_resize
+                    && !l.native.materials.presents_with_transaction()
+                    && crate::window::surface::present_mode_tracks_fifo_drain(l.config.present_mode);
+                log.note_fifo_acquire(if tracks_fifo { self.state.target } else { None }, hw_period);
             }
         }
         let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {

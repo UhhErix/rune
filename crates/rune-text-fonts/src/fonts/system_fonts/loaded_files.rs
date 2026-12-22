@@ -2,6 +2,7 @@
 //! and registered at most once — either per-`TextSystem` (`new`) or across all multi-window
 //! `TextSystem`s sharing the default font collection (`new_shared`).
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -9,7 +10,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FamilyId, FontCollection as Collection};
-use rune_core::fx::FxHashMap;
 
 use super::{blobs, register_blob, system_fonts_enabled};
 use crate::fonts::aliases::FamilyAliases;
@@ -42,7 +42,7 @@ fn extend_cached_ids(cached: &mut Arc<[FamilyId]>, added: &[FamilyId]) {
 }
 
 struct SharedLoadedTable {
-    files: FxHashMap<PathBuf, Vec<FamilyId>>,
+    files: HashMap<PathBuf, Vec<FamilyId>>,
     /// Sorted, deduplicated union of `files.values()`, refreshed on every insert adding a new ID.
     cached_ids: Arc<[FamilyId]>,
     gauge: procwatch::Lease,
@@ -60,12 +60,13 @@ impl SharedLoadedTable {
 
 #[derive(Clone)]
 struct PrivateLoadedFiles {
-    files: FxHashMap<PathBuf, Vec<FamilyId>>,
+    files: HashMap<PathBuf, Vec<FamilyId>>,
     /// Sorted, deduplicated union of `files.values()`, refreshed on every insert adding a new ID.
     cached_ids: Arc<[FamilyId]>,
+    registered_count: usize,
 }
 
-fn loaded_map_heap_bytes(map: &FxHashMap<PathBuf, Vec<FamilyId>>) -> usize {
+fn loaded_map_heap_bytes(map: &HashMap<PathBuf, Vec<FamilyId>>) -> usize {
     let buckets = map.capacity() * (std::mem::size_of::<(PathBuf, Vec<FamilyId>)>() + 1);
     let inner: usize = map
         .iter()
@@ -80,6 +81,7 @@ struct SharedLoadedFiles {
     /// Lock-free monotonic mirror of `files.len()` (append-only; never shrinks), stored with
     /// `Release` strictly after `cached_ids` is refreshed under `table`.
     count: AtomicUsize,
+    registered_count: AtomicUsize,
     table: Mutex<SharedLoadedTable>,
 }
 
@@ -108,8 +110,9 @@ impl LoadedFiles {
     pub fn new() -> Self {
         Self {
             inner: LoadedFilesInner::Private(PrivateLoadedFiles {
-                files: FxHashMap::default(),
+                files: HashMap::new(),
                 cached_ids: empty_family_ids(),
+                registered_count: 0,
             }),
         }
     }
@@ -121,8 +124,9 @@ impl LoadedFiles {
             inner: LoadedFilesInner::Shared(Arc::new(SharedLoadedFiles {
                 id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
                 count: AtomicUsize::new(0),
+                registered_count: AtomicUsize::new(0),
                 table: Mutex::new(SharedLoadedTable {
-                    files: FxHashMap::default(),
+                    files: HashMap::new(),
                     cached_ids: empty_family_ids(),
                     gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
                 }),
@@ -160,6 +164,15 @@ impl LoadedFiles {
         match &self.inner {
             LoadedFilesInner::Private(priv_files) => priv_files.files.len(),
             LoadedFilesInner::Shared(shared) => shared.count.load(Ordering::Acquire),
+        }
+    }
+
+    /// Number of distinct system font paths that registered at least one face (excluding
+    /// missing or invalid files whose registration yielded no families).
+    pub fn registered_len(&self) -> usize {
+        match &self.inner {
+            LoadedFilesInner::Private(priv_files) => priv_files.registered_count,
+            LoadedFilesInner::Shared(shared) => shared.registered_count.load(Ordering::Acquire),
         }
     }
 
@@ -250,14 +263,19 @@ impl LoadedFiles {
             LoadedFilesInner::Private(priv_files) => {
                 let mut changed = false;
                 for path in paths {
-                    let ids = priv_files.files.entry(path).or_insert_with_key(|path| {
-                        changed = true;
-                        let Some(blob) = blobs::load_blob(path) else {
-                            return Vec::new();
-                        };
-                        register_blob(collection, aliases, blob)
-                    });
-                    push_unique_families(&mut families, ids);
+                    match priv_files.files.entry(path) {
+                        Entry::Occupied(entry) => push_unique_families(&mut families, entry.get()),
+                        Entry::Vacant(entry) => {
+                            changed = true;
+                            let ids = blobs::load_blob(entry.key())
+                                .map_or_else(Vec::new, |blob| register_blob(collection, aliases, blob));
+                            if !ids.is_empty() {
+                                priv_files.registered_count += 1;
+                            }
+                            push_unique_families(&mut families, &ids);
+                            entry.insert(ids);
+                        }
+                    }
                 }
                 if changed {
                     extend_cached_ids(&mut priv_files.cached_ids, &families);
@@ -285,6 +303,9 @@ impl LoadedFiles {
                                 register_blob(collection, aliases, blob)
                             });
                             push_unique_families(&mut families, &ids);
+                            if !ids.is_empty() {
+                                shared.registered_count.fetch_add(1, Ordering::Release);
+                            }
                             extend_cached_ids(&mut table.cached_ids, &ids);
                             entry.insert(ids);
                             shared.count.store(table.files.len(), Ordering::Release);
@@ -313,11 +334,18 @@ impl LoadedFiles {
             LoadedFilesInner::Private(priv_files) => {
                 let mut changed = false;
                 for (path, blob) in entries {
-                    let ids = priv_files.files.entry(path).or_insert_with(|| {
-                        changed = true;
-                        register_blob(collection, aliases, blob)
-                    });
-                    push_unique_families(&mut families, ids);
+                    match priv_files.files.entry(path) {
+                        Entry::Occupied(entry) => push_unique_families(&mut families, entry.get()),
+                        Entry::Vacant(entry) => {
+                            changed = true;
+                            let ids = register_blob(collection, aliases, blob);
+                            if !ids.is_empty() {
+                                priv_files.registered_count += 1;
+                            }
+                            push_unique_families(&mut families, &ids);
+                            entry.insert(ids);
+                        }
+                    }
                 }
                 if changed {
                     extend_cached_ids(&mut priv_files.cached_ids, &families);
@@ -333,6 +361,9 @@ impl LoadedFiles {
                         }
                         Entry::Vacant(entry) => {
                             let ids = register_blob(collection, aliases, blob);
+                            if !ids.is_empty() {
+                                shared.registered_count.fetch_add(1, Ordering::Release);
+                            }
                             push_unique_families(&mut families, &ids);
                             entry.insert(ids);
                         }

@@ -24,12 +24,13 @@ use std::sync::{
 };
 use std::thread::JoinHandle;
 
-/// Cache key for a per-device pinned-pipeline compilation job (`(format, precompiled)`).
+/// Cache key for a per-device pinned-pipeline compilation job (`(format, precompiled, windfoil)`).
 #[cfg_attr(
     not(any(
         target_os = "windows",
         target_os = "android",
         target_os = "linux",
+        target_os = "macos",
         test
     )),
     allow(dead_code)
@@ -38,6 +39,7 @@ use std::thread::JoinHandle;
 pub(crate) struct PinnedKey {
     pub(crate) format: rune_gpu::TextureFormat,
     pub(crate) precompiled: bool,
+    pub(crate) windfoil: bool,
 }
 
 /// Outcome of [`PinnedWork::publish`], distinguishing a successful cache write from a write
@@ -266,6 +268,26 @@ impl<T> CoordState<T> {
     }
 }
 
+#[inline(never)]
+fn take_finished_handles(
+    retired: &mut Vec<JoinHandle<()>>,
+    joining_count: &mut usize,
+) -> Vec<JoinHandle<()>> {
+    let mut ready = Vec::new();
+    let mut i = 0;
+    while i < retired.len() {
+        if retired[i].is_finished() {
+            ready.push(retired.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    if !ready.is_empty() {
+        *joining_count += ready.len();
+    }
+    ready
+}
+
 /// Per-device coordinator that deduplicates concurrent pinned-pipeline builds for the same key
 /// and runs queued builds sequentially on one on-demand `rune-pinned-pipelines` worker thread.
 pub(crate) struct PinnedCoordinator<T> {
@@ -330,21 +352,11 @@ impl<T> PinnedCoordinator<T> {
 
     /// Joins any retired worker handles whose threads have already exited without blocking.
     pub(crate) fn reap_finished(&self) {
-        let mut ready = Vec::new();
-        {
+        let ready = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut i = 0;
-            while i < st.retired.len() {
-                if st.retired[i].is_finished() {
-                    ready.push(st.retired.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            if !ready.is_empty() {
-                st.joining_count += ready.len();
-            }
-        }
+            let s = &mut *st;
+            take_finished_handles(&mut s.retired, &mut s.joining_count)
+        };
         let count = ready.len();
         for handle in ready {
             handle.join().ok();
@@ -436,13 +448,39 @@ impl<T: Clone + Send + 'static> PinnedCoordinator<T> {
         )),
         allow(dead_code)
     )]
+    #[inline]
     pub(crate) fn submit(
         self: &Arc<Self>,
         key: PinnedKey,
         check_cache: impl FnOnce() -> Option<T>,
         make_work: impl FnOnce() -> PinnedWork<T>,
     ) -> SubmitOutcome<T> {
-        let mut ready_handles = Vec::new();
+        let mut check_cache = Some(check_cache);
+        let mut make_work = Some(make_work);
+        self.submit_inner(
+            key,
+            &mut || check_cache.take().and_then(|f| f()),
+            &mut || make_work.take().map(|f| f()).expect("make_work called once"),
+        )
+    }
+
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            target_os = "android",
+            target_os = "linux",
+            test
+        )),
+        allow(dead_code)
+    )]
+    #[inline(never)]
+    fn submit_inner(
+        self: &Arc<Self>,
+        key: PinnedKey,
+        check_cache: &mut dyn FnMut() -> Option<T>,
+        make_work: &mut dyn FnMut() -> PinnedWork<T>,
+    ) -> SubmitOutcome<T> {
+        let ready_handles;
         let (job, spawn_gen) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.shutdown {
@@ -466,18 +504,6 @@ impl<T: Clone + Send + 'static> PinnedCoordinator<T> {
                 return SubmitOutcome::InFlight(Arc::clone(&queued.job));
             }
 
-            let mut i = 0;
-            while i < st.retired.len() {
-                if st.retired[i].is_finished() {
-                    ready_handles.push(st.retired.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            if !ready_handles.is_empty() {
-                st.joining_count += ready_handles.len();
-            }
-
             let job = Arc::new(SharedJob::new(key));
             let work = make_work();
             st.queue.push_back(QueuedJob {
@@ -493,6 +519,8 @@ impl<T: Clone + Send + 'static> PinnedCoordinator<T> {
             } else {
                 None
             };
+            let s = &mut *st;
+            ready_handles = take_finished_handles(&mut s.retired, &mut s.joining_count);
             (job, spawn_gen)
         };
 

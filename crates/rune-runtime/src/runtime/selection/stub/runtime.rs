@@ -64,16 +64,10 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn drawn_box(&self, i: usize) -> [f32; 4] {
-        let r = self
-            .paint
-            .drawn
-            .get(i)
-            .filter(|d| d[2] > 0.0 || d[3] > 0.0)
-            .map_or_else(
-                || self.target_box_in_window(i),
-                |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]],
-            );
-        self.offset_rect_for_presented(i, r)
+        if let Some(d) = self.paint.drawn.get(i).filter(|d| d[2] > 0.0 || d[3] > 0.0) {
+            return self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]);
+        }
+        self.target_box_in_window(i)
     }
 
     fn on_press_keeps(&self, i: usize) -> OnPress {
@@ -698,6 +692,12 @@ impl RuntimeCore {
 
     stub_fns! {
         #[doc(hidden)] pub fn range_in(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> = ranges.iter().find(|r| r.0 == i).map(|r| (r.1, r.2));
+    }
+    #[inline]
+    pub(crate) fn range_in_sorted(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
+        debug_assert!(ranges.is_sorted_by_key(|r| r.0));
+        let at = ranges.partition_point(|r| r.0 < i);
+        ranges.get(at).filter(|r| r.0 == i).map(|r| (r.1, r.2))
     }
     stub_voids! {
         #[doc(hidden)] pub fn push_selection(_o: &mut Vec<Instance>, _sr: &mut Vec<usize>, _f: TextFlow<'_>, _a: usize, _b: usize, _or: [f32; 2], _k: f32, _fi: [f32; 4], _s: f32, _c: [f32; 4], _fa: [f32; 4], _j: usize);

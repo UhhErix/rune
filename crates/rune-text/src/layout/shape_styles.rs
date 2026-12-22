@@ -2,7 +2,8 @@
 //! [`TextSystem::layout_input`](super::shape).
 
 use std::borrow::Cow;
-use std::ops::Range;
+use std::collections::HashMap;
+use std::ops::{Deref, Range};
 use std::rc::Rc;
 
 use crate::fonts::css::FontFamilyName;
@@ -19,27 +20,9 @@ mod spans;
 mod variations;
 
 pub(crate) use letter_spacing::SpanLetterSpacings;
-/// Collects valid UTF-8 byte ranges of `spans` that override font size, when at least one
-/// flattened [`crate::SpanStyle`] requests [`crate::LineHeightMode::Relative`].
-pub(crate) fn resized_span_ranges(
-    text: &str,
-    spans: &[crate::Span],
-    flat_styles: &[crate::SpanStyle],
-) -> Vec<Range<usize>> {
-    if !flat_styles
-        .iter()
-        .any(|s| s.span_line_height_mode() == Some(crate::LineHeightMode::Relative))
-    {
-        return Vec::new();
-    }
-    spans
-        .iter()
-        .filter(|s| s.start < s.end && s.size.is_some())
-        .map(|s| (s.start as usize).min(text.len())..(s.end as usize).min(text.len()))
-        .filter(|r| !r.is_empty() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
-        .collect()
-}
-pub(crate) use spans::ResolvedSpanStyles;
+pub(crate) use spans::{ResolvedSpanStyles, resized_span_ranges};
+pub(super) use spans::{layout_has_notdef, record_layout_notdef};
+use spans::{SpanFamilyRef, engine_stack_bytes};
 pub(super) use variations::resolve_variations;
 
 /// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
@@ -55,8 +38,9 @@ fn into_owned_family(f: FontFamilyName<'_>) -> FontFamilyName<'static> {
     }
 }
 
-/// Base family stack plus its `primary_len` (leading explicit entries before the appended fallback
-/// tail), captured when the stack was constructed so later registry growth cannot shift the split.
+/// Resolved family stack plus its `primary_len` (leading explicit entries before the appended
+/// fallback tail), captured when the stack was constructed so later registry growth cannot shift
+/// the split.
 #[derive(Clone)]
 pub(crate) enum FamilyStack {
     Shared(Rc<[FontFamilyName<'static>]>, usize),
@@ -75,6 +59,21 @@ impl FamilyStack {
     #[inline]
     pub(crate) fn tail_len(&self) -> usize {
         self.as_slice().len().saturating_sub(self.primary_len())
+    }
+}
+
+impl Deref for FamilyStack {
+    type Target = [FontFamilyName<'static>];
+    #[inline]
+    fn deref(&self) -> &[FontFamilyName<'static>] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[FontFamilyName<'static>]> for FamilyStack {
+    #[inline]
+    fn as_ref(&self) -> &[FontFamilyName<'static>] {
+        self.as_slice()
     }
 }
 
@@ -263,16 +262,23 @@ impl ShapeScratch {
         fn fam_bytes(v: &Vec<FontFamilyName<'static>>) -> usize {
             vec_bytes(v).saturating_add(v.iter().map(family_name_heap_bytes).sum::<usize>())
         }
+        fn stack_bytes(s: &FamilyStack) -> usize {
+            match s {
+                // Shared slices are owned by FamilyStackCache; put_scratch clears resolved_styles before accounting.
+                FamilyStack::Shared(..) => 0,
+                FamilyStack::Owned(v, _) => fam_bytes(v),
+            }
+        }
         let stacks_bytes: usize = self.stacks.iter().map(fam_bytes).sum();
         let r = &self.resolved_styles;
         let resolved_bytes = vec_bytes(&r.families)
-            .saturating_add(r.families.iter().map(|(_, v)| fam_bytes(v)).sum::<usize>())
+            .saturating_add(r.families.iter().map(|(_, v)| stack_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.features))
             .saturating_add(r.features.iter().map(|(_, v)| vec_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.baselines))
             .saturating_add(vec_bytes(&r.letter_spacings))
             .saturating_add(vec_bytes(&r.scripts))
-            .saturating_add(r.scripts.iter().map(|(_, v)| fam_bytes(v)).sum::<usize>())
+            .saturating_add(r.scripts.iter().map(|(_, v)| stack_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.family_primary_lens))
             .saturating_add(vec_bytes(&r.script_primary_lens))
             .saturating_add(fam_bytes(&r.math_script));
@@ -327,7 +333,7 @@ pub(super) fn family_slice_bytes(slice: Option<&[FontFamilyName<'static>]>) -> u
 }
 
 #[inline]
-fn named_map_bytes<V>(map: &FxHashMap<Box<str>, V>, value_bytes: impl Fn(&V) -> usize) -> usize {
+fn named_map_bytes<V>(map: &HashMap<Box<str>, V>, value_bytes: impl Fn(&V) -> usize) -> usize {
     let table = crate::layout::cache::hashbrown_map_bytes(map.capacity(), std::mem::size_of::<(Box<str>, V)>());
     let entries: usize = map.iter().map(|(k, v)| k.len().saturating_add(value_bytes(v))).sum();
     table.saturating_add(entries)
@@ -384,25 +390,29 @@ pub(super) struct PlainAsciiPlanCache {
 /// extra bytes.
 #[derive(Default)]
 pub(crate) struct FamilyStackCache {
-    valid: bool,
+    pub(super) valid: bool,
     sans_key: String,
     mono_key: String,
     system_mono_key: Vec<String>,
     symbol_key: Vec<&'static str>,
     math_key: Vec<&'static str>,
     mono_scripts_key: Vec<&'static str>,
-    alias_len: usize,
-    shaped_epoch: u64,
+    pub(super) alias_len: usize,
+    pub(super) shaped_epoch: u64,
     pub(super) shared_epoch: u64,
+    pub(super) invalidation_epoch: u64,
+    pub(super) system_mono_epoch: u64,
     font_files_len: usize,
+    pub(super) collection_identity: (u64, u64),
     pub(super) collection_families: usize,
     full_faces_count: usize,
     emoji_key: Option<&'static str>,
     lazy_pua_key: (usize, u64),
-    sans: Option<(Rc<[FontFamilyName<'static>]>, usize)>,
-    mono: Option<(Rc<[FontFamilyName<'static>]>, usize)>,
-    system_mono: Option<(Rc<[FontFamilyName<'static>]>, usize)>,
-    named: FxHashMap<Box<str>, (Rc<[FontFamilyName<'static>]>, usize)>,
+    pub(super) sans: Option<(Rc<[FontFamilyName<'static>]>, usize)>,
+    pub(super) mono: Option<(Rc<[FontFamilyName<'static>]>, usize)>,
+    pub(super) system_mono: Option<(Rc<[FontFamilyName<'static>]>, usize)>,
+    pub(super) resolved_ids: [Option<crate::engine::FamilyStack>; 3],
+    named: HashMap<Box<str>, (Rc<[FontFamilyName<'static>]>, usize)>,
     pub(super) plain_ascii_plan: PlainAsciiPlanCache,
     shape_scratch: Option<Box<ShapeScratch>>,
     lease: crate::layout::cache::CacheLease,
@@ -410,6 +420,16 @@ pub(crate) struct FamilyStackCache {
     pub(crate) builds: usize,
     #[cfg(test)]
     pub(crate) scratch_reuses: usize,
+    #[cfg(test)]
+    pub(crate) id_hits: usize,
+    #[cfg(test)]
+    pub(crate) exact_skips: usize,
+    #[cfg(test)]
+    pub(crate) exact_runs: usize,
+    #[cfg(test)]
+    pub(crate) mono_quant_calls: usize,
+    #[cfg(test)]
+    pub(crate) mono_fits_post_calls: usize,
 }
 
 impl FamilyStackCache {
@@ -438,6 +458,7 @@ impl FamilyStackCache {
             .saturating_add(family_slice_bytes(self.sans.as_ref().map(|(s, _)| s.as_ref())))
             .saturating_add(family_slice_bytes(self.mono.as_ref().map(|(s, _)| s.as_ref())))
             .saturating_add(family_slice_bytes(self.system_mono.as_ref().map(|(s, _)| s.as_ref())))
+            .saturating_add(self.resolved_ids.iter().flatten().map(engine_stack_bytes).sum::<usize>())
             .saturating_add(named_map_bytes(&self.named, |(v, _)| family_slice_bytes(Some(v.as_ref()))))
             .saturating_add(self.plain_ascii_plan_bytes())
             .saturating_add(self.shape_scratch.as_deref().map_or(0, ShapeScratch::heap_bytes))
@@ -476,7 +497,10 @@ impl FamilyStackCache {
         self.symbol_key = Vec::new();
         self.math_key = Vec::new();
         self.mono_scripts_key = Vec::new();
+        self.invalidation_epoch = 0;
+        self.system_mono_epoch = 0;
         self.font_files_len = 0;
+        self.collection_identity = (0, 0);
         self.collection_families = 0;
         self.full_faces_count = 0;
         self.emoji_key = None;
@@ -484,7 +508,8 @@ impl FamilyStackCache {
         self.sans = None;
         self.mono = None;
         self.system_mono = None;
-        self.named = FxHashMap::default();
+        self.resolved_ids = Default::default();
+        self.named = HashMap::new();
         self.plain_ascii_plan.clear();
         self.shape_scratch = None;
         self.sync_gauge();
@@ -535,7 +560,10 @@ impl FamilyStackCache {
         alias_len: usize,
         shaped_epoch: u64,
         shared_epoch: u64,
+        invalidation_epoch: u64,
+        system_mono_epoch: u64,
         font_files_len: usize,
+        collection_identity: (u64, u64),
         collection_families: usize,
         full_faces_count: usize,
         emoji: Option<&'static str>,
@@ -545,7 +573,10 @@ impl FamilyStackCache {
             && self.alias_len == alias_len
             && self.shaped_epoch == shaped_epoch
             && self.shared_epoch == shared_epoch
+            && self.invalidation_epoch == invalidation_epoch
+            && self.system_mono_epoch == system_mono_epoch
             && self.font_files_len == font_files_len
+            && self.collection_identity == collection_identity
             && self.collection_families == collection_families
             && self.full_faces_count == full_faces_count
             && self.emoji_key == emoji
@@ -575,7 +606,10 @@ impl FamilyStackCache {
         self.alias_len = alias_len;
         self.shaped_epoch = shaped_epoch;
         self.shared_epoch = shared_epoch;
+        self.invalidation_epoch = invalidation_epoch;
+        self.system_mono_epoch = system_mono_epoch;
         self.font_files_len = font_files_len;
+        self.collection_identity = collection_identity;
         self.collection_families = collection_families;
         self.full_faces_count = full_faces_count;
         self.emoji_key = emoji;
@@ -583,6 +617,7 @@ impl FamilyStackCache {
         self.sans = None;
         self.mono = None;
         self.system_mono = None;
+        self.resolved_ids = Default::default();
         self.named.clear();
         self.plain_ascii_plan.clear();
         self.sync_gauge();
@@ -626,6 +661,7 @@ fn build_with_symbols(
 
 impl TextSystem {
     pub(crate) fn sync_family_stacks(&mut self) {
+        let collection_identity = self.font_state.fonts.cache_identity();
         let collection_families = self.font_state.fonts.family_count();
         let full_faces_count = if self.font_state.isolated {
             self.font_state.faces_taken
@@ -649,6 +685,7 @@ impl TextSystem {
         if self.family_stacks.shared_epoch != shared_epoch {
             self.font_state.primary_traks.clear();
             self.font_state.primary_axes.clear();
+            self.font_state.primary_extents.clear();
             self.font_state.primary_family_features.clear();
         }
         self.family_stacks.sync(
@@ -661,7 +698,10 @@ impl TextSystem {
             self.font_state.family_aliases.len(),
             self.shaped_epoch,
             shared_epoch,
+            self.font_state.invalidation_epoch,
+            self.font_state.system_mono_epoch,
             self.font_state.font_files.len(),
+            collection_identity,
             collection_families,
             full_faces_count,
             self.font_state.emoji,
@@ -669,17 +709,10 @@ impl TextSystem {
         );
     }
 
-
-
-    /// Returns the resolved base family stack for `family` and, when `has_mono_span` is true,
-    /// the resolved `Family::Mono` stack, reusing cached `Rc<[FontFamilyName<'static>]>` slices
-    /// across cold shape misses while font inputs remain unchanged.
-    pub(super) fn resolve_base_family_stacks(
-        &mut self,
-        family: Family,
-        has_mono_span: bool,
-    ) -> (FamilyStack, Option<FamilyStack>) {
-        self.sync_family_stacks();
+    /// Returns the resolved family stack for `family` assuming [`Self::sync_family_stacks`] has
+    /// already been called since the last font-state mutation, reusing cached
+    /// `Rc<[FontFamilyName<'static>]>` slices for both element and span family overrides.
+    fn resolve_family_stack_synced(&mut self, family: SpanFamilyRef<'_>) -> FamilyStack {
         let get_sans = |ts: &mut Self| -> FamilyStack {
             if let Some((cached, primary_len)) = &ts.family_stacks.sans {
                 return FamilyStack::Shared(Rc::clone(cached), *primary_len);
@@ -743,10 +776,10 @@ impl TextSystem {
                 FamilyStack::Shared(rc, primary_len)
             }
         };
-        let primary = match family {
-            Family::Sans => get_sans(self),
-            Family::Mono => get_mono(self),
-            Family::Named(list) => {
+        match family {
+            SpanFamilyRef::Sans => get_sans(self),
+            SpanFamilyRef::Mono => get_mono(self),
+            SpanFamilyRef::Named(list) => {
                 if let Some((cached, primary_len)) = self.family_stacks.named.get(list) {
                     FamilyStack::Shared(Rc::clone(cached), *primary_len)
                 } else {
@@ -780,7 +813,7 @@ impl TextSystem {
                     }
                 }
             }
-            Family::SystemMono => {
+            SpanFamilyRef::SystemMono => {
                 if let Some((cached, primary_len)) = &self.family_stacks.system_mono {
                     FamilyStack::Shared(Rc::clone(cached), *primary_len)
                 } else {
@@ -801,30 +834,26 @@ impl TextSystem {
                     }
                 }
             }
-        };
+        }
+    }
+
+    /// Returns the resolved base family stack for `family` and, when `has_mono_span` is true,
+    /// the resolved `Family::Mono` stack, reusing cached `Rc<[FontFamilyName<'static>]>` slices
+    /// across cold shape misses while font inputs remain unchanged.
+    pub(super) fn resolve_base_family_stacks(
+        &mut self,
+        family: Family,
+        has_mono_span: bool,
+    ) -> (FamilyStack, Option<FamilyStack>) {
+        self.sync_family_stacks();
+        let primary = self.resolve_family_stack_synced(SpanFamilyRef::from_tok(family));
         let mono = if !has_mono_span {
             None
         } else if family == Family::Mono {
             Some(primary.clone())
         } else {
-            Some(get_mono(self))
+            Some(self.resolve_family_stack_synced(SpanFamilyRef::Mono))
         };
         (primary, mono)
     }
-}
-
-pub(super) fn layout_has_notdef(layout: &crate::BrokenParagraph) -> bool {
-    for line in layout.lines() {
-        for item in line.items() {
-            if let crate::PositionedItem::GlyphRun(gr) = item {
-                if crate::is_hidden_size(gr.run().font_size()) {
-                    continue;
-                }
-                if gr.glyphs().any(|g| g.id == 0) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }

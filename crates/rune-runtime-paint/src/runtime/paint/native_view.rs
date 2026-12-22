@@ -50,9 +50,9 @@ fn nearest_rounded_ancestor_clip(
     if !s.is_finite() || s <= 0.0 {
         return None;
     }
-    let mut parent = rt.tree.nodes[i].parent();
+    let mut parent = rt.tree.node(i).parent();
     while let Some(p) = parent {
-        let anc = &rt.tree.nodes[p];
+        let anc = rt.tree.node(p);
         parent = anc.parent();
         let Some(inh) = rt.paint.inh_scratch.get(p) else {
             continue;
@@ -232,14 +232,16 @@ impl PaintNativeViewCoreExt for RuntimeCore {
         turned: Option<([f32; 4], [f32; 4])>,
         in_isolated_layer: bool,
     ) -> bool {
-        let Some(nv) = self.tree.nodes[i].native_view.as_ref() else {
-            return false;
+        let placement = {
+            let Some(nv) = self.tree.node(i).native_view.as_ref() else {
+                return false;
+            };
+            match nv.placement() {
+                NativeViewPlacement::Under if nv.has_windows_hwnd_child() => NativeViewPlacement::Above,
+                other => other,
+            }
         };
-        let placement = match nv.placement() {
-            NativeViewPlacement::Under if nv.has_windows_hwnd_child() => NativeViewPlacement::Above,
-            other => other,
-        };
-        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) {
+        if self.tree.node(i).hidden() || self.subtree_exiting(i) {
             return false;
         }
         let in_modal = self.modal_member(i);
@@ -254,7 +256,18 @@ impl PaintNativeViewCoreExt for RuntimeCore {
         if placement == NativeViewPlacement::Under && in_isolated_layer {
             return false;
         }
-        let n = &self.tree.nodes[i];
+        // OS-hosted native views need exact window-space frames and viewport clips every scroll
+        // frame, so spill enclosing spatial scopes instead of deferring translation to the GPU.
+        if self.paint.spatial.has_open() {
+            if !self.paint.suppress_under_punch() {
+                self.spill_active_spatial();
+            }
+            return false;
+        }
+        let n = self.tree.node(i);
+        let Some(nv) = n.native_view.as_ref() else {
+            return false;
+        };
         let id = n.id;
         let view_id = nv.view_id();
         let weak = nv.downgrade();
@@ -320,6 +333,7 @@ impl PaintNativeViewCoreExt for RuntimeCore {
             self.instances[at] = noop;
             self.instances[at + 1] = noop;
             self.instances[at + 2] = noop;
+            if let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(at); }
         }
         let punch_at = (placement == NativeViewPlacement::Under && !self.paint.suppress_under_punch()).then(|| {
             self.push_native_view_under_punch([r[0], r[1], w, h], radii, content_clip, fade, fade_origin)

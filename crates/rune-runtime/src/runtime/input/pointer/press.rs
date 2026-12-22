@@ -173,7 +173,6 @@ impl RuntimeCore {
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
-        self.sync_presented_scroll_chrome_for_input();
         let modified_target = self.modified_press_target(x, y);
         let target = self.primary_target(x, y).filter(|&ti| {
             !(modified_target.is_none()
@@ -202,6 +201,7 @@ impl RuntimeCore {
         // A press is the hand's: hover follows the pointer through moving layout.
         self.release_hover_hold();
         self.kbd.focus.step(focus_machine::FocusEvent::Pointed);
+        self.kbd.pending_nav_key = false;
         self.dismiss_help();
         // A press cancels the waits to report an enter; the next move after it starts them again.
         self.pointer.press_hover_delays();

@@ -90,6 +90,10 @@ pub struct LayersCore {
     pub frame_seq: u64,
     pub top_scopes: Vec<(u32, u32)>,
     pub additive: Option<(rune_gpu::RenderPipeline, rune_gpu::RenderPipeline)>,
+    /// FX-free layer composite overrides populated by `defaults::add_layer_format` (for example
+    /// Windows DX12 WARP `PINNED_SLOT_LAYER` PSOs used by `scaled.rs` without `rune-render-fx`).
+    #[doc(hidden)]
+    pub core_composites: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     pub element_shaders: Option<crate::element_shader::Cache>,
     pub sync_element_shaders: bool,
     pub pending_shaders: Vec<rune_paint::ElementShaderDraw>,
@@ -103,6 +107,8 @@ pub struct LayersCore {
     pub descriptor_commit: DescriptorCommit,
     #[doc(hidden)]
     pub staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
+    #[doc(hidden)]
+    pub scaled_pad: Option<Box<crate::scaled::ScaledPadScratch>>,
     pub fx: Option<Box<dyn LayersFxBackend>>,
 }
 
@@ -128,6 +134,7 @@ impl Default for LayersCore {
             frame_seq: 0,
             top_scopes: Vec::new(),
             additive: None,
+            core_composites: Vec::new(),
             element_shaders: None,
             sync_element_shaders: false,
             pending_shaders: Vec::new(),
@@ -140,6 +147,7 @@ impl Default for LayersCore {
             blur_cohort: Vec::new(),
             descriptor_commit: DescriptorCommit::default(),
             staging_cpu_gauge: std::sync::Mutex::new(procwatch::Lease::empty(&STAGING_CPU_GAUGE)),
+            scaled_pad: None,
             fx: None,
         }
     }
@@ -258,6 +266,7 @@ impl LayersCore {
 
     #[inline]
     pub(crate) fn clear_blend_and_affine(&mut self) {
+        self.core_composites.clear();
         if let Some(fx) = &mut self.fx {
             fx.clear_blend_and_affine();
         }
@@ -332,6 +341,8 @@ impl LayersCore {
         self.target_binds.clear();
         self.hazards.clear();
         self.top_scopes = Vec::new();
+        self.core_composites.clear();
+        self.scaled_pad = None;
         if let Some(fx) = &mut self.fx {
             fx.clear_all();
         }
@@ -359,28 +370,6 @@ impl LayersCore {
     }
 
     #[inline]
-    pub(crate) fn has_ready_pose_targets(
-        &self,
-        format: rune_gpu::TextureFormat,
-        instance_count: u32,
-        require_encoded: bool,
-    ) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(|fx| fx.has_ready_pose_targets(format, instance_count, require_encoded))
-    }
-
-    #[inline]
-    pub(crate) fn chrome_quads_outside_isolated_layers(
-        &self,
-        plan: &rune_present::PosePlan,
-    ) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(|fx| fx.chrome_quads_outside_isolated_layers(plan))
-    }
-
-    #[inline]
     pub fn is_explicit_format(&self, f: rune_gpu::TextureFormat) -> bool {
         self.explicit_formats.contains(&f)
     }
@@ -389,18 +378,6 @@ impl LayersCore {
         if !self.explicit_formats.contains(&f) {
             self.explicit_formats.push(f);
         }
-    }
-
-    pub fn plan_disjoint_from_pose_range(&self, start: usize, end: usize) -> bool {
-        start <= end
-            && self.pending_backdrop_filters.is_empty()
-            && self.effect_backdrops.pending.is_empty()
-            && self.pending_scroll_fade_blurs.is_empty()
-            && self.pending_shaders.is_empty()
-            && self
-                .fx
-                .as_deref()
-                .is_none_or(|fx| fx.plan_disjoint_from_pose_range(start, end))
     }
 
     #[inline]
@@ -550,6 +527,7 @@ impl LayersCore {
             .saturating_add(self.effect_backdrops.heap_bytes())
             .saturating_add(vec_cap(&self.explicit_formats))
             .saturating_add(vec_cap(&self.top_scopes))
+            .saturating_add(vec_cap(&self.core_composites))
             .saturating_add(vec_cap(&self.hazards.entries))
             .saturating_add(vec_cap(&self.hazards.scopes))
     }

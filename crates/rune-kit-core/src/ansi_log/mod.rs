@@ -33,12 +33,16 @@
 //! drop(AnsiLogView::new(&log).build(&k));
 //! ```
 
+#[cfg(test)]
+mod copy_tests;
 mod filter;
 mod palette;
 mod parser;
 mod row;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod virtual_view_tests;
 mod view;
 mod virtual_view;
 
@@ -50,7 +54,7 @@ use rune::{Span, VirtualDocumentCopyRange};
 
 use self::palette::{DEFAULT_BOLD_WEIGHT, clamp_bold_weight};
 use self::parser::StreamParser;
-use crate::search::Fold;
+use crate::search::{Fold, FoldScratch, FoldSearcher};
 
 pub use self::filter::{AnsiLink, FilePathSpan, LogLevel, detect_file_paths, detect_log_level, detect_timestamp};
 pub use self::palette::{AnsiColor, AnsiPalette, AnsiResolved, AnsiStyle, AnsiUnderline};
@@ -242,6 +246,7 @@ pub(super) struct LogBuffer {
     evicted: u64,
     line_open: bool,
     trailing_newline: bool,
+    stream_id: virtual_view::StreamId,
     structure_version: u64,
     content_revision: u64,
 }
@@ -330,6 +335,7 @@ impl LogBuffer {
             self.evicted = 0;
             self.line_open = false;
             self.trailing_newline = false;
+            self.stream_id = virtual_view::StreamId::default();
             self.bump_structure();
             self.bump_content();
         }
@@ -499,6 +505,11 @@ impl AnsiLog {
         self.buf.structure_version
     }
 
+    #[inline]
+    pub(super) const fn stream_id(&self) -> u64 {
+        self.buf.stream_id.get()
+    }
+
     /// Monotonic revision bumped on every visible content change.
     #[inline]
     pub const fn revision(&self) -> u64 {
@@ -661,8 +672,8 @@ impl AnsiLog {
             }
             return out;
         }
-        let fold = Fold::default();
         let ascii_needle = query.is_ascii().then_some(query.as_bytes());
+        let mut folded = None;
         for (line_idx, line) in self.buf.lines.iter().enumerate() {
             if line.text.is_empty() {
                 continue;
@@ -684,9 +695,9 @@ impl AnsiLog {
                 }
                 continue;
             }
-            for range in fold.find(&line.text, query) {
-                out.push(AnsiMatch { line: line_idx, range });
-            }
+            let (searcher, scratch) =
+                folded.get_or_insert_with(|| (FoldSearcher::new(Fold::default(), query), FoldScratch::new()));
+            searcher.for_each_match(&line.text, scratch, |range| out.push(AnsiMatch { line: line_idx, range }));
         }
         out
     }
@@ -719,7 +730,8 @@ impl AnsiLog {
         case_sensitive: bool,
     ) -> Vec<usize> {
         let query = substring.filter(|s| !s.is_empty());
-        let fold = Fold::default();
+        let ascii_needle = query.filter(|q| !case_sensitive && q.is_ascii()).map(str::as_bytes);
+        let mut folded = None;
         let mut out = Vec::new();
         for (idx, line) in self.buf.lines.iter().enumerate() {
             if let Some(min) = min_level
@@ -727,10 +739,23 @@ impl AnsiLog {
             {
                 continue;
             }
-            if let Some(q) = query
-                && find_in_line(&line.text, q, case_sensitive, fold).is_empty()
-            {
-                continue;
+            if let Some(q) = query {
+                let matched = if line.text.is_empty() {
+                    false
+                } else if case_sensitive {
+                    line.text.contains(q)
+                } else if let Some(needle) = ascii_needle
+                    && line.text.is_ascii()
+                {
+                    line.text.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+                } else {
+                    let (searcher, scratch) =
+                        folded.get_or_insert_with(|| (FoldSearcher::new(Fold::default(), q), FoldScratch::new()));
+                    searcher.contains(&line.text, scratch)
+                };
+                if !matched {
+                    continue;
+                }
             }
             out.push(idx);
         }
