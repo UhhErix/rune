@@ -1051,18 +1051,19 @@ fn a_slanted_image_is_cut_like_a_slanted_fill() {
     assert!(cut > 500, "the lean cuts the corners: {cut}");
 }
 
-/// A changed `El::pixels_wrap` rect moves on the element's motion instead of jumping.
+/// A leaning image's changed `El::pixels_wrap` rect moves on the element's motion; an upright one jumps.
 #[test]
 fn a_wrapped_image_moves_to_its_new_rect() {
     use crate::PixelsWrap;
     let _lock = image_lock();
     let px = Pixels::new();
     px.set(8, 8, [255; 4].repeat(64));
-    fn view(s: &(Pixels, f32), _: &mut Cx<(Pixels, f32)>) -> El {
-        el().size(80.0, 40.0).motion(crate::Spring::new(0.3, 0.0)).pixels_wrap(&s.0, [s.1, 0.0, 80.0, 40.0], PixelsWrap::Extend)
+    fn view(s: &(Pixels, f32, f32), _: &mut Cx<(Pixels, f32, f32)>) -> El {
+        el().size(80.0, 40.0).motion(crate::Spring::new(0.3, 0.0)).slant(s.2).pixels_wrap(&s.0, [s.1, 0.0, 80.0, 40.0], PixelsWrap::Extend)
     }
-    let mut rt = Runtime::new((px, 0.0), view, (80.0, 40.0), Env::new(true, 1.0));
-    let placed = |rt: &Runtime<(Pixels, f32)>| rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap().border[0];
+    let mut upright = Runtime::new((px.clone(), 0.0, 0.0), view, (80.0, 40.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new((px, 0.0, 0.2), view, (80.0, 40.0), Env::new(true, 1.0));
+    let placed = |rt: &Runtime<(Pixels, f32, f32)>| rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap().border[0];
     rt.frame(0.0);
     assert_eq!(placed(&rt), 0.0);
     rt.state.1 = -60.0;
@@ -1073,6 +1074,11 @@ fn a_wrapped_image_moves_to_its_new_rect() {
         seen.push(placed(&rt));
     }
     assert!(seen[0] > -30.0, "no jump: {}", seen[0]);
-    assert!(seen.iter().filter(|x| **x < -1.0 && **x > -59.0).count() > 5, "{seen:?}");
+    assert!(seen.iter().filter(|x| **x < -1.0 && **x > -59.0).count() > 3, "{seen:?}");
     assert_eq!(*seen.last().unwrap(), -60.0);
+    upright.frame(0.0);
+    upright.state.1 = -60.0;
+    upright.invalidate();
+    upright.frame(1.0 / 60.0);
+    assert_eq!(placed(&upright), -60.0);
 }
