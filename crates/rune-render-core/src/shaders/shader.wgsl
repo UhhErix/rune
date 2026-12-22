@@ -739,6 +739,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             let srgb_blend = g.flags.x > 0.5;
             let hw_bilinear = tinted || (premultiplied && !srgb_blend);
             let wrap = u32(max(i.params.w, 0.0) + 0.5);
+            // `params.w` is the wrap mode plus a sixteenth of the box slant's tangent.
+            let lean = (max(i.params.w, 0.0) - f32(wrap)) * 16.0;
             let lo = vec2<i32>(i.uv.xy);
             let hi = max(lo + vec2<i32>(i.uv.zw) - vec2<i32>(1), lo);
             var c: vec4<f32>;
@@ -803,7 +805,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                     c = vec4<f32>(inv_lin * c.a, c.a);
                 }
             }
-            let cov = clamp(0.5 - d, 0.0, 1.0);
+            var id = d;
+            if (lean != 0.0) { id = sd_slanted(screen - center, half, i.radii, lean); }
+            let cov = clamp(0.5 - id, 0.0, 1.0);
             if (tinted) {
                 col = i.fill * (c.a * cov);
             } else {

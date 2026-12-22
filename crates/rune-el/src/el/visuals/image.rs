@@ -44,7 +44,8 @@ impl El {
     /// `AddressMode::{Repeat, MirrorRepeat, ClampToEdge}`. Clipped to the element's corner
     /// radius and combines with [`Self::pixels_tint`] and [`Self::image_filter`]. Unlike
     /// [`Self::pixels`], a wrapped image does not supply an intrinsic aspect ratio during layout.
-    /// A zero, negative, or non-finite width or height in `rect` draws nothing.
+    /// A zero, negative, or non-finite width or height in `rect` draws nothing. A changed `rect`
+    /// moves on the element's [`Self::motion`], and [`Self::slant`] cuts the image to a leaning box.
     ///
     /// ```
     /// use rune::{Pixels, PixelsWrap, el};

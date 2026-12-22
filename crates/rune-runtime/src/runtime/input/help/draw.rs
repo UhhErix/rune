@@ -154,6 +154,19 @@ impl RuntimeCore {
         for sh in look.shadows.iter().flatten().filter(|sh| sh.color.a > 0.0) {
             crate::runtime::hooks::paint::push_shadow(&mut self.instances, sh, sh.color, &cast);
         }
+        if let Some((slot, mark)) = look.effect && alpha > 0.001 {
+            self.instances.push(Instance {
+                rect: r,
+                radii,
+                fill: [0.0, 0.0, 0.0, alpha],
+                border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, 0.0, 0.0],
+                params: [if slot.backdrop { 1.0 } else { 0.0 }, KIND_EFFECT, slot.bleed * s * k, s * k],
+                uv: slot.data,
+                clip: NO_CLIP,
+                fade: [0; 4],
+            });
+            self.paint.has_compositor_markers = true;
+        }
         let (ring_w, ring) = look.ring.map_or((0.0, Color::TRANSPARENT), |(rw, c)| ((rw * s).max(1.0), c));
         let fill = premul(look.fill, alpha, srgb);
         self.instances.push(Instance {

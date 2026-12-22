@@ -526,7 +526,7 @@ fn pixels_wrap_extend_repeat_mirror_match_gpu_byte_for_byte() {
     }
 
     let tint = Color { r: 0.9, g: 0.3, b: 0.1, a: 0.8 }.premul_srgb(1.0);
-    let instances = [
+    let upright = [
         // Top row: Nearest sampling with inset placed rect (exercises negative & positive offsets).
         Instance {
             rect: [4.0, 4.0, 48.0, 48.0],
@@ -607,35 +607,42 @@ fn pixels_wrap_extend_repeat_mirror_match_gpu_byte_for_byte() {
         },
     ];
 
-    let mut atlas = Atlas::new();
-    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
-    let mut cpu_px = vec![0u8; (w * h * 4) as usize];
-    paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints wrapped images");
+    // Upright, then leaning either way (`El::slant`).
+    for lean in [0.0, 0.3, -0.2] {
+        let instances = upright.map(|mut i| {
+            i.params[3] = Instance::image_wrap_param(i.params[3], lean);
+            i
+        });
+        let mut atlas = Atlas::new();
+        let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
+        let mut cpu_px = vec![0u8; (w * h * 4) as usize];
+        paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints wrapped images");
 
-    // Verify no magenta atlas neighbour leaked anywhere in the output.
-    for y in 0..h {
-        for x in 0..w {
-            let at = ((y * w + x) * 4) as usize;
-            let (b, g, r) = (cpu_px[at], cpu_px[at + 1], cpu_px[at + 2]);
-            assert!(!(r > 200 && g < 30 && b > 200), "magenta atlas bleed at ({x},{y}): rgb=({r},{g},{b})");
+        // Verify no magenta atlas neighbour leaked anywhere in the output.
+        for y in 0..h {
+            for x in 0..w {
+                let at = ((y * w + x) * 4) as usize;
+                let (b, g, r) = (cpu_px[at], cpu_px[at + 1], cpu_px[at + 2]);
+                assert!(!(r > 200 && g < 30 && b > 200), "magenta atlas bleed at ({x},{y}): rgb=({r},{g},{b})");
+            }
         }
+
+        let format = rune_gpu::TextureFormat::Bgra8Unorm;
+        let mut renderer = Renderer::new(&gpu.device, format);
+        renderer.set_srgb_blend(true);
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (w, h));
+        let target = Offscreen::with_format(&gpu.device, w, h, format);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        let gpu_px = target.read(&gpu.device);
+
+        let d = drift(Pixels::bgra(&cpu_px, w, h, w as usize * 4), Pixels::bgra(&gpu_px, w, h, w as usize * 4));
+        assert_eq!(d.over_two, 0, "wrapped image leaning {lean} CPU/GPU drift: {d:?}");
+        assert!(d.max <= 1, "wrapped image CPU/GPU max diff > 1: {d:?}");
     }
-
-    let format = rune_gpu::TextureFormat::Bgra8Unorm;
-    let mut renderer = Renderer::new(&gpu.device, format);
-    renderer.set_srgb_blend(true);
-    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
-    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (w, h));
-    let target = Offscreen::with_format(&gpu.device, w, h, format);
-    let mut enc = gpu.device.create_command_encoder(&Default::default());
-    renderer.draw(&mut enc, &target.view, clear);
-    target.copy(&mut enc);
-    renderer.submit(&gpu.queue, enc);
-    let gpu_px = target.read(&gpu.device);
-
-    let d = drift(Pixels::bgra(&cpu_px, w, h, w as usize * 4), Pixels::bgra(&gpu_px, w, h, w as usize * 4));
-    assert_eq!(d.over_two, 0, "wrapped image CPU/GPU drift: {d:?}");
-    assert!(d.max <= 1, "wrapped image CPU/GPU max diff > 1: {d:?}");
 }
 
 #[test]

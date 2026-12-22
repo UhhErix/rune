@@ -1,7 +1,7 @@
 //! `KIND_IMAGE` texel decoding, wrapping, and nearest/bilinear sampling matching `shader.wgsl`.
 
 #[cfg(any(test, feature = "test-hooks"))]
-use super::{clamp01, mix4, scale4, sd_rounded};
+use super::{clamp01, mix4, scale4, sd_slanted};
 #[cfg(any(test, feature = "test-hooks"))]
 use rune_paint::Instance;
 use rune_paint::shader_consts;
@@ -180,10 +180,11 @@ pub fn image(
         return [0.0; 4];
     }
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
-    let d = sd_rounded(
+    let d = sd_slanted(
         [p[0] - i.rect[0] - half[0], p[1] - i.rect[1] - half[1]],
         half,
         i.radii,
+        i.image_slant(),
     );
     let lo = [i.uv[0] as i32, i.uv[1] as i32];
     // Sub-texel crops (0 < uv < 1) span <1 texel and sample `lo` without bleeding neighbouring slots.

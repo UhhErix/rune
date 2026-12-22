@@ -991,3 +991,88 @@ fn load_keyed_and_with_limits_render_via_rune_reexports() {
     rt.frame(0.0);
     assert!(rt.instances.iter().any(|i| i.kind() == Some(crate::render::Kind::Image)));
 }
+
+/// Reads `rt`'s last frame back from the GPU at `size`, or `None` without an adapter.
+fn read_frame<S: 'static>(rt: &mut Runtime<S>, size: (u32, u32)) -> Option<Vec<u8>> {
+    let gpu = Gpu::test_headless()?;
+    let mut renderer = renderer_for(&gpu, OFFSCREEN_FORMAT);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    let target = Offscreen::new(&gpu.device, size.0, size.1);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    target.copy(&mut enc);
+    renderer.submit(&gpu.queue, enc);
+    Some(target.read(&gpu.device))
+}
+
+/// `El::slant` cuts an image that fills its box exactly where it cuts a filled box, whatever the
+/// wrap mode, and leaves the mode itself alone.
+#[test]
+fn a_slanted_image_is_cut_like_a_slanted_fill() {
+    use crate::el::row;
+    use crate::{PixelsWrap, SurfaceFit};
+    let _lock = image_lock();
+    let white = Pixels::new();
+    white.set(64, 64, [255; 4].repeat(64 * 64));
+    fn view(s: &Pixels, _: &mut Cx<Pixels>) -> El {
+        let white = crate::Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        let boxed = |lean: f32| el().size(40.0, 60.0).slant(lean);
+        row()
+            .child(boxed(0.2).fill(white))
+            .child(boxed(0.2).pixels_wrap(s, [-30.0, -10.0, 140.0, 80.0], PixelsWrap::Extend))
+            .child(boxed(0.2).pixels_fit(s, SurfaceFit::Fill))
+            .child(boxed(-0.35).fill(white))
+            .child(boxed(-0.35).pixels_wrap(s, [0.0, 0.0, 16.0, 16.0], PixelsWrap::Repeat))
+    }
+    let mut rt = Runtime::new(white, view, (200.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let modes: Vec<_> = rt
+        .instances
+        .iter()
+        .filter(|i| i.kind() == Some(crate::render::Kind::Image))
+        .map(|i| ((i.params[3] + 0.5) as u32, i.image_slant()))
+        .collect();
+    assert_eq!(modes.iter().map(|m| m.0).collect::<Vec<_>>(), [2, 1, 3]);
+    for (got, want) in modes.iter().map(|m| m.1).zip([0.2f32.tan(), 0.2f32.tan(), (-0.35f32).tan()]) {
+        assert!((got - want).abs() < 1e-5, "{got} {want}");
+    }
+    let Some(out) = read_frame(&mut rt, (200, 60)) else { return };
+    let at = |x: usize, y: usize| i32::from(out[(y * 200 + x) * 4]);
+    let mut cut = 0;
+    for y in 0..60 {
+        for x in 0..40 {
+            assert!((at(x, y) - at(x + 40, y)).abs() <= 2, "wrapped {x},{y}: {} {}", at(x, y), at(x + 40, y));
+            assert!((at(x, y) - at(x + 80, y)).abs() <= 2, "covering {x},{y}: {} {}", at(x, y), at(x + 80, y));
+            assert!((at(x + 120, y) - at(x + 160, y)).abs() <= 2, "leaning left {x},{y}");
+            cut += i32::from(at(x, y) == 0);
+        }
+    }
+    assert!(cut > 500, "the lean cuts the corners: {cut}");
+}
+
+/// A changed `El::pixels_wrap` rect moves on the element's motion instead of jumping.
+#[test]
+fn a_wrapped_image_moves_to_its_new_rect() {
+    use crate::PixelsWrap;
+    let _lock = image_lock();
+    let px = Pixels::new();
+    px.set(8, 8, [255; 4].repeat(64));
+    fn view(s: &(Pixels, f32), _: &mut Cx<(Pixels, f32)>) -> El {
+        el().size(80.0, 40.0).motion(crate::Spring::new(0.3, 0.0)).pixels_wrap(&s.0, [s.1, 0.0, 80.0, 40.0], PixelsWrap::Extend)
+    }
+    let mut rt = Runtime::new((px, 0.0), view, (80.0, 40.0), Env::new(true, 1.0));
+    let placed = |rt: &Runtime<(Pixels, f32)>| rt.instances.iter().find(|i| i.kind() == Some(crate::render::Kind::Image)).unwrap().border[0];
+    rt.frame(0.0);
+    assert_eq!(placed(&rt), 0.0);
+    rt.state.1 = -60.0;
+    rt.invalidate();
+    let mut seen = Vec::new();
+    for k in 1..=90 {
+        rt.frame(f64::from(k) / 60.0);
+        seen.push(placed(&rt));
+    }
+    assert!(seen[0] > -30.0, "no jump: {}", seen[0]);
+    assert!(seen.iter().filter(|x| **x < -1.0 && **x > -59.0).count() > 5, "{seen:?}");
+    assert_eq!(*seen.last().unwrap(), -60.0);
+}

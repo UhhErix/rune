@@ -515,6 +515,13 @@ impl LiveColors {
             commit_paint(scene, id, P_RADIAL[k], was, c, spring_c, instant);
         }
     }
+    if let Some(([x, y, w, h], _)) = vis.pixels_wrap {
+        let was = prev_vis(old_nodes, vis, old).and_then(|o| o.pixels_wrap.map(|(r, _)| r));
+        let rect = |[x, y, w, h]: [f32; 4]| rune_motion::Rect { x, y, w, h };
+        commit_paint(scene, id, P_PIXELS_RECT, was.map(rect), rect([x, y, w, h]), spring_l, instant);
+    } else if scene.store().has(id, P_PIXELS_RECT) {
+        scene.store_mut().remove(id, P_PIXELS_RECT);
+    }
     if let Some(ol) = vis.outline {
         let was = prev_vis(old_nodes, vis, old).and_then(|o| o.outline.map(|w| w.color));
         commit_paint(scene, id, P_OUTLINE, was, ol.color, spring_c, instant);

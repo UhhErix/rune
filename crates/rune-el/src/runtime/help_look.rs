@@ -42,6 +42,8 @@ pub struct HelpLook {
     #[doc(hidden)] pub side: crate::Side,
     /// Height in points of the pointer triangle facing the element (`HelpLook::arrow`); 0 draws none.
     #[doc(hidden)] pub arrow: f32,
+    /// The compositor slot under the tooltip's card (`HelpLook::effect_of`).
+    #[doc(hidden)] pub effect: Option<(crate::el::effect::EffectSlot, u32)>,
 }
 
 /// Function mapping a keycap label to an icon (`HelpLook::keycap_icon`), wrapped so
@@ -128,6 +130,7 @@ impl HelpLook {
             line: None,
             side: crate::Side::Bottom,
             arrow: 0.0,
+            effect: None,
         }
     }
     /// The tooltip sits on a line of `strut` text, as a web tooltip that is `display:
@@ -278,6 +281,15 @@ impl HelpLook {
     /// ```
     pub fn arrow(mut self, size: f32) -> Self {
         self.arrow = if size.is_finite() { size.max(0.0) } else { 0.0 };
+        self
+    }
+    /// Paints `el`'s [`El::effect`](crate::El::effect) slot (its mark, data, bleed and backdrop
+    /// request) under the tooltip's card, so a compositor can draw the card itself, as an app's
+    /// glass. The slot takes the card's rect and corner radius and the tooltip's fade
+    /// (`EffectSite::opacity`), and its backdrop copy is never bounded. An element without an
+    /// effect paints none.
+    pub fn effect_of(mut self, el: &crate::El) -> Self {
+        self.effect = el.vis.cold.effect.map(|slot| (slot, el.vis.cold.mark));
         self
     }
 }

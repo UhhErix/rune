@@ -7,7 +7,7 @@
 
 use super::image::{decode_texel_bytes, image_gamut_from_flags, srgb_tables, wrap_texel};
 use super::super::bin::Solid;
-use super::{clamp01, mix4, scale4, sd_rounded};
+use super::{clamp01, mix4, scale4, sd_slanted};
 use rune_paint::{Instance, shader_consts};
 
 /// Exact integer-coordinate bounds where `f32` arithmetic for `rect` and `edges` is exact.
@@ -37,6 +37,7 @@ pub(crate) struct PreparedImage<'p> {
     rect: [f32; 4],
     half: [f32; 2],
     radii: [f32; 4],
+    slant: f32,
     fill: [f32; 4],
     border: [f32; 4],
     uv: [f32; 4],
@@ -129,7 +130,8 @@ impl<'p> PreparedImage<'p> {
         let period = [dim[0] as f32 * scale, dim[1] as f32 * scale];
         let rect_finite = i.rect[0].is_finite() && i.rect[1].is_finite();
         let radii_finite = i.radii.iter().all(|v| v.is_finite());
-        let interior = (rect_finite && radii_finite).then(|| {
+        let slant = i.image_slant();
+        let interior = (rect_finite && radii_finite && slant == 0.0).then(|| {
             let exact_int_rect = i.rect[0] == i.rect[0].floor()
                 && i.rect[1] == i.rect[1].floor()
                 && i.rect[2] == i.rect[2].floor()
@@ -188,6 +190,7 @@ impl<'p> PreparedImage<'p> {
             rect: i.rect,
             half,
             radii: i.radii,
+            slant,
             fill: i.fill,
             border: i.border,
             uv: i.uv,
@@ -447,10 +450,11 @@ impl<'p> ImageRow<'p> {
         prep: &PreparedImage<'p>,
         px: f32,
     ) -> [f32; 4] {
-        let d = sd_rounded(
+        let d = sd_slanted(
             [px - prep.rect[0] - prep.half[0], self.dy],
             prep.half,
             prep.radii,
+            prep.slant,
         );
         let cov = clamp01(0.5 - d);
         if cov == 0.0 && prep.fill_finite {

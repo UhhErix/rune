@@ -79,6 +79,7 @@ use super::*;
         112 => "rotate-x",
         113 => "shape-mix",
         114 => "press-scale-y",
+        115 => "pixels-rect",
         _ => "custom",
     }
 }
@@ -127,6 +128,8 @@ use super::*;
     Prop::custom(92, PropClass::Shape),
     Prop::custom(93, PropClass::Shape),
 ];
+/// `El::pixels_wrap`'s presented rect, in logical points from the element's top-left.
+#[doc(hidden)] pub const P_PIXELS_RECT: Prop<rune_motion::Rect> = Prop::custom(115, PropClass::Shape);
 /// Whether `prop_id` can move, resize, or rescale an element's drawn bounds.
 #[inline]
 #[doc(hidden)] pub fn is_spatial_prop(prop_id: rune_motion::PropId) -> bool {
@@ -158,6 +161,7 @@ use super::*;
         || store.is_animating(id, P_CONIC_ANGLE)
         || store.is_animating(id, P_DASH_PHASE)
         || store.is_animating(id, P_SHAPE_MIX)
+        || store.is_animating(id, P_PIXELS_RECT)
         || P_SHADOWS.iter().any(|&p| store.is_animating(id, p))
         || P_SHADOW_GEO.iter().any(|&p| store.is_animating(id, p))
 }

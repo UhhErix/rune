@@ -333,7 +333,8 @@ impl El {
     /// angle moves the top edge to the right (like CSS `skewX(-radians)`), shortening each
     /// horizontal edge by `|tan(radians)| * height` so the parallelogram stays inside its box.
     ///
-    /// Leans the element's fill, uniform border, outline, focus ring, angled linear gradient,
+    /// Leans the element's fill, uniform border, outline, focus ring, angled linear gradient, an
+    /// image that fills the box ([`Self::pixels_wrap`], or [`Self::pixels_fit`] when it covers),
     /// hover/press/focus overlays, and direct [`Self::effect`] slot (`EffectSite::slant` /
     /// `EffectSlot::slant`). Children, text, shadows, clips, vertical/radial/conic gradients,
     /// per-side borders, and dashed borders stay upright. Pointer hit testing follows the

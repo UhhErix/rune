@@ -604,7 +604,8 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             };
             let is_wrap = n.vis.pixels_wrap.is_some();
             let (mut rect, mut crop, border, wrap_param, mip_size, fit_radii, size_before) =
-                if let Some(([rx, ry, rw, rh], wrap)) = n.vis.pixels_wrap {
+                if let Some((placed, wrap)) = n.vis.pixels_wrap {
+                    let [rx, ry, rw, rh] = self.scene.get(node_id, P_PIXELS_RECT).map_or(placed, |p| [p.x, p.y, p.w, p.h]);
                     let (bx, by, bw, bh) = (r[0] + rx * k_px, r[1] + ry * k_px, rw * k_px, rh * k_px);
                     let ok = bw > 0.0 && bh > 0.0 && bx.is_finite() && by.is_finite() && bw.is_finite() && bh.is_finite();
                     let mode = match wrap {
@@ -683,12 +684,14 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                         [0.0, 0.0, 0.0, o]
                     }
                 };
+                // Only an image that fills its element's box has that box's edges to lean.
+                let slant = if rect == [r[0], r[1], w, h] { n.vis.slant } else { 0.0 };
                 self.instances.push(Instance {
                     rect,
                     radii: if fit_radii { radii.map(|v| v.min(half)) } else { radii },
                     fill,
                     border,
-                    params: [image.page as f32, KIND_IMAGE, flags as f32, wrap_param],
+                    params: [image.page as f32, KIND_IMAGE, flags as f32, Instance::image_wrap_param(wrap_param, slant)],
                     // The shader samples from a whole-texel origin; the span may be fractional.
                     uv: [x + (crop[0] * iw).round(), y + (crop[1] * ih).round(), span[0] * iw, span[1] * ih],
                     clip,

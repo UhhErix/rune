@@ -978,3 +978,37 @@ fn system_tooltip_honors_color_scheme_when_root_has_no_opaque_fill_or_is_transpa
         "expected dark tooltip fill {expected_dark:?}, got {dark_fill:?}",
     );
 }
+
+/// `HelpLook::effect_of` puts the element's compositor slot right under the tooltip's card, at the
+/// card's rect and radius, and asks the frame to run its compositor.
+#[test]
+fn a_tooltip_carries_an_elements_effect_slot_under_its_card() {
+    use crate::render::Kind;
+    fn view(s: &bool, cx: &mut Cx<bool>) -> El {
+        let look = crate::HelpLook::system(true).radius(7.0);
+        let glass = el().effect(0x2_0001).effect_data([1.0, 2.0, 3.0, 4.0]).effect_bleed(5.0).effect_backdrop(true);
+        cx.help_look(if *s { look.effect_of(&glass) } else { look.effect_of(&el()) });
+        el().w_full().h_full().child(el().size(40.0, 20.0).pin(Some(40.0), Some(40.0), None, None).help("Tip"))
+    }
+    for with in [true, false] {
+        let mut rt = Runtime::new(with, view, (300.0, 300.0), Env::new(true, 2.0));
+        rt.pointer.help.native = false;
+        rt.frame(0.0);
+        assert!(!rt.paint.has_compositor_markers());
+        rt.pointer_move(50.0, 50.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(rt.help_delay + 0.5);
+        assert!(rt.help_tooltip().is_some());
+        let slots: Vec<usize> = (0..rt.instances.len()).filter(|&i| rt.instances[i].kind() == Some(Kind::Effect)).collect();
+        assert_eq!(slots.len(), usize::from(with));
+        assert_eq!(rt.paint.has_compositor_markers(), with);
+        if let [at] = slots[..] {
+            let (slot, card) = (rt.instances[at], rt.instances[at + 1]);
+            assert_eq!(card.kind(), Some(Kind::Rect));
+            assert_eq!((slot.rect, slot.radii), (card.rect, [14.0; 4]));
+            assert_eq!((slot.border[0], slot.border[1]), (1.0, 2.0));
+            assert_eq!(slot.uv, [1.0, 2.0, 3.0, 4.0]);
+            assert_eq!((slot.params[0], slot.params[2], slot.fill[3]), (1.0, 10.0, 1.0));
+        }
+    }
+}

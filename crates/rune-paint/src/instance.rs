@@ -213,7 +213,8 @@ pub const KIND_SEGMENT: f32 = Kind::Segment.as_f32();
 /// mask (a→b, b→c, c→a as bits 0, 1, 2; other edges are hard so neighbours meet without seams).
 pub const KIND_TRIANGLE: f32 = Kind::Triangle.as_f32();
 /// An RGBA image (`El::pixels`): `uv.xy` its origin in the image atlas, `uv.zw` its size in
-/// texels, drawn scaled into `rect` with the element's corner `radii`; `fill.a` is the opacity.
+/// texels, drawn scaled into `rect` with the element's corner `radii`; `fill.a` is the opacity and
+/// `params.w` the wrap mode plus the box slant (`Instance::image_wrap_param`).
 pub const KIND_IMAGE: f32 = Kind::Image.as_f32();
 /// Balanced scope records in the painter stream. They occupy instance indices but are never
 /// rasterized as ordinary quads. Keep scopes intact when partitioning compositor lists.
@@ -599,6 +600,25 @@ impl Instance {
             return None;
         }
         Some(effect_mark(self))
+    }
+
+    /// `params[3]` of a `Kind::Image` drawn with wrap mode `wrap` and leaned by `slant`
+    /// (`El::slant(radians).tan()`): the mode plus `slant / 16`, which rounds back to the mode.
+    /// An upright image keeps the mode's own bits.
+    #[inline]
+    #[doc(hidden)]
+    pub fn image_wrap_param(wrap: f32, slant: f32) -> f32 {
+        if slant == 0.0 || !slant.is_finite() { wrap } else { wrap + slant.clamp(-7.0, 7.0) / 16.0 }
+    }
+
+    /// The box slant a `Kind::Image` carries (`Self::image_wrap_param`), `0.0` when upright or for
+    /// any other kind.
+    #[inline]
+    #[doc(hidden)]
+    pub fn image_slant(&self) -> f32 {
+        let wrap = self.params[3];
+        if self.params[1] != KIND_IMAGE || !wrap.is_finite() || wrap <= 0.0 { return 0.0; }
+        (wrap - (wrap + 0.5).floor()) * 16.0
     }
 
     /// The horizontal box slant tangent (`El::slant(radians).tan()`) carried by a `Kind::Effect`

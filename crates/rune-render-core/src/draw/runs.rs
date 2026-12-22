@@ -163,7 +163,7 @@ pub fn is_fast_image(inst: &Instance) -> bool {
     if (flags & !shader_consts::IMAGE_FLAG_OPAQUE) != shader_consts::IMAGE_FLAG_PREMULTIPLIED {
         return false;
     }
-    if (wrap_f + 0.5) as u32 > 1 {
+    if (wrap_f + 0.5) as u32 > 1 || inst.image_slant() != 0.0 {
         return false;
     }
     if inst.fade[0] != 0 || inst.fade[1] != 0 || inst.fade[2] != 0 {

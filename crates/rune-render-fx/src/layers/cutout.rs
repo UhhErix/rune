@@ -160,7 +160,7 @@ pub fn detect_inline_cutouts(
                 if let Some(leaf) = instances.get(leaf_idx as usize) {
                     match leaf.kind() {
                         Some(Kind::Rect) => matched_leaf = Some((leaf_idx, false, 0)),
-                        Some(Kind::Image) => {
+                        Some(Kind::Image) if leaf.image_slant() == 0.0 => {
                             let page = leaf.params[0].max(0.0) as u32;
                             matched_leaf = Some((leaf_idx, true, page));
                         }
