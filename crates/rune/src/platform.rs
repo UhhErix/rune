@@ -2635,8 +2635,6 @@ pub mod win32 {
         #[allow(unused_imports)]
         use rune_win32::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
         #[allow(unused_imports)]
-        use rune_win32::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage};
-        #[allow(unused_imports)]
         use rune_win32::Win32::UI::WindowsAndMessaging::*;
         #[allow(unused_imports)]
         use winit::platform::windows::{Win32ChromeHook, Win32Next, WindowExtWindows};

@@ -470,7 +470,8 @@ static NON_RUDE: [u16; 12] = {
     wide
 };
 
-fn mark_non_rude(window: HWND, marked: bool) {
+/// Sets or clears the property described at [`NON_RUDE`] on a live window of this thread.
+pub fn mark_non_rude(window: HWND, marked: bool) {
     // SAFETY: `NON_RUDE` is a static NUL-terminated string; the value is a plain non-null marker.
     unsafe {
         if marked {

@@ -1,5 +1,9 @@
 //! Windows (Win32 / DWM) window and event-loop configuration, extension traits, and hooks.
 
+#[cfg(all(target_os = "windows", feature = "windows"))]
+#[doc(hidden)]
+pub use crate::win32::dpi::mark_non_rude;
+
 use std::rc::Rc;
 use std::sync::Mutex;
 

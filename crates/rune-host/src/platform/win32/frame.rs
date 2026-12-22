@@ -33,7 +33,6 @@ use std::rc::Rc;
 use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use rune_win32::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient};
 use rune_win32::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
-use rune_win32::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage};
 use rune_win32::Win32::UI::WindowsAndMessaging::*;
 use winit::platform::windows::{Win32ChromeHook, Win32Next, WindowExtWindows};
 
@@ -585,32 +584,11 @@ fn borders_with_decorations(hwnd: HWND, dpi: u32, has_decorations: bool) -> RECT
 }
 
 /// A maximized window hangs its frame off the display: the client area starts below the top
-/// that hangs off, and leaves a pixel at an edge with an auto-hiding taskbar so the pointer
-/// can still bring it up. `outer` is the window's new rect, on the display it maximizes on,
-/// which may not be the one it is on yet.
-fn fit_maximized(hwnd: HWND, outer: &RECT, client: &mut RECT) {
-    // SAFETY: Win32 calls on a live window, its monitor and the shell's app bars.
-    unsafe {
-        client.top += frame_thickness(GetDpiForWindow(hwnd));
-        let monitor = MonitorFromRect(outer, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) == 0 { return; }
-        for edge in [ABE_TOP, ABE_LEFT, ABE_BOTTOM, ABE_RIGHT] {
-            let mut bar: APPBARDATA = std::mem::zeroed();
-            bar.cbSize = size_of::<APPBARDATA>() as u32;
-            bar.uEdge = edge;
-            bar.rc = info.rcMonitor;
-            let found = SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut bar) as HWND;
-            if found.is_null() || IsWindow(found) == 0 { continue; }
-            match edge {
-                ABE_TOP => client.top += 1,
-                ABE_LEFT => client.left += 1,
-                ABE_BOTTOM => client.bottom -= 1,
-                _ => client.right -= 1,
-            }
-        }
-    }
+/// that hangs off and reaches every other screen edge, also one with an auto-hiding taskbar.
+/// `mark_non_rude` keeps the shell from taking that for full screen, so the taskbar still rises.
+fn fit_maximized(hwnd: HWND, client: &mut RECT) {
+    // SAFETY: reads the DPI of a live window.
+    client.top += frame_thickness(unsafe { GetDpiForWindow(hwnd) });
 }
 
 fn client_size(hwnd: HWND) -> (i32, i32) {

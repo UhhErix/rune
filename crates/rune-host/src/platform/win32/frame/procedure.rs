@@ -45,7 +45,9 @@ const MK_LBUTTON: WPARAM = 0x0001;
                 let (outer, old_client) = (params.rect(0), params.rect(2));
                 next.call();
                 let mut client = nccalcsize_restored(outer, params.rect(0));
-                if IsZoomed(hwnd) != 0 { fit_maximized(hwnd, &outer, &mut client); }
+                let zoomed = IsZoomed(hwnd) != 0;
+                winit::platform::windows::mark_non_rude(hwnd, zoomed);
+                if zoomed { fit_maximized(hwnd, &mut client); }
                 params.set_rect(0, client);
                 if dpi_drag::wants_valid_rects(hwnd) {
                     params.set_valid_rects(client, old_client);
@@ -58,8 +60,10 @@ const MK_LBUTTON: WPARAM = 0x0001;
                 let outer = rect.get();
                 next.call();
                 let mut client = nccalcsize_restored(outer, rect.get());
-                if IsZoomed(hwnd) != 0 {
-                    fit_maximized(hwnd, &outer, &mut client);
+                let zoomed = IsZoomed(hwnd) != 0;
+                winit::platform::windows::mark_non_rude(hwnd, zoomed);
+                if zoomed {
+                    fit_maximized(hwnd, &mut client);
                 }
                 rect.set(client);
                 return 0;
