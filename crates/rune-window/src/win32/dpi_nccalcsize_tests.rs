@@ -6,14 +6,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rune_win32::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use rune_win32::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use rune_win32::Win32::System::Threading::GetCurrentThreadId;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, MSG,
-    NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
-    TranslateMessage, WM_NCACTIVATE, WM_NCCALCSIZE, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT,
-    WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE,
-    WS_OVERLAPPEDWINDOW, WS_POPUP,
+    DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, MSG, NCCALCSIZE_PARAMS,
+    PM_REMOVE, PeekMessageW, RemovePropW, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowLongW,
+    TranslateMessage, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
+    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_NCACTIVATE, WM_NCCALCSIZE, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use crate::backend::WindowBackend;
@@ -22,14 +23,13 @@ use crate::platform::windows::WindowAttributesExtWindows;
 use crate::window::WindowAttributes;
 
 use super::cursor::clamp_point_to_points;
-use super::dpi::{
-    apply_autohide_taskbar_insets, autohide_candidate_edges, maximized_outer_rect, snap_sizing_rect,
-};
+use super::dpi::{maximized_outer_rect, snap_sizing_rect};
 use super::event_loop::{
     EventLoopRunner, Win32ActiveLoop, close_exec_queue, create_event_target_window,
     insert_event_target_window_data, new_exec_queue,
 };
 use super::fullscreen::proposed_windowpos_rect;
+use super::monitor::get_monitor_info;
 use super::state::{WindowFlags, clamp_u32_to_i32, outer_size_from_chrome_rect};
 use super::window::Win32Window;
 use super::wndproc::should_suppress_ncactivate_paint;
@@ -214,53 +214,43 @@ fn live_borderless_hwnd_matches_outer_size_on_create_and_nccalcsize() {
 }
 
 #[test]
-fn autohide_taskbar_insets_shrink_active_edges_without_inverting() {
-    let base = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-    for (edges, want) in [
-        ([false, false, false, false], (0, 0, 1920, 1080)),
-        ([true, false, false, false], (0, 1, 1920, 1080)),
-        ([false, true, false, false], (1, 0, 1920, 1080)),
-        ([false, false, true, false], (0, 0, 1920, 1079)),
-        ([false, false, false, true], (0, 0, 1919, 1080)),
-        ([true, true, true, true], (1, 1, 1919, 1079)),
-    ] {
-        let mut rc = base;
-        apply_autohide_taskbar_insets(&mut rc, edges);
-        assert_eq!(rect_tuple(rc), want, "edges={edges:?}");
+fn a_maximized_undecorated_window_fills_the_work_area_and_is_not_full_screen_to_the_shell() {
+    let name: Vec<u16> = "NonRudeHWND\0".encode_utf16().collect();
+    let mut lp = NcCalcTestLoop::new();
+    let window = lp.create_window(
+        WindowAttributes::default()
+            .with_visible(false)
+            .with_decorations(false)
+            .with_position(PhysicalPosition::new(40i32, 40i32))
+            .with_inner_size(PhysicalSize::new(640u32, 480u32)),
+    );
+    let hwnd = window.hwnd();
+    let work = get_monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+        .expect("monitor")
+        .monitorInfo
+        .rcWork;
+    for maximized in [true, false, true] {
+        // SAFETY: `hwnd` is live on this thread; the style bit is what `IsZoomed` reads, and
+        // `rect` outlives the message that addresses it.
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let bit = WS_MAXIMIZE as i32;
+            SetWindowLongW(hwnd, GWL_STYLE, if maximized { style | bit } else { style & !bit });
+            let mut rect = RECT {
+                left: work.left - 8,
+                top: work.top - 8,
+                right: work.right + 8,
+                bottom: work.bottom + 8,
+            };
+            let lparam = (&raw mut rect).expose_provenance() as LPARAM;
+            let _ = SendMessageW(hwnd, WM_NCCALCSIZE, 0, lparam);
+            if maximized {
+                assert_eq!(rect_tuple(rect), rect_tuple(work), "the last row belongs to the app");
+            }
+            let marked = !RemovePropW(hwnd, name.as_ptr()).is_null();
+            assert_eq!(marked, maximized, "only a maximized window carries the mark");
+        }
     }
-
-    let mut min_valid = RECT { left: 10, top: 20, right: 13, bottom: 23 };
-    apply_autohide_taskbar_insets(&mut min_valid, [true, true, true, true]);
-    assert_eq!(rect_tuple(min_valid), (11, 21, 12, 22));
-
-    for degenerate in [
-        RECT { left: 0, top: 0, right: 2, bottom: 2 },
-        RECT { left: 5, top: 5, right: 6, bottom: 6 },
-        RECT { left: 0, top: 0, right: 0, bottom: 0 },
-        RECT { left: 100, top: 100, right: 50, bottom: 50 },
-    ] {
-        let mut rc = degenerate;
-        apply_autohide_taskbar_insets(&mut rc, [true, true, true, true]);
-        assert_eq!(rect_tuple(rc), rect_tuple(degenerate));
-    }
-
-    let mut wide_thin = RECT { left: 0, top: 0, right: 100, bottom: 2 };
-    apply_autohide_taskbar_insets(&mut wide_thin, [true, true, true, true]);
-    assert_eq!(rect_tuple(wide_thin), (1, 0, 99, 2));
-
-    let mut narrow_tall = RECT { left: 0, top: 0, right: 2, bottom: 100 };
-    apply_autohide_taskbar_insets(&mut narrow_tall, [true, true, true, true]);
-    assert_eq!(rect_tuple(narrow_tall), (0, 1, 2, 99));
-
-    let mut extreme = RECT { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX };
-    apply_autohide_taskbar_insets(&mut extreme, [true, true, true, true]);
-    assert_eq!(rect_tuple(extreme), (i32::MIN + 1, i32::MIN + 1, i32::MAX - 1, i32::MAX - 1));
-
-    let docked_bottom = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-    assert_eq!(autohide_candidate_edges(base, docked_bottom), [true, true, false, true]);
-    let docked_all = RECT { left: 40, top: 30, right: 1880, bottom: 1040 };
-    assert_eq!(autohide_candidate_edges(base, docked_all), [false, false, false, false]);
-    assert_eq!(autohide_candidate_edges(base, base), [true, true, true, true]);
 }
 
 #[test]

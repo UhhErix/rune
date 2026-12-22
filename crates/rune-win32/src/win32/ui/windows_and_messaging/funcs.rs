@@ -83,6 +83,7 @@ crate::link::link!("user32.dll" "system" {
     pub fn RegisterClassW(lpwndclass: *const WNDCLASSW) -> u16;
     pub fn RegisterWindowMessageA(lpstring: crate::core::PCSTR) -> u32;
     pub fn RegisterWindowMessageW(lpstring: crate::core::PCWSTR) -> u32;
+    pub fn RemovePropW(hwnd: crate::Win32::Foundation::HWND, lpstring: crate::core::PCWSTR) -> crate::Win32::Foundation::HANDLE;
     pub fn RemovePropA(hwnd: crate::Win32::Foundation::HWND, lpstring: crate::core::PCSTR) -> crate::Win32::Foundation::HANDLE;
     pub fn SendMessageW(hwnd: crate::Win32::Foundation::HWND, msg: u32, wparam: crate::Win32::Foundation::WPARAM, lparam: crate::Win32::Foundation::LPARAM) -> crate::Win32::Foundation::LRESULT;
     pub fn SetCursor(hcursor: HCURSOR) -> HCURSOR;
@@ -92,6 +93,7 @@ crate::link::link!("user32.dll" "system" {
     pub fn SetMenu(hwnd: crate::Win32::Foundation::HWND, hmenu: HMENU) -> crate::core::BOOL;
     pub fn SetMenuDefaultItem(hmenu: HMENU, uitem: u32, fbypos: u32) -> crate::core::BOOL;
     pub fn SetParent(hwndchild: crate::Win32::Foundation::HWND, hwndnewparent: crate::Win32::Foundation::HWND) -> crate::Win32::Foundation::HWND;
+    pub fn SetPropW(hwnd: crate::Win32::Foundation::HWND, lpstring: crate::core::PCWSTR, hdata: crate::Win32::Foundation::HANDLE) -> crate::core::BOOL;
     pub fn SetPropA(hwnd: crate::Win32::Foundation::HWND, lpstring: crate::core::PCSTR, hdata: crate::Win32::Foundation::HANDLE) -> crate::core::BOOL;
     pub fn SetTimer(hwnd: crate::Win32::Foundation::HWND, nidevent: usize, uelapse: u32, lptimerfunc: TIMERPROC) -> usize;
     pub fn SetWindowDisplayAffinity(hwnd: crate::Win32::Foundation::HWND, dwaffinity: WINDOW_DISPLAY_AFFINITY) -> crate::core::BOOL;

@@ -1,6 +1,5 @@
 //! Per-monitor DPI awareness, DPI queries, frame overhang math, `WM_DPICHANGED`, and `WM_NCCALCSIZE`.
 
-use std::ffi::c_void;
 use std::mem;
 use std::ptr;
 use std::sync::{Arc, Mutex, Once};
@@ -14,13 +13,10 @@ use rune_win32::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI, PROCESS_PER_MONITOR_DPI_AWARE,
 };
-use rune_win32::Win32::UI::Shell::{
-    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA, SHAppBarMessage,
-};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, IsProcessDPIAware, IsWindow,
-    IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetWindowPos,
+    GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, IsProcessDPIAware, IsZoomed,
+    MINMAXINFO, NCCALCSIZE_PARAMS, RemovePropW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SetPropW, SetWindowPos,
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
     WMSZ_TOPRIGHT,
 };
@@ -458,56 +454,31 @@ pub(crate) unsafe fn handle_getminmaxinfo(window: HWND, lparam: LPARAM, userdata
     }
 }
 
-/// Returns which `[top, left, bottom, right]` edges of `rc_work` touch `rc_monitor`, skipping
-/// edges where a docked taskbar has already reserved space so they are never double-inset.
-pub(crate) fn autohide_candidate_edges(rc_monitor: RECT, rc_work: RECT) -> [bool; 4] {
-    [
-        rc_work.top == rc_monitor.top,
-        rc_work.left == rc_monitor.left,
-        rc_work.bottom == rc_monitor.bottom,
-        rc_work.right == rc_monitor.right,
-    ]
-}
-
-/// Insets `rc` by `1 px` on each active `[top, left, bottom, right]` auto-hide taskbar edge so
-/// hovering the display edge while maximized can reveal the bar, without inverting small or
-/// degenerate rects (`width <= 2` or `height <= 2`).
-pub(crate) fn apply_autohide_taskbar_insets(rc: &mut RECT, edges: [bool; 4]) {
-    let [top, left, bottom, right] = edges;
-    if rc.bottom.saturating_sub(rc.top) > 2 {
-        if top { rc.top += 1; }
-        if bottom { rc.bottom -= 1; }
+/// Window property that tells the shell this window is not full screen.
+///
+/// A maximized undecorated window covers the monitor exactly when the taskbar hides itself. The
+/// property keeps the shell from treating it as full screen, so the hidden taskbar still rises at
+/// the screen edge and the client area needs no gap there. Real full screen removes it.
+static NON_RUDE: [u16; 12] = {
+    let text = b"NonRudeHWND\0";
+    let mut wide = [0; 12];
+    let mut i = 0;
+    while i < wide.len() {
+        wide[i] = text[i] as u16;
+        i += 1;
     }
-    if rc.right.saturating_sub(rc.left) > 2 {
-        if left { rc.left += 1; }
-        if right { rc.right -= 1; }
-    }
-}
+    wide
+};
 
-fn autohide_taskbar_edges(rc_monitor: RECT, rc_work: RECT) -> [bool; 4] {
-    const EDGES: [u32; 4] = [ABE_TOP, ABE_LEFT, ABE_BOTTOM, ABE_RIGHT];
-    let touches = autohide_candidate_edges(rc_monitor, rc_work);
-    let mut active = [false; 4];
-    for ((slot, edge), touches_monitor) in active.iter_mut().zip(EDGES).zip(touches) {
-        if !touches_monitor {
-            continue;
-        }
-        let mut bar = APPBARDATA {
-            cbSize: mem::size_of::<APPBARDATA>() as u32,
-            uEdge: edge,
-            rc: rc_monitor,
-            ..Default::default()
-        };
-        // SAFETY: `bar.cbSize` is initialized and `ABM_GETAUTOHIDEBAREX` reads `uEdge` and `rc`,
-        // returning the registered auto-hide appbar `HWND` or `0` when none exists on that edge.
-        let raw = unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut bar) };
-        if raw != 0 {
-            let found = std::ptr::with_exposed_provenance_mut::<c_void>(raw);
-            // SAFETY: `IsWindow` safely validates a shell-returned non-null `HWND`.
-            *slot = unsafe { IsWindow(found) != 0 };
+fn mark_non_rude(window: HWND, marked: bool) {
+    // SAFETY: `NON_RUDE` is a static NUL-terminated string; the value is a plain non-null marker.
+    unsafe {
+        if marked {
+            crate::win32::ignore(SetPropW(window, NON_RUDE.as_ptr(), ptr::without_provenance_mut(1)));
+        } else {
+            crate::win32::ignore(RemovePropW(window, NON_RUDE.as_ptr()));
         }
     }
-    active
 }
 
 /// Computes the client rectangle for `WM_NCCALCSIZE` on undecorated Win32 windows.
@@ -531,6 +502,7 @@ pub(crate) unsafe fn handle_nccalcsize(
     if flags.intersects(
         WindowFlags::MARKER_BORDERLESS_FULLSCREEN | WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
     ) {
+        mark_non_rude(window, false);
         return ProcResult::Value(0);
     }
     if flags.contains(WindowFlags::MARKER_DECORATIONS) {
@@ -550,7 +522,9 @@ pub(crate) unsafe fn handle_nccalcsize(
 
     let mut updated = false;
     // SAFETY: `IsZoomed` safely queries the maximized style bit on `window`.
-    if unsafe { IsZoomed(window) != 0 } || is_maximized(window) {
+    let maximized = unsafe { IsZoomed(window) != 0 } || is_maximized(window);
+    mark_non_rude(window, maximized);
+    if maximized {
         // SAFETY: queries the monitor containing the proposed maximized rect (fallback: window).
         let mut monitor = unsafe { MonitorFromRect(&r0, MONITOR_DEFAULTTONULL) };
         if monitor.is_null() {
@@ -559,10 +533,7 @@ pub(crate) unsafe fn handle_nccalcsize(
         }
         if !monitor.is_null() {
             if let Ok(info) = get_monitor_info(monitor) {
-                let rc_monitor = info.monitorInfo.rcMonitor;
-                let rc_work = info.monitorInfo.rcWork;
-                r0 = rc_work;
-                apply_autohide_taskbar_insets(&mut r0, autohide_taskbar_edges(rc_monitor, rc_work));
+                r0 = info.monitorInfo.rcWork;
                 updated = true;
             }
         }
