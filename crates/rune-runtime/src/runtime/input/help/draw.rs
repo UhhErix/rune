@@ -160,7 +160,7 @@ impl RuntimeCore {
                 radii,
                 fill: [0.0, 0.0, 0.0, alpha],
                 border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, 0.0, 0.0],
-                params: [if slot.backdrop { 1.0 } else { 0.0 }, KIND_EFFECT, slot.bleed * s * k, s * k],
+                params: [if slot.backdrop { 1.0 } else { 0.0 }, crate::render::KIND_EFFECT, slot.bleed * s * k, s * k],
                 uv: slot.data,
                 clip: NO_CLIP,
                 fade: [0; 4],
