@@ -315,7 +315,7 @@ impl LiveColors {
     p: Prop<T>,
     from: Option<T>,
     to: T,
-    s: Spring,
+    s: impl Into<rune_motion::Anim>,
     instant: bool,
 ) {
     if !instant && from == Some(to) {
@@ -351,11 +351,12 @@ impl LiveColors {
     live: LiveColors,
     spring_c: Spring,
     spring_l: Spring,
+    frame_motion: Option<rune_motion::Anim>,
     instant: bool,
     reduced_motion: bool,
 ) -> bool {
     let prev = old_slot.and_then(|o| old.old_node(o)).map(|n| &n.vis);
-    commit_cold_paint_with_prev(scene, retreating_shadows, prev, id, vis, live, spring_c, spring_l, instant, reduced_motion)
+    commit_cold_paint_with_prev(scene, retreating_shadows, prev, id, vis, live, spring_c, spring_l, frame_motion, instant, reduced_motion)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -373,7 +374,7 @@ impl LiveColors {
     reduced_motion: bool,
 ) -> bool {
     let prev = old.map(|o| &old_nodes[o].vis);
-    commit_cold_paint_with_prev(scene, retreating_shadows, prev, id, vis, live, spring_c, spring_l, instant, reduced_motion)
+    commit_cold_paint_with_prev(scene, retreating_shadows, prev, id, vis, live, spring_c, spring_l, None, instant, reduced_motion)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -386,6 +387,7 @@ fn commit_cold_paint_with_prev(
     live: LiveColors,
     spring_c: Spring,
     spring_l: Spring,
+    frame_motion: Option<rune_motion::Anim>,
     instant: bool,
     reduced_motion: bool,
 ) -> bool {
@@ -513,7 +515,9 @@ fn commit_cold_paint_with_prev(
     if let Some(([x, y, w, h], _)) = vis.pixels_wrap.filter(|_| vis.slant != 0.0) {
         let was = prev.and_then(|o| o.pixels_wrap.map(|(r, _)| r));
         let rect = |[x, y, w, h]: [f32; 4]| rune_motion::Rect { x, y, w, h };
-        commit_paint(scene, id, P_PIXELS_RECT, was.map(rect), rect([x, y, w, h]), spring_l, instant);
+        // The picture rides its box: the same curve, and at rest within the same distance.
+        let anim = frame_motion.unwrap_or(spring_l.into());
+        commit_paint(scene, id, P_PIXELS_RECT, was.map(rect), rect([x, y, w, h]), anim, instant || anim.is_instant());
     } else if scene.store().has(id, P_PIXELS_RECT) {
         scene.store_mut().remove(id, P_PIXELS_RECT);
     }

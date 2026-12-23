@@ -205,6 +205,7 @@ impl RuntimeCore {
                 live_colors,
                 spring_c,
                 spring_l,
+                tree.node(i).frame_motion(),
                 instant,
                 *reduced_motion,
             ) {

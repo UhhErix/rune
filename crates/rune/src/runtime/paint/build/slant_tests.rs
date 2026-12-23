@@ -481,3 +481,53 @@ fn web_css_export_emits_clamped_clip_path_polygon() {
     let (_, css) = crate::runtime::web::export::page(&[(400.0, narrow_nodes), (700.0, wide_nodes)]);
     assert!(css.contains("clip-path:none"), "responsive media query resets clip-path to none: {css}");
 }
+
+#[test]
+fn a_slanted_picture_comes_to_rest_with_its_box() {
+    use crate::{AnimExt, Pixels, PixelsWrap, Spring};
+
+    const DT: f64 = 1.0 / 240.0;
+    #[derive(Clone)]
+    struct App {
+        moved: bool,
+        picture: bool,
+        px: Pixels,
+    }
+    fn frames(picture: bool) -> usize {
+        let mut rt = Runtime::new(
+            App { moved: false, picture, px: Pixels::new() },
+            |s: &App, _: &mut Cx<App>| {
+                let spring = Spring::new(0.4, 0.0);
+                let shift = if s.moved && s.picture { -600.0 } else { 0.0 };
+                el().size(900.0, 60.0).child(
+                    el().key("slice")
+                        .absolute(if s.moved { 600.0 } else { 0.0 }, 0.0)
+                        .size(120.0, 60.0)
+                        .slant(0.2)
+                        .pixels_wrap(&s.px, [shift, 0.0, 900.0, 60.0], PixelsWrap::Extend)
+                        .motion(spring)
+                        .frame_motion(spring.rest_within(0.5)),
+                )
+            },
+            (900.0, 60.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            tx.animated();
+            s.moved = true;
+        });
+        let mut frames = 0;
+        rt.frame(DT);
+        while rt.animating() {
+            rt.frame(DT);
+            frames += 1;
+            assert!(frames < 960, "never rests");
+        }
+        frames
+    }
+
+    let alone = frames(false);
+    assert!(alone > 20, "the box moves for {alone} frames");
+    assert_eq!(frames(true), alone, "the picture ends with its box, not after it");
+}
