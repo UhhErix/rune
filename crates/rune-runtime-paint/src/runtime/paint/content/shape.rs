@@ -216,6 +216,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             was
         });
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
+        self.paint.spatial.pure_scroll_stamp = None;
         // Preserve `PaintKeep` reuse across the Hold -> Live fallback `build()`. If the Hold pass
         // mutated interaction tracks or landed off-screen virtual entrances, present those scene
         // deltas and record them in `PaintKeep::moved` before advancing `keep.frame` so only
@@ -225,17 +226,19 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             self.scene.present();
             self.paint
                 .record_moved(self.scene.paint_changed()[prev_changed..].iter().copied());
+            crate::runtime::hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         }
         self.paint.advance_keep_frame();
         self.paint.keep.or_insert().frame_hits = 0;
         self.paint.keep.or_insert().frame_misses = 0;
         self.paint.keep.or_insert().frame_unshifted_hits = 0;
         self.paint.keep.or_insert().record_double_build_shape();
+        let prev_build_gen = self.tree.build_gen;
         let build_anim = self.build();
         if !self.motion.flights().is_empty() {
             let _ = self.paint.draw_text_flights(
                 self.motion.flights_mut(),
-                &self.tree.nodes,
+                &self.tree,
                 self.tree.geom(&self.commit.layout),
                 &self.scene,
                 &mut self.text,
@@ -252,7 +255,11 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             if let Some(fast) = self.paint.fast.get_mut() { fast.invalidate_upload_prefix(); }
         }
         self.note_atlas_miss_recovery();
-        self.images.end_frame();
+        if self.tree.build_gen != prev_build_gen {
+            self.images.end_frame();
+        } else {
+            self.images.end_overlay_frame();
+        }
         self.motion.or_non_text_fill_animating(build_anim);
         if was_idle && self.motion.flights().is_empty() {
             let sources = self.motion.anim_sources();
@@ -326,7 +333,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             if self.shape_painted_rev(n.id, n.epoch) == Some(snapped_rev) {
                 continue;
             }
-            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.or_init().leaf_splice_info(i) else {
+            let Some((rec_id, rec_len, rec_inst, rec_inh, rec_keep)) = self.paint.keep.or_init().leaf_splice_info(i) else {
                 ok = false; break;
             };
             let Some(&slot) = self.paint.fast.get().and_then(|fast| fast.shape_slots.get(&n.id)) else { ok = false; break };
@@ -334,7 +341,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             let in_cached_subtree = self.tree.has_cache
                 && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
             if rec_id != n.id
-                || rec_end as usize != i + 1
+                || rec_len != 1
                 || slot.epoch != n.epoch
                 || slot.inh != rec_inh
                 || slot.scale_bits != scale_bits
@@ -351,8 +358,8 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 || inh.anchor_hidden()
                 || self.paint.inh_cold_of(&inh).blur != 0.0
                 || in_cached_subtree
-                || !self.scene.presented(n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
-                || self.scene.get(n.id, P_TRIM) != slot.emit.trim
+                || !self.scene_presented_at(i, n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
+                || self.scene_get(n.id, P_TRIM) != slot.emit.trim
             {
                 ok = false; break;
             }
@@ -482,7 +489,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         self.clear_versioned_shape_frame_revs();
         self.paint.keep.or_insert().cycles.begin(self.commit.commits);
         self.finish_upload_prefix_splice((pre_paint, pre_len), (dirty_min, dirty_max_end), false, false, false);
-        let total = self.tree.nodes.len();
+        let total = self.tree.live_len();
         let misses = patches.len().min(total);
         self.paint.keep.or_insert().frame_hits = (total - misses).min(u32::MAX as usize) as u32;
         self.paint.keep.or_insert().frame_misses = misses.min(u32::MAX as usize) as u32;
@@ -557,7 +564,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 r, r_exact, origin_pt, shape_size, direct_turn, rigid, rigid_shift, snaps, sc,
                 stroke_sc: b.stroke_sc, o, draw, clip, cull_clip, fade,
                 cover_is_none: cover.is_none(), scale_motion, still_exact, moving_to_one,
-                gliding, pos_gliding, trim: self.scene.get(node_id, P_TRIM),
+                gliding, pos_gliding, trim: self.scene_get(node_id, P_TRIM),
             };
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
@@ -656,9 +663,19 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                     *held = None;
                 }
             }
-            if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0
+            let non_empty_draw = rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0;
+            if non_empty_draw
                 && let Some((image, next, held)) = placed
             {
+                if self.paint.cache_pixels.active {
+                    match (next, &held) {
+                        (None, Some(h)) => {
+                            let (pid, pgen) = h.signature();
+                            self.paint.cache_pixels.record(pixels, pid, pgen);
+                        }
+                        _ => self.paint.cache_pixels.unready = true,
+                    }
+                }
                 self.paint.node_image = held.map_or(paint_keep::NodeImage::Unkeepable, paint_keep::NodeImage::Held);
                 let pixels_tint = n.vis.pixels_tint;
                 let ignores_invert = n.ignores_invert_colors();
@@ -698,6 +715,17 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
             } else {
+                if self.paint.cache_pixels.active {
+                    if let Some((pid, pgen)) = pixels.cache_signature() {
+                        if non_empty_draw && pgen != 0 && pixels.size() != (0, 0) {
+                            self.paint.cache_pixels.unready = true;
+                        } else if !is_wrap || non_empty_draw {
+                            self.paint.cache_pixels.record(pixels, pid, pgen);
+                        }
+                    } else {
+                        self.paint.cache_pixels.unready = true;
+                    }
+                }
                 self.paint.node_image = paint_keep::NodeImage::Unkeepable;
             }
         }

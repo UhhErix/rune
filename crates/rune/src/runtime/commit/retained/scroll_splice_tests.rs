@@ -21,17 +21,17 @@ const THUMB: Color = Color { r: 0.62, g: 0.72, b: 0.86, a: 0.9 };
 
 fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
     let (iso_core, full_core) = (rt_iso.core(), rt_full.core());
-    let (iso_nodes, full_nodes) = (&iso_core.tree.nodes, &full_core.tree.nodes);
-    assert_eq!(iso_nodes.len(), full_nodes.len(), "{label}: node count mismatch");
-    for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
+    let (iso_tree, full_tree) = (&iso_core.tree, &full_core.tree);
+    assert_eq!(iso_tree.live_len(), full_tree.live_len(), "{label}: node count mismatch");
+    for (i, ((ia, a), (ib, b))) in iso_tree.walk_nodes().zip(full_tree.walk_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at {i}");
-        let (la, lb) = (iso_core.node_local(i), full_core.node_local(i));
+        let (la, lb) = (iso_core.node_local(ia), full_core.node_local(ib));
         assert_eq!(
             [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
             [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
             "{label}: local mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), la, lb,
         );
-        let (ta, tb) = (iso_core.node_target(i), full_core.node_target(i));
+        let (ta, tb) = (iso_core.node_target(ia), full_core.node_target(ib));
         assert_eq!(
             ta.map(f32::to_bits), tb.map(f32::to_bits),
             "{label}: target mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), ta, tb,
@@ -116,12 +116,12 @@ fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, lab
 }
 
 fn node_epoch_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> u32 {
-    rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}")).epoch
 }
 
 fn scroll_state_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::types::ScrollState {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport keyed {key:?}"));
     &rt.core().scroll.scrolls[&n.id]
 }
@@ -723,7 +723,7 @@ fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_vir
         rt_full.update(|s, tx| { s.x = 24.0; tx.instant(); });
         rt_iso.frame(DT);
         rt_full.frame(DT);
-        assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.nodes.len(), "Position::Static host must bypass subtree solve");
+        assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.live_len(), "Position::Static host must bypass subtree solve");
         assert_full_parity(&rt_iso, &rt_full, "static host abs child");
     }
 

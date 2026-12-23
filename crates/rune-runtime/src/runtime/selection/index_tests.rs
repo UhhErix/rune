@@ -2,9 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use super::{range_in, range_in_sorted};
+use super::{SortedSelectionRanges, range_in, range_in_sorted};
+use crate::color::Color;
+use crate::runtime::commit::compact::CompactMode;
 use crate::runtime::selection::links::{ElementPathIndex, PathMatch, fold_link_boxes_into};
 use crate::runtime::{ElementInfo, SelectionCopyBudget, SelectionCopyStep};
+use crate::text::TextHighlight;
 use crate::{
     Cx, El, Env, GrowthSpec, Link, Runtime, ScrollSpec, TextStyle, VirtualFill,
     VirtualSelectionEndpoint, col, text,
@@ -51,9 +54,7 @@ fn virtual_list_runtime(rows: Vec<String>) -> Runtime<Vec<String>> {
 fn slot_by_key(rt: &Runtime<Vec<String>>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .expect("row node slot")
 }
 
@@ -163,8 +164,8 @@ fn host_ranges_skip_exiting_and_match_first_live_duplicate_child() {
     // Give slot 4 the same path as slot 3 (both live, 8 > 4 mounted rows exercises map indexing).
     {
         let core = rt.core_mut();
-        let dup_path = core.tree.nodes[slots[3]].path.clone();
-        core.tree.nodes[slots[4]].path = dup_path;
+        let dup_path = core.tree.node(slots[3]).path.clone();
+        core.tree.node_mut(slots[4]).path = dup_path;
     }
     let start = VirtualSelectionEndpoint::new(LIST_PATH, "msg-000", "", 0);
     let end = VirtualSelectionEndpoint::new(LIST_PATH, "msg-007", "", 7);
@@ -177,10 +178,10 @@ fn host_ranges_skip_exiting_and_match_first_live_duplicate_child() {
     assert_eq!(before, vec![slots[0], slots[1], slots[2], slots[3], slots[5], slots[6], slots[7]]);
 
     // Mark slot 3 exiting; `"msg-003"` must skip it and pick the next live duplicate (slot 4).
-    let id3 = rt.core().tree.nodes[slots[3]].id;
+    let id3 = rt.core().tree.node(slots[3]).id;
     {
         let core = rt.core_mut();
-        core.scene.remove(id3);
+        core.scene_remove_at(slots[3], id3);
         core.tree.exit_mask.forget();
     }
     let after: Vec<usize> = rt
@@ -301,13 +302,25 @@ fn link_elements_matches_colliding_appended_link_path_on_partial_input() {
             e.focused = false;
             e.focus_visible = false;
         }
+        let base_len = partial.len();
+        let t00_idx = partial.iter().position(|e| e.path == "root/t00").expect("t00");
         rt.core().link_elements(&mut partial);
 
-        let first = partial.iter().find(|e| e.path == "root/t00#link-0").expect("emitted t00#link-0");
+        let first_idx = partial.iter().position(|e| e.path == "root/t00#link-0").expect("emitted t00#link-0");
+        assert!(first_idx >= base_len);
+        let first = &partial[first_idx];
+        assert_eq!(first.parent, Some(t00_idx), "base-matched link parent must index base slice (extra={extra})");
         assert!(!first.focusable, "colliding node must clear focusable on appended #link-0 (extra={extra})");
-        assert!(
-            partial.iter().any(|e| e.path == "root/t00#link-0#link-0" && e.key.as_deref() == Some("l1") && e.focusable),
-            "colliding node must emit nested link from appended #link-0 (extra={extra})",
+        let nested = partial
+            .iter()
+            .find(|e| e.path == "root/t00#link-0#link-0")
+            .expect("colliding node must emit nested link from appended #link-0");
+        assert_eq!(nested.key.as_deref(), Some("l1"));
+        assert!(nested.focusable, "nested link inherits focusable from appended #link-0 (extra={extra})");
+        assert_eq!(
+            nested.parent,
+            Some(first_idx),
+            "appended-matched link parent must index base_len + appended offset (extra={extra})",
         );
     }
 }
@@ -366,6 +379,13 @@ fn link_elements_matches_in_order_reversed_duplicates_wrapped_and_empty() {
     let in_links = &in_order[base_len..];
     let rev_links = &reversed[base_len..];
     assert_eq!(summary(in_links), summary(rev_links));
+    for (label, slice) in [("in_order", &in_order), ("reversed", &reversed)] {
+        for link in &slice[base_len..] {
+            let want = link.path.split("#link-").next().expect("link host path");
+            let p = link.parent.expect("link parent index");
+            assert_eq!(slice[p].path, want, "{label}: {} parent mismatch", link.path);
+        }
+    }
     assert_eq!(in_links.len(), 20 * 2 + 1, "zero-length links must be skipped");
     assert!(in_links.iter().all(|e| !e.key.as_deref().is_some_and(|k| k.ends_with("_empty"))));
 
@@ -384,6 +404,186 @@ fn link_elements_matches_in_order_reversed_duplicates_wrapped_and_empty() {
     rt.core().link_elements(&mut dup);
     assert!(!dup[0].focusable && !dup[0].focused && !dup[0].focus_visible);
     assert!(dup[tail_idx].focusable && dup[tail_idx].focused && dup[tail_idx].focus_visible);
+    let dup_link = dup.iter().find(|e| e.path == "root/t00#link-0").expect("dup t00 link");
+    assert_eq!(dup_link.parent, Some(0), "duplicate-path link parent must reference first match");
+}
+
+#[test]
+fn elements_link_and_highlight_parents_track_output_index_across_slot_drift() {
+    struct State {
+        pads: usize,
+        banner: bool,
+        show_group: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mut root = col().key("root").size(320.0, 800.0);
+        for i in 0..s.pads {
+            root = root.child(text("p").key(format!("pad-{i:02}")).font(style).size(40.0, 8.0));
+        }
+        if s.banner {
+            root = root.child(text("New banner").key("banner").font(style).size(200.0, 20.0));
+        }
+        if s.show_group {
+            root = root.child(
+                col()
+                    .key("wrap")
+                    .size(280.0, 80.0)
+                    .child(
+                        text("Read the docs")
+                            .key("body")
+                            .font(style)
+                            .size(200.0, 20.0)
+                            .link(Link::new(9..13, "docs")),
+                    )
+                    .child(
+                        text("find me")
+                            .key("hit")
+                            .font(style)
+                            .size(200.0, 20.0)
+                            .text_highlight(TextHighlight::new(0..4, Color::WHITE).key("mk")),
+                    ),
+            );
+        }
+        root
+    }
+    let assert_parents = |rt: &Runtime<State>, stage: &str| {
+        let els = rt.elements();
+        for (child, want_parent) in [
+            ("root/wrap", "root"),
+            ("root/wrap/body", "root/wrap"),
+            ("root/wrap/hit", "root/wrap"),
+            ("root/wrap/body#link-0", "root/wrap/body"),
+            ("root/wrap/hit#mark-0", "root/wrap/hit"),
+        ] {
+            let el = els.iter().find(|e| e.path == child).unwrap_or_else(|| panic!("{stage}: missing {child}"));
+            let p = el.parent.unwrap_or_else(|| panic!("{stage}: {child} missing parent"));
+            assert!(p < els.len(), "{stage}: {child} parent index {p} out of bounds (len={})", els.len());
+            assert_eq!(els[p].path, want_parent, "{stage}: {child} parent mismatch");
+        }
+    };
+    let slot_of = |rt: &Runtime<State>, key: &str| {
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("slot")
+    };
+    let mut rt = Runtime::new(State { pads: 0, banner: false, show_group: true }, view, (320.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_parents(&rt, "initial");
+
+    // Inserting a sibling above shifts output indices away from stable tree slots.
+    rt.update(|s, _| s.banner = true);
+    rt.frame(0.1);
+    let els = rt.elements();
+    let body_out = els.iter().position(|e| e.path == "root/wrap/body").expect("body out");
+    let hit_out = els.iter().position(|e| e.path == "root/wrap/hit").expect("hit out");
+    assert_ne!(slot_of(&rt, "body"), body_out, "body slot must differ from output index");
+    assert_ne!(slot_of(&rt, "hit"), hit_out, "hit slot must differ from output index");
+    assert_parents(&rt, "after-banner-insert");
+
+    // Recycle freed slots (staying below compaction threshold) so parent `wrap` gets a strictly
+    // higher slot than both `body` and `hit`.
+    rt.update(|s, _| {
+        s.pads = 32;
+        s.banner = false;
+        s.show_group = false;
+    });
+    rt.frame(0.2);
+    let mut inverted = false;
+    for seed in 1u64..=32 {
+        rt.update(|s, _| {
+            s.pads = 0;
+            s.show_group = false;
+        });
+        rt.frame(0.2 + seed as f64 * 0.01);
+        rt.core_mut().commit.layout.shuffle_free_slots_for_test(seed);
+        rt.update(|s, _| s.show_group = true);
+        rt.frame(0.205 + seed as f64 * 0.01);
+        if slot_of(&rt, "wrap") > slot_of(&rt, "body") && slot_of(&rt, "wrap") > slot_of(&rt, "hit") {
+            inverted = true;
+            break;
+        }
+        rt.update(|s, _| s.pads = 32);
+        rt.frame(0.208 + seed as f64 * 0.01);
+    }
+    assert!(inverted, "expected shuffled slot reuse to place wrap above body and hit slots");
+    assert_parents(&rt, "inverted-parent-slot-before-compact");
+
+    // Grow and drop a large sibling run to trigger compaction (which may move `wrap` to a lower slot).
+    rt.update(|s, _| s.pads = 128);
+    rt.frame(0.9);
+    let cap_before = rt.core().tree.slot_cap();
+    assert_parents(&rt, "many-leading-pads-before-compact");
+    rt.update(|s, _| s.pads = 0);
+    rt.frame(0.95);
+    rt.core_mut().compact_layout_and_tree(CompactMode::TrimAtRest);
+    assert!(rt.core().tree.slot_cap() < cap_before, "expected compaction to shrink sparse slots");
+    assert_parents(&rt, "after-compact");
+
+    rt.update(|s, _| s.banner = true);
+    rt.frame(1.0);
+    let post_els = rt.elements();
+    let post_body_out = post_els.iter().position(|e| e.path == "root/wrap/body").expect("post body out");
+    let post_hit_out = post_els.iter().position(|e| e.path == "root/wrap/hit").expect("post hit out");
+    assert_ne!(slot_of(&rt, "body"), post_body_out, "post-compact body slot must differ from output index");
+    assert_ne!(slot_of(&rt, "hit"), post_hit_out, "post-compact hit slot must differ from output index");
+    assert_parents(&rt, "post-compact-banner-insert");
+
+    // Direct `highlight_elements` on a reversed partial slice where raw slot exceeds output index.
+    let mut partial: Vec<ElementInfo> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| matches!(e.path.as_str(), "root/wrap/body" | "root/wrap/hit"))
+        .collect();
+    partial.reverse();
+    rt.core().highlight_elements(&mut partial);
+    let mark = partial.iter().find(|e| e.path == "root/wrap/hit#mark-0").expect("partial mark");
+    assert_eq!(mark.parent, Some(0), "highlight_elements parent must index reversed partial slice");
+}
+
+#[test]
+fn highlight_parent_prefers_real_text_over_colliding_synthetic_link() {
+    fn view(banner: &bool, _: &mut Cx<bool>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mut root = col().key("root").size(320.0, 200.0);
+        if *banner {
+            root = root.child(text("New banner").key("banner").font(style).size(200.0, 20.0));
+        }
+        root.child(text("alpha").key("t00").font(style).size(120.0, 20.0).link(Link::new(0..5, "l0")))
+            .child(
+                text("beta")
+                    .key("t00#link-0")
+                    .font(style)
+                    .size(120.0, 20.0)
+                    .text_highlight(TextHighlight::new(0..4, Color::WHITE).key("mk")),
+            )
+    }
+    let check = |rt: &Runtime<bool>, stage: &str| {
+        let els = rt.elements();
+        let t00_idx = els.iter().position(|e| e.path == "root/t00").expect("t00");
+        let real_idx = els
+            .iter()
+            .position(|e| e.path == "root/t00#link-0" && e.key.as_deref() == Some("t00#link-0"))
+            .expect("real colliding text");
+        let link_idx = els
+            .iter()
+            .position(|e| e.path == "root/t00#link-0" && e.key.as_deref() == Some("l0"))
+            .expect("synthetic link");
+        assert!(link_idx > real_idx, "{stage}: synthetic link must follow real text");
+        assert_eq!(els[real_idx].role, "text", "{stage}: real entry must be text");
+        assert_eq!(els[link_idx].parent, Some(t00_idx), "{stage}: synthetic link parent must be t00");
+        let mark = els.iter().find(|e| e.path == "root/t00#link-0#mark-0").expect("highlight mark");
+        assert_ne!(mark.parent, Some(link_idx), "{stage}: highlight must not parent to synthetic link");
+        assert_eq!(mark.parent, Some(real_idx), "{stage}: highlight parent must be real text index");
+        real_idx
+    };
+    let mut rt = Runtime::new(false, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    check(&rt, "initial");
+
+    rt.update(|banner, _| *banner = true);
+    rt.frame(0.1);
+    let real_idx = check(&rt, "after-banner-insert");
+    let real_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("t00#link-0")).expect("real slot");
+    assert_ne!(real_slot, real_idx, "colliding text slot must differ from output index");
 }
 
 #[test]
@@ -402,8 +602,8 @@ fn copy_content_and_immediate_copy_use_sorted_ranges_with_provider() {
     crate::runtime::hooks::register_selection();
     let mut rt = Runtime::new((), view, (320.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let a = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).expect("a");
-    let c = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("c")).expect("c");
+    let a = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("a")).expect("a");
+    let c = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("c")).expect("c");
     rt.core_mut().select_span(a, c);
     assert_eq!(rt.copy_content().map(|(t, _)| t).as_deref(), Some("first|second|third"));
 
@@ -412,4 +612,130 @@ fn copy_content_and_immediate_copy_use_sorted_ranges_with_provider() {
         panic!("expected immediate completion");
     };
     assert_eq!(res.text(), "first|second|third");
+}
+
+#[test]
+fn sorted_selection_ranges_rejects_unsorted_and_matches_painted_into() {
+    let empty = SortedSelectionRanges::EMPTY;
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert!(empty.as_slice().is_empty());
+    assert_eq!(empty.range_in(0), None);
+    assert_eq!(SortedSelectionRanges::default(), empty);
+    assert_eq!(SortedSelectionRanges::from_slice(&[]), Some(empty));
+
+    let unsorted = [(2, 0, 1), (1, 0, 1)];
+    assert_eq!(SortedSelectionRanges::from_slice(&unsorted), None);
+    assert_eq!(SortedSelectionRanges::from_slice(&[(1, 0, 1), (3, 0, 1), (2, 0, 1)]), None);
+    assert_eq!(range_in(&unsorted, 2), Some((0, 1)));
+    assert_eq!(range_in(&unsorted, 1), Some((0, 1)));
+
+    let dup = [(2, 0, 5), (5, 1, 4), (5, 2, 9), (5, 0, 1), (10, 3, 7)];
+    let sorted = SortedSelectionRanges::from_slice(&dup).expect("sorted duplicate slice");
+    assert!(!sorted.is_empty());
+    assert_eq!(sorted.len(), dup.len());
+    assert_eq!(sorted.as_slice(), dup.as_slice());
+    assert_eq!(sorted.range_in(5), Some((1, 4)));
+    for q in 0..=11 {
+        assert_eq!(sorted.range_in(q), range_in(&dup, q));
+    }
+
+    let rows: Vec<String> = (0..8).map(|i| format!("Row {i:03}")).collect();
+    let mut rt = virtual_list_runtime(rows);
+    let slots: Vec<usize> = (0..8).map(|i| slot_by_key(&rt, &format!("msg-{i:03}"))).collect();
+
+    let mut buf = Vec::with_capacity(16);
+    let ptr = buf.as_ptr();
+    let initial = rt.core().painted_selection_ranges_sorted_into(&mut buf);
+    assert!(initial.is_empty());
+    assert_eq!(initial.len(), 0);
+    assert!(initial.as_slice().is_empty());
+    assert_eq!(buf.as_ptr(), ptr);
+
+    let rev_keys: Vec<String> = (0..8).rev().map(|i| format!("msg-{i:03}")).collect();
+    {
+        let v = rt.core_mut().commit.virtuals.get_mut(LIST_PATH).expect("virtual list");
+        v.set_keys(rev_keys, 2, None);
+        v.range = 0..8;
+    }
+    let start = VirtualSelectionEndpoint::new(LIST_PATH, "msg-007", "", 4);
+    let end = VirtualSelectionEndpoint::new(LIST_PATH, "msg-000", "", 5);
+    assert!(rt.set_virtual_selection(start, end));
+
+    let painted = rt.core().painted_selection_ranges_sorted_into(&mut buf);
+    assert!(!painted.is_empty());
+    assert_eq!(painted.len(), 8);
+    assert!(painted.as_slice().is_sorted_by_key(|r| r.0));
+    assert_eq!(painted.as_slice()[0], (slots[0], 0, 5));
+    assert_eq!(painted.as_slice()[7], (slots[7], 4, 7));
+    for &(slot, a, b) in painted.as_slice() {
+        assert_eq!(painted.range_in(slot), Some((a, b)));
+    }
+    assert_eq!(painted.range_in(usize::MAX), None);
+    assert_eq!(buf.as_ptr(), ptr);
+
+    {
+        let v = rt.core_mut().commit.virtuals.get_mut(LIST_PATH).expect("virtual list");
+        v.keys[2] = v.keys[1].clone();
+    }
+    let dup_start = VirtualSelectionEndpoint::new(LIST_PATH, "msg-007", "", 4);
+    let dup_end = VirtualSelectionEndpoint::new(LIST_PATH, "msg-000", "", 5);
+    assert!(rt.set_virtual_selection(dup_start, dup_end));
+    let dup_painted = rt.core().painted_selection_ranges_sorted_into(&mut buf);
+    assert!(dup_painted.as_slice().is_sorted_by_key(|r| r.0));
+    assert_eq!(dup_painted.as_slice().iter().filter(|r| r.0 == slots[6]).count(), 2);
+    assert_eq!(dup_painted.range_in(slots[6]), Some((0, 7)));
+    assert_eq!(dup_painted.range_in(slots[6]), range_in(dup_painted.as_slice(), slots[6]));
+}
+
+#[test]
+fn paint_selectable_text_sorted_hook_matches_paired_raw_and_falls_back() {
+    use crate::runtime::RuntimeCore;
+    use crate::runtime::hooks::selection::{
+        RawSelectablePaintFn, SortedSelectablePaintFn, resolve_sorted_selectable_paint,
+    };
+    use crate::runtime::paint::inh::ScaleMotion;
+    use crate::runtime::paint::state::TextLeaf;
+
+    fn raw_a(_: &mut RuntimeCore, leaf: &mut TextLeaf, _: &[(usize, usize, usize)], _: &[(usize, usize, usize)]) {
+        leaf.text_start = 1;
+    }
+    fn raw_b(_: &mut RuntimeCore, leaf: &mut TextLeaf, _: &[(usize, usize, usize)], _: &[(usize, usize, usize)]) {
+        leaf.text_start = 2;
+    }
+    fn sorted_a(_: &mut RuntimeCore, leaf: &mut TextLeaf, _: SortedSelectionRanges<'_>, _: &[(usize, usize, usize)]) {
+        leaf.text_start = 3;
+    }
+
+    assert!(resolve_sorted_selectable_paint(raw_a as RawSelectablePaintFn, None).is_none());
+    assert!(
+        resolve_sorted_selectable_paint(
+            raw_b as RawSelectablePaintFn,
+            Some((raw_a as RawSelectablePaintFn, sorted_a as SortedSelectablePaintFn)),
+        )
+        .is_none()
+    );
+    let matched = resolve_sorted_selectable_paint(
+        raw_a as RawSelectablePaintFn,
+        Some((raw_a as RawSelectablePaintFn, sorted_a as SortedSelectablePaintFn)),
+    )
+    .expect("matching raw hook must resolve its paired sorted hook");
+    assert!(std::ptr::fn_addr_eq(matched, sorted_a as SortedSelectablePaintFn));
+
+    crate::runtime::hooks::register_selection();
+    let mut rt = virtual_list_runtime(vec!["Row 000".to_owned()]);
+    let mut leaf = TextLeaf {
+        i: 0, text_start: 0, s: 1.0, srgb: false, now: 0.0, r: [0.0; 4], o: 1.0,
+        color: crate::color::Color::TRANSPARENT, tk: 1.0, raster: 1.0,
+        scale_motion: ScaleMotion::Still, gliding: false, resting_image: false,
+        place_masks: false, direct: false, ins: [0.0; 4], x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0,
+        origin: [0.0; 2], rest_origin: [0.0; 2], still_origin: None, glide: [0.0; 2],
+        off: [0.0; 2], clip: [0.0; 4], fade: [0.0; 4], shown: [0.0; 2], shown_x: [0.0; 2],
+        text_fades: false, loop_vis: false, input_caret: None, caret: None, selected_ink: None,
+        rows: 0.0..0.0, inline_image_wake: None, ca_caret_eligible: false, caret_mark: 0,
+    };
+    let ranges = [(0, 0, 1)];
+    let sorted = SortedSelectionRanges::from_slice(&ranges).expect("sorted single range");
+    rt.core_mut().paint_selectable_text_sorted(&mut leaf, sorted, &[]);
+    assert_eq!(leaf.text_start, 0);
 }

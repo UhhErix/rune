@@ -83,7 +83,7 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
     let mut help_only = PaintRec {
         id: NodeId(7),
         inst_start: 10,
-        end: 3,
+        subtree_len: 3,
         ..PaintRec::default()
     };
     help_only.set_keep(true);
@@ -123,7 +123,7 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
         0xCAFE,
     );
     assert_eq!(rebased.inst(&cur_extras), [100, 104]);
-    assert_eq!(rebased.end, 7);
+    assert_eq!(rebased.subtree_len, 3);
     assert_eq!(rebased.glyphs(&cur_extras), 12);
     assert!(rebased.keep());
     assert!(rebased.fits());
@@ -134,7 +134,7 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
 
     // 3b. Overflowing inst_len >= u16::MAX spills inst_end into RANGE_GLYPHS and rebases accurately.
     let mut big_extras = Vec::new();
-    let mut big = PaintRec { id: NodeId(9), inst_start: 100, end: 20, ..PaintRec::default() };
+    let mut big = PaintRec { id: NodeId(9), inst_start: 100, subtree_len: 20, ..PaintRec::default() };
     big.set_keep(true);
     big.set_capture_slot(7);
     let big_end = 100 + u32::from(u16::MAX) + 500;
@@ -309,7 +309,7 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
 
     rt.core_mut().trim_unused();
 
-    let live_nodes = rt.core().tree.nodes.len();
+    let live_nodes = rt.core().tree.live_len();
     let expected_cap = live_nodes.saturating_add(live_nodes / 2).max(64);
     let k = rt.core().paint.keep.or_init();
     assert!(
@@ -608,7 +608,7 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
         Env::new(true, 1.0),
     );
     rt.frame(1.0 / 60.0);
-    assert!(rt.core().tree.nodes.len() >= 6_000, "expected >= 6,000 nodes");
+    assert!(rt.core().tree.live_len() >= 6_000, "expected >= 6,000 nodes");
     assert!(!rt.core().track_marks);
     assert_eq!(rt.core().marks.capacity(), 0, "marks stay lazy (0 cap) when track_marks is off");
     assert_eq!(rt.core().paint.keep.or_init().marks.capacity(), 0);

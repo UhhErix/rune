@@ -146,7 +146,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 ok = false;
                 break;
             }
-            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) =
+            let Some((rec_id, rec_len, rec_inst, rec_inh, rec_keep)) =
                 self.paint.keep.or_init().leaf_splice_info(i)
             else {
                 ok = false;
@@ -157,14 +157,14 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 break;
             };
             if rec_id != n.id
-                || rec_end as usize != i + 1
+                || rec_len != 1
                 || slot.epoch != n.epoch
                 || slot.inh != rec_inh
                 || slot.scale_bits != scale_bits
                 || slot.srgb != srgb
                 || slot.in_open_cycle
                 || slot.in_retained_capture
-                || self.scene.presented(n.id).is_none()
+                || self.scene_presented_at(i, n.id).is_none()
                 || self
                     .paint
                     .inh_scratch
@@ -214,7 +214,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                         .keep.or_init()
                         .cycles
                         .shape_conflicts_with_step_slots(i, abs_start, abs_end))
-                || self.scene.get(n.id, P_TRIM) != slot.emit.trim
+                || self.scene_get(n.id, P_TRIM) != slot.emit.trim
             {
                 ok = false;
                 break;
@@ -507,8 +507,11 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 if delta != 0 && old_len > 0 {
                     let be = p.base_end as u32;
                     let k = self.paint.keep.or_insert();
-                    for rec in k.recs.iter_mut() {
-                        if rec.capture_slot() != 0 {
+                    for (idx, rec) in k.recs.iter_mut().enumerate() {
+                        if !self.tree.is_alive(idx)
+                            || rec.id == NodeId(u64::MAX)
+                            || rec.capture_slot() != 0
+                        {
                             continue;
                         }
                         if rec.inst_start >= be {
@@ -585,7 +588,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             pass == SplicePass::PromoteHeldPaint,
         );
         if pass == SplicePass::PassiveFrame {
-            let total = self.tree.nodes.len();
+            let total = self.tree.live_len();
             let misses = patches.len().min(total);
             self.paint.keep.or_insert().frame_hits = (total - misses).min(u32::MAX as usize) as u32;
             self.paint.keep.or_insert().frame_misses = misses.min(u32::MAX as usize) as u32;

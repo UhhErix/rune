@@ -15,10 +15,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         };
         if !masked_pass {
             if retry {
-                // Only `build.rs` spatial-spill aborts and `has_retained_layer` fallback retries
-                // enter here (no glyph-atlas overflow callers); skipping implicit auto-`PoseOnly`
-                // in `auto_pose.rs` removes auto-pose retries without affecting explicit
-                // `El::retained_layer()` or spatial-spill resets.
+                // Only `build.rs` spatial-spill aborts enter here (no glyph-atlas overflow callers).
                 self.keep_reset_retry();
             } else {
                 self.begin_upload_prefix_frame();
@@ -92,7 +89,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         #[cfg(not(feature = "media"))]
         let video_clock = super::VideoClock;
         let video_signature = 0u64;
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.slot_cap();
         self.paint.snapshot_reset_pass(n_nodes);
         self.paint.inh_scratch.clear();
         self.paint.inh_clips.clear();
@@ -151,10 +148,15 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         };
 
         let flying = !self.motion.flying.is_empty();
-        let tree_order = self.paint.needs_tree_order();
+        let mut tree_order = self.paint.needs_tree_order();
         if !masked_pass {
             self.paint.fast.or_insert().begin_build(tree_order);
             self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
+            let refreshed = self.paint.needs_tree_order();
+            if refreshed != tree_order {
+                tree_order = refreshed;
+                self.paint.fast.or_insert().last_build_tree_order = tree_order;
+            }
         }
         let active_cache: Option<ActiveCache> = None;
         let pixel_snap = self.paint.pixel_snap.or_insert();

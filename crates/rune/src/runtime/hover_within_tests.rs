@@ -101,10 +101,10 @@ fn within_next_oracle(core: &RuntimeCore, top: Option<usize>) -> (Vec<usize>, Ve
     let mut inside = Vec::new();
     let mut entering = Vec::new();
     let captured = core.hover_captured_path();
-    let has = |list: &[usize], path: &str| list.iter().any(|&j| core.tree.nodes[j].path == path);
+    let has = |list: &[usize], path: &str| list.iter().any(|&j| core.tree.node(j).path == path);
     if let Some(top) = top {
         core.for_each_live_hit_id_oracle(|id| {
-            if let Some((i, n)) = core.tree.node_index.get(&id).map(|&i| (i, &core.tree.nodes[i]))
+            if let Some((i, n)) = core.tree.node_index.get(&id).map(|i| (i, core.tree.node(i)))
                 && core.allowed(i)
                 && n.handlers.get().is_some_and(|h| h.on_hover_change.is_some())
                 && core.node_holds(i, top)
@@ -120,7 +120,7 @@ fn within_next_oracle(core: &RuntimeCore, top: Option<usize>) -> (Vec<usize>, Ve
     if !core.pointer.is_touch_input() && !core.pointer.is_touch_coasting() && core.press_retains_hover_capture() && let Some(captured) = core.pointer.press.path() {
         for path in &core.pointer.hover_within {
             if !has(&inside, path) && holds(path, captured)
-                && let Some(i) = core.tree.find_path(path, |i| core.allowed(i) && !core.tree.nodes[i].handlers.hover_tracks_bounds)
+                && let Some(i) = core.tree.find_path(path, |i| core.allowed(i) && !core.tree.node(i).handlers.hover_tracks_bounds)
             {
                 inside.push(i);
             }
@@ -279,7 +279,7 @@ fn hover_within_inert_disabled_pass_below_and_unhit_ancestor_parity() {
 
     // Drop `ghost_parent` from live `hit.hits` while keeping `ghost_child` live: the ancestor
     // walk must filter `ghost_parent` out identically to the full live-hit scan.
-    let gp_id = rt.core().tree.nodes.iter().find(|n| n.path.ends_with("ghost_parent")).unwrap().id;
+    let gp_id = rt.core().tree.iter_nodes().find(|n| n.path.ends_with("ghost_parent")).unwrap().id;
     rt.core_mut().hit.hits.retain(|&(id, _)| id != gp_id);
     rt.core_mut().hit.invalidate_grids();
 

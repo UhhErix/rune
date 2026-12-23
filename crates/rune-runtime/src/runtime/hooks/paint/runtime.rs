@@ -20,7 +20,7 @@ use crate::runtime::input::help::draw::TipRow;
 use crate::runtime::paint::inh::InhCold;
 use crate::runtime::paint::state::{PaintState, PreparedDragPreview};
 use crate::runtime::paint::{ScaledPaint, SnapshotFrame};
-use crate::runtime::{AppDriver, Node, RuntimeCore, ViewDriver, types};
+use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, types};
 use crate::text::TextSystem;
 use crate::web_image::WebImageDraw;
 
@@ -108,9 +108,9 @@ impl PaintState {
     #[inline(always)] #[doc(hidden)] pub fn set_paint_keep_copies(&mut self, copies: bool) { super::set_paint_keep_copies(self, copies) }
     #[inline(always)] #[doc(hidden)] pub fn set_paint_keep_strict(&mut self, strict: bool) { super::set_paint_keep_strict(self, strict) }
     #[inline(always)] #[doc(hidden)] pub fn scale_settling(&self) -> bool { super::scale_settling(self) }
-    #[inline(always)] #[doc(hidden)] pub fn prune_static_scales(&mut self, scene: &Scene) { super::prune_static_scales(self, scene) }
+    #[inline(always)] #[doc(hidden)] pub fn prune_static_scales(&mut self, tree: &types::TreeState, scene: &Scene) { super::prune_static_scales(self, tree, scene) }
     #[inline(always)] #[doc(hidden)] pub fn record_static_scale_target(&mut self, id: NodeId, target: f32) { super::record_static_scale_target(self, id, target) }
-    #[inline(always)] #[doc(hidden)] pub fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { super::prune_caches(self, has_cache, scene, resident_caches) }
+    #[inline(always)] #[doc(hidden)] pub fn prune_caches(&mut self, has_cache: bool, tree: &types::TreeState, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { super::prune_caches(self, has_cache, tree, scene, resident_caches) }
     #[inline(always)] #[doc(hidden)] pub fn begin_frame(&mut self) { super::begin_frame(self) }
     #[inline] #[doc(hidden)] pub fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         if self.keep.as_slot().is_none() {
@@ -143,7 +143,7 @@ impl PaintState {
     #[inline(always)] #[doc(hidden)] pub fn take_cycle_check_t(&mut self) -> Option<f64> { super::take_cycle_check_t(self) }
     #[inline(always)] #[doc(hidden)] pub fn scratch_retained_bytes(&self) -> usize { super::scratch_retained_bytes(self) }
     #[inline(always)] #[doc(hidden)] pub fn release_hidden(&mut self) { super::release_hidden(self) }
-    #[inline(always)] #[doc(hidden)] pub fn draw_text_flights(&mut self, flights: &mut Vec<TextFlight>, nodes: &[Node], geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { super::draw_text_flights(self, flights, nodes, geom, scene, text, images, instances, s, now, reduced, viewport) }
+    #[inline(always)] #[doc(hidden)] pub fn draw_text_flights(&mut self, flights: &mut Vec<TextFlight>, tree: &types::TreeState, geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { super::draw_text_flights(self, flights, tree, geom, scene, text, images, instances, s, now, reduced, viewport) }
     #[inline(always)] #[doc(hidden)] pub fn is_snapshot(&self) -> bool { super::is_snapshot(self) }
     #[inline(always)] #[doc(hidden)] pub fn idle_paint_state_ready(&self) -> bool { super::idle_paint_state_ready(self) }
     #[inline(always)] #[doc(hidden)] pub fn idle_paint_state_ready_ignoring_moved(&self) -> bool { super::idle_paint_state_ready_ignoring_moved(self) }

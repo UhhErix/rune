@@ -172,13 +172,19 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
     deco_at_byte: &dyn Fn(usize, bool) -> RunDeco,
     link_at_byte: &dyn Fn(usize) -> Option<Arc<str>>,
 ) {
+    if vis_lines.is_empty() {
+        return;
+    }
     let piece_start = piece.map_or(0, |p| if p.is_whole() { 0 } else { p.start });
     let is_whole = piece.is_none_or(crate::text::Piece::is_whole);
+    // `Iterator::filter` yields `size_hint().0 == 0`, so `collect()` stays 0-alloc when no span
+    // affects shaping while keeping a single pass over `spans`.
     let layout_spans: Vec<_> = spans.iter().filter(|s| s.start < s.end && s.affects_shaping()).collect();
     let span_attrs = SpanAttrIndex::new(spans);
     let in_clip = |x: f32, adv: f32| !(x + adv < clip[0] || x > clip[2]);
     let mut group_runs: Vec<crate::text::GlyphRunView<'_>> = Vec::new();
     let mut slice_clusters: Vec<(crate::text::ClusterView<'_>, f32, usize, bool)> = Vec::new();
+    let mut clusters: Vec<PaintCluster> = Vec::new();
     for li in vis_lines {
         let Some(line) = layout.get(li) else { continue };
         let metrics = line.metrics();
@@ -243,7 +249,7 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
             let mut cur_link: Option<Arc<str>> = None;
             let mut cur_x: (f32, f32) = (0.0, 0.0);
             let (mut cur_start, mut cur_end) = (usize::MAX, 0usize);
-            let mut clusters: Vec<PaintCluster> = Vec::new();
+            clusters.clear();
 
             let flush = |rec: &mut SnapshotRecorder,
                          cur_style: &mut Option<(usize, Color, RunDeco)>,
@@ -366,6 +372,35 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         args: SnapshotTextArgs,
         link_fx: &selection::links::LinkFx,
         sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
+        self.snapshot_leaf_text_inner(args, link_fx, crate::runtime::paint::content::SelRanges::Unsorted(sel_ranges), mark_ranges);
+    }
+}
+
+#[inline]
+pub(crate) fn snapshot_leaf_text_with(
+    core: &mut RuntimeCore,
+    args: SnapshotTextArgs,
+    link_fx: &selection::links::LinkFx,
+    sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
+    mark_ranges: &[(usize, usize, usize)],
+) {
+    core.snapshot_leaf_text_inner(args, link_fx, sel_ranges, mark_ranges);
+}
+
+trait SnapshotLeafTextInner {
+    fn snapshot_leaf_text_inner(&mut self, args: SnapshotTextArgs, link_fx: &selection::links::LinkFx, sel_ranges: crate::runtime::paint::content::SelRanges<'_>, mark_ranges: &[(usize, usize, usize)]);
+}
+
+impl SnapshotLeafTextInner for RuntimeCore {
+    #[cold]
+    #[inline(never)]
+    fn snapshot_leaf_text_inner(
+        &mut self,
+        args: SnapshotTextArgs,
+        link_fx: &selection::links::LinkFx,
+        sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
         mark_ranges: &[(usize, usize, usize)],
     ) {
         let SnapshotTextArgs {
@@ -536,8 +571,8 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
                 i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
             );
             // Selectable read-only marks, selection, and browse caret.
-            self.snapshot_selectable_text(
-                i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
+            field::snapshot_selectable_text_with(
+                self, i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
                 sel_ranges, mark_ranges, &mut carets, &mut selected_ink,
             );
         }

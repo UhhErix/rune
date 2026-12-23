@@ -13,7 +13,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::{SCAN_CLEAN, SCAN_DYNAMIC_EXCL, SCAN_KEEP, SCAN_LIFTED_EXCL};
-use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
 use crate::render::Instance;
 use crate::{
     Color, Cx, Cycle, DotCycle, DotCycleDot, El, Env, GrowthSpec, LoopSpec, Runtime, ScrollSpec,
@@ -22,9 +21,7 @@ use crate::{
 
 fn key_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -46,7 +43,7 @@ fn sticky_tail_box(vp_key: &str, h: f32) -> El {
 }
 
 #[test]
-fn offscreen_subtree_skip_fires_with_unrelated_sticky_loop_and_retained_layer() {
+fn offscreen_subtree_skip_fires_with_unrelated_sticky_and_loop() {
     let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Clone)]
     struct State {
@@ -83,8 +80,7 @@ fn offscreen_subtree_skip_fires_with_unrelated_sticky_loop_and_retained_layer() 
                     .child(
                         el().key("other-retained")
                             .size(16.0, 16.0)
-                            .fill(rgb(0.30, 0.20, 0.40))
-                            .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9101))),
+                            .fill(rgb(0.30, 0.20, 0.40)),
                     ),
             )
             .child(
@@ -181,7 +177,7 @@ fn offscreen_subtree_skip_fires_with_unrelated_sticky_loop_and_retained_layer() 
         skips
             .iter()
             .any(|&(s, e)| s == off_plain && e == off_plain_child + 1),
-        "plain offscreen subtree must skip even with sticky/loop/retained elsewhere; got {skips:?}",
+        "plain offscreen subtree must skip even with sticky/loop elsewhere; got {skips:?}",
     );
     for (name, idx) in [
         ("off-sticky-wrap", off_sticky_wrap),
@@ -607,7 +603,7 @@ fn sibling_bulk_copy_respects_tree_order_paint_order_and_unsorted_dot_cycles() {
 #[test]
 fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
     use rune_motion::snap::SnapScale;
-    use rune_runtime_paint::runtime::paint::build::pose::PresentedOriginStack;
+    use rune_runtime_paint::runtime::paint::build::pose::{OffscreenFail, PresentedOriginStack};
     use super::layout_shift::offscreen::{offscreen_edges_rect_px, offscreen_node_rect_px};
 
     let s = 1.052_083_4_f32;
@@ -626,14 +622,14 @@ fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
     let (root_i, off_i, grand_i) = (key_idx(&rt, "root"), key_idx(&rt, "off"), key_idx(&rt, "ok-grand"));
     let core = rt.core_mut();
     let (root_id, off_id, grand_id) = (core.tree.node(root_i).id, core.tree.node(off_i).id, core.tree.node(grand_i).id);
-    let p0 = core.scene.presented(off_id).expect("off presented");
+    let p0 = core.scene_presented(off_id).expect("off presented");
     assert!(p0.rect.y >= 250.0);
-    let n_nodes = core.tree.nodes.len();
+    let n_nodes = core.tree.live_len();
     {
         let k = core.paint.keep.or_insert();
         (k.recording, k.on, k.in_lifted) = (true, true, false);
         k.recs[off_i].set_keep(true);
-        let end = k.end[off_i] as usize;
+        let end = off_i + k.subtree_len[off_i] as usize;
         assert_eq!(end, off_i + 4);
         if k.scan_flags.len() < n_nodes { k.scan_flags.resize(n_nodes, SCAN_KEEP); }
         for f in &mut k.scan_flags[off_i..end] { *f |= SCAN_KEEP; }
@@ -642,12 +638,12 @@ fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
     let pinh_clips = core.paint.inh_clips_of(&pinh);
     let mut origins = PresentedOriginStack::new();
     origins.seed(root_i, root_id, [11.0, 22.0], 0);
-    assert!(origins.get(&core.scene, off_i, off_id, Some(root_i), true).is_some());
+    assert!(origins.get(core.scene_ctx(), off_i, off_id, Some(root_i), true).is_some());
     for raw_blur in [0.0_f32, 2.0] {
-        assert!(core.try_skip_offscreen_subtree(off_i, &p0, raw_blur, &mut origins, &pinh, pinh_clips, None, pinh.cold, pinh.clip_id, vp, s, snap, false).is_none());
+        assert!(core.try_skip_offscreen_subtree(off_i, &p0, raw_blur, &mut origins, &pinh, pinh_clips, None, pinh.cold, pinh.clip_id, vp, s, snap, false, &mut OffscreenFail::NONE).is_none());
         assert_eq!((origins.len(), origins.top_is(off_i)), (2, true));
     }
-    assert!(origins.get_offscreen(&core.scene, grand_i, grand_id, Some(999), false, 2).is_some());
+    assert!(origins.get_offscreen(core.scene_ctx(), grand_i, grand_id, Some(999), false, 2).is_some());
     assert_eq!((origins.len(), origins.top_is(off_i)), (2, true));
     origins.truncate(1);
     assert_eq!((origins.len(), origins.top_is(root_i)), (1, true));

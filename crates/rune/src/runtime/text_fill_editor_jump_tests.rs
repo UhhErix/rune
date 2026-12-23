@@ -3,7 +3,6 @@ use crate::runtime::paint::PaintSlotExt as _;
 use std::rc::Rc;
 
 use super::*;
-use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
 use crate::{
     Color, Cx, El, Env, Ime, PaintCommand, Runtime, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
     text, text_input,
@@ -59,8 +58,7 @@ fn jump_and_paint<S: 'static>(rt: &mut Runtime<S>, scroll_key: &str, target: f64
 fn editor_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .expect("named editor node")
         .id
@@ -70,8 +68,7 @@ fn editor_layout<S: 'static>(rt: &Runtime<S>, key: &str) -> Rc<crate::text::Para
     let node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .expect("named editor node");
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {
@@ -87,8 +84,7 @@ fn editor_ptr_id<S: 'static>(
     let node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .expect("named editor node");
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {
@@ -121,8 +117,7 @@ fn is_line_shaped<S: 'static>(rt: &Runtime<S>, key: &str, target_line: usize) ->
 fn scroll_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .expect("named scroll node")
         .id

@@ -187,10 +187,10 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         {
             return;
         }
-        if self.scene.exact_rest(node_id).is_some() {
+        if self.scene_exact_rest(node_id).is_some() {
             return;
         }
-        let Some(presented) = self.scene.presented(node_id).filter(|pr| {
+        let Some(presented) = self.scene_presented_at(i, node_id).filter(|pr| {
             pr.phase == rune_motion::Phase::Present && pr.blur == 0.0 && pr.mask.is_none()
         }) else {
             return;
@@ -272,12 +272,12 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         {
             return;
         }
-        let node_index = &self.tree.node_index;
+        let tree = &self.tree;
         self.paint
             .keep
             .or_insert()
             .direct_fill_slots
-            .retain(|id, _| node_index.contains_key(id));
+            .retain(|&id, _| tree.slot_of_id(id).is_some());
     }
 
     fn try_patch_direct_live_fills_impl(&mut self) -> bool {
@@ -378,7 +378,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             // `Live` bindings from ordinary `PaintKeep` reuse. Validate the single-rect record's
             // own invariants directly instead.
             if rec.id != node_id
-                || rec.end as usize != i + 1
+                || !rec.is_leaf()
                 || rec.capture_slot() != 0
                 || rec.has_marker()
                 || rec.epoch != n.epoch
@@ -398,8 +398,8 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                 || in_cached_subtree
                 || retained_keep::scan::own_key(self, i) != slot.own
                 || self.scene.store().is_animating(node_id, P_FILL)
-                || self.scene.exact_rest(node_id).is_some()
-                || !self.scene.presented(node_id).is_some_and(|p| {
+                || self.scene_exact_rest(node_id).is_some()
+                || !self.scene_presented_at(i, node_id).is_some_and(|p| {
                     p.phase == rune_motion::Phase::Present
                         && p.blur == 0.0
                         && p.mask.is_none()
@@ -487,6 +487,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                 k.cycles.begin(self.commit.commits);
             }
         }
+        self.paint.origin_moved.clear();
         if changed_count > 0 {
             self.finish_upload_prefix_splice(
                 (pre_paint, pre_len),
@@ -498,7 +499,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         } else {
             self.sync_quiet_idle_upload_prefix(&[], (pre_paint, pre_len));
         }
-        let total = self.tree.nodes.len();
+        let total = self.tree.live_len();
         let misses = changed_count.min(total);
         let k = self.paint.keep.or_insert();
         k.frame_hits = (total - misses).min(u32::MAX as usize) as u32;

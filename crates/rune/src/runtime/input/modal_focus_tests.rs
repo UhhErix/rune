@@ -963,3 +963,41 @@ fn modal_replacement_with_removed_disabled_or_inert_opener_keeps_focus_sensible(
         assert_eq!(focused_element(&rt), Some(("other".into(), true)), "nested close falls back inside Outer ({loss:?})");
     }
 }
+
+#[test]
+fn focus_lost_inside_an_open_modal_returns_to_its_autofocus_control() {
+    #[derive(Default)]
+    struct S { busy: bool, drags: usize, tool: usize, home: usize }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().w_full().h_full().child(
+            col().key("dlg").size(300.0, 200.0).role("dialog")
+                .modal(true, |_: &mut S| {})
+                .child(button("tool").on_press(|s: &mut S| s.tool += 1))
+                .child(button("home").autofocus().on_press(|s: &mut S| s.home += 1))
+                .child(button("apply").disabled(s.busy).on_press(|s: &mut S| s.busy = true))
+                .child(el().key("canvas").size(200.0, 60.0).on_drag(|s: &mut S, _, _| s.drags += 1)),
+        )
+    }
+    let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+    for _ in 0..4 { rt.frame(0.016); }
+    assert_eq!(focused_element(&rt), Some(("home".into(), true)), "the modal opens on its autofocus control");
+
+    // Drawing on a surface that takes no focus leaves the first control alone.
+    let (x, y) = rt.find("canvas").expect("canvas");
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 20.0, y + 10.0);
+    rt.pointer_up(x + 20.0, y + 10.0);
+    for _ in 0..10 { rt.frame(0.016); }
+    assert!(rt.state.drags > 0);
+    assert_eq!(focused_element(&rt), Some(("home".into(), true)), "after a drag on the canvas");
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!((rt.state.tool, rt.state.home), (0, 1), "a key press runs the autofocus control, not the first Tab stop");
+
+    // So does a control that turns itself off.
+    let (x, y) = rt.find("apply").expect("apply");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    for _ in 0..10 { rt.frame(0.016); }
+    assert!(rt.state.busy);
+    assert_eq!(focused_element(&rt), Some(("home".into(), true)), "after the focused control was disabled");
+}

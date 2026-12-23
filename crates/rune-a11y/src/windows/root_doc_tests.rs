@@ -1011,3 +1011,61 @@ fn root_web_area_excludes_bare_unnamed_groups_but_keeps_named_and_interactive_gr
     assert_eq!(crate::common_filter(&tree.node_by_id(NodeId(2)).unwrap()), crate::FilterResult::ExcludeNode);
     assert_eq!(crate::common_filter(&tree.node_by_id(NodeId(5)).unwrap()), crate::FilterResult::Include);
 }
+
+#[test]
+fn text_input_placeholder_change_updates_value_without_emitting_help_text_event() {
+    let mut edit = focusable_box(Role::MultilineTextInput, "prompt", vec![]);
+    edit.set_label("Prompt");
+    edit.set_placeholder("Ask anything");
+    let (ctx, _) = make_ctx(
+        vec![
+            (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+            (NodeId(1), box_n(Role::RootWebArea, "doc", vec![NodeId(2)])),
+            (NodeId(2), edit),
+        ],
+        NodeId(2),
+        true,
+    );
+    let mut edit2 = focusable_box(Role::MultilineTextInput, "prompt", vec![]);
+    edit2.set_label("Prompt");
+    edit2.set_placeholder("Add follow-up");
+    let queue = apply_inc(&ctx, vec![(NodeId(2), edit2)], NodeId(2));
+    assert!(
+        !queue.iter().any(|ev| matches!(ev, QueuedEvent::PropertyChanged { property_id, .. } if *property_id == rune_win32::Win32::UI::Accessibility::UIA_HelpTextPropertyId)),
+        "placeholder change on text input should not emit HelpText PropertyChangedEvent"
+    );
+    let el = simple_of(&ctx, 2);
+    assert_eq!(prop_bstr(&el, rune_win32::Win32::UI::Accessibility::UIA_HelpTextPropertyId), "Add follow-up");
+}
+
+#[test]
+fn non_focusable_container_omits_invoke_pattern() {
+    let mut bg = box_n(Role::Group, "bg", vec![]);
+    bg.add_action(Action::Click);
+    let mut region = box_n(Role::Region, "reg", vec![]);
+    region.add_action(Action::Click);
+    let mut menu = box_n(Role::Menu, "menu", vec![]);
+    menu.add_action(Action::Click);
+    let mut btn = box_n(Role::Button, "btn", vec![]);
+    btn.add_action(Action::Click);
+    let mut foc_grp = focusable_box(Role::Group, "fg", vec![]);
+    foc_grp.add_action(Action::Click);
+    let (ctx, _) = make_ctx(
+        vec![
+            (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+            (NodeId(1), box_n(Role::RootWebArea, "doc", vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6)])),
+            (NodeId(2), bg),
+            (NodeId(3), region),
+            (NodeId(4), menu),
+            (NodeId(5), btn),
+            (NodeId(6), foc_grp),
+        ],
+        NodeId(5),
+        true,
+    );
+    assert!(!has_pattern(&simple_of(&ctx, 2), UIA_InvokePatternId));
+    assert!(!has_pattern(&simple_of(&ctx, 3), UIA_InvokePatternId));
+    assert!(!has_pattern(&simple_of(&ctx, 4), UIA_InvokePatternId));
+    assert!(has_pattern(&simple_of(&ctx, 5), UIA_InvokePatternId));
+    assert!(has_pattern(&simple_of(&ctx, 6), UIA_InvokePatternId));
+}

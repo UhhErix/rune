@@ -83,7 +83,7 @@ impl RuntimeCore {
         let (preserve_focus, keeps) = (self.press_keeps_focus(ti), self.press_keeps_selection(ti));
         let takes_focus = self.allows_press_focus(n)
             && ((n.focus.enabled && !n.focus.preserve_on_press.focus) || (self.takes_focus(n) && !preserve_focus))
-            && !focus::ancestor_disabled(&self.tree.nodes, ti);
+            && !focus::ancestor_disabled_tree(&self.tree, ti);
         let keyed = (!takes_focus && !self.is_selectable(ti) && !preserve_focus).then(|| std::iter::successors(n.parent(), |&p| self.tree.node(p).parent())
             .take_while(|&p| self.allowed(p))
             .find(|&p| (self.tree.node(p).focus.key.is_some() || self.focuses_on_click(p)) && self.can_focus(p) && self.allows_press_focus(self.tree.node(p)))).flatten();
@@ -346,7 +346,7 @@ impl RuntimeCore {
         // in the same frame: on down for a press delivered on down, else at release.
         let live = self.kbd.live_through(ti);
         let dismiss: Vec<String> = if live {
-            self.kbd.outside_modals().iter().map(|&i| self.tree.nodes[i].path.to_string()).collect()
+            self.kbd.outside_modals().iter().map(|&i| self.tree.node(i).path.to_string()).collect()
         } else {
             Vec::new()
         };
@@ -418,7 +418,7 @@ impl RuntimeCore {
         } else {
             dismiss
         };
-        let n = &self.tree.nodes[ti];
+        let n = self.tree.node(ti);
         let click_slop = n.handlers.click_slop.filter(|_| !touch);
         let on_down_point = on_down.then(|| self.pointer_event(ti, x, y).with_touch(false));
         let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(touch));

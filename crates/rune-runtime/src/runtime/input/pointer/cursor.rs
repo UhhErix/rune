@@ -64,7 +64,7 @@ impl RuntimeCore {
             return;
         }
         let mut ancs = rune_core::SmallVec::<(u64, usize), INLINE_POINTER_MOVE_HITS>::new();
-        for i in focus::ancestor_indices(&self.tree.nodes, Some(top)) {
+        for i in focus::ancestor_indices(&self.tree, Some(top)) {
             let node = self.tree.node(i);
             if node
                 .handlers
@@ -661,8 +661,8 @@ impl RuntimeCore {
         }
         if self.tree.has_disabled
             && self.tree.built
-            && self.paint.drawn.len() == self.tree.nodes.len()
-            && self.paint.inh_scratch.len() == self.tree.nodes.len()
+            && self.paint.drawn.len() == self.tree.slot_cap()
+            && self.paint.inh_scratch.len() == self.tree.slot_cap()
         {
             for i in self.tree.walk_present() {
                 if !self.is_disabled_control(i) || self.subtree_exiting(i) || !self.allowed(i) {

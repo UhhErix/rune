@@ -4,9 +4,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::present::{
-    PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
-};
 use crate::{
     App, AppSpec, CloseResponse, Color, Cx, Direction, El, Env, GesturePhase, GrowthSpec,
     QuitReason, QuitResponse, Runtime, ScrollPos, ScrollSource, ScrollSpec, TextEdit, TextStyle,
@@ -16,14 +13,14 @@ use crate::{
 fn scroll_y<S>(rt: &Runtime<S>, key: &str) -> f64 {
     let core = rt.core();
     let i = core.live_named(None, key).expect("live scroll viewport");
-    let id = core.tree.nodes[i].id;
+    let id = core.tree.node(i).id;
     core.semantic_view().scroll_state(id).map_or(0.0, |st| st.offset)
 }
 
 fn scroll_x<S>(rt: &Runtime<S>, key: &str) -> f64 {
     let core = rt.core();
     let i = core.live_named(None, key).expect("live scroll viewport");
-    let id = core.tree.nodes[i].id;
+    let id = core.tree.node(i).id;
     core.semantic_view().scroll_state(id).map_or(0.0, |st| st.x.offset)
 }
 
@@ -723,7 +720,7 @@ fn read_scroll_offset_none_for_missing_unmounted_exiting_and_runs_in_close_quit(
 
     // An exiting or unmounted descendant still present in tree.nodes must never resolve to its
     // surviving ancestor scroll viewport.
-    let body_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("body")).unwrap().id;
+    let body_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("body")).unwrap().id;
     rt.core_mut().scene.remove(body_id);
     assert_eq!(read_now(&mut rt, "body"), None);
     assert_eq!(read_now(&mut rt, "vp").map(|p| p.offset), Some([0.0, 80.0]));

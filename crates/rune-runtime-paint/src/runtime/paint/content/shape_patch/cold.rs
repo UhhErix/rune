@@ -27,8 +27,8 @@ impl PaintFastState {
         if idle_rest { self.idle_stamp = None; }
         self.upload_prefix.invalidate();
         self.pending_shape_slot = None;
-        self.shape_slots.retain(|id, _| tree.node_index.contains_key(id));
-        self.painted_revs.retain(|id, _| tree.node_index.contains_key(id));
+        self.shape_slots.retain(|&id, _| tree.slot_of_id(id).is_some());
+        self.painted_revs.retain(|&id, _| tree.slot_of_id(id).is_some());
         self.staged_shape_spares.clear();
         crate::runtime::rest::shrink_map(&mut self.staged_shape_spares, 0);
         crate::runtime::rest::shrink_clear(&mut self.splice_scratch, 32);
@@ -128,7 +128,7 @@ pub(super) fn prune_versioned_shape_slots(rt: &mut RuntimeCore) {
     }
     let tree = &rt.tree;
     let is_mounted_versioned = |id: &NodeId| {
-        tree.node_index.get(id).and_then(|&i| tree.get_node(i)).and_then(|n| n.vis.cold.get())
+        tree.slot_of_id(*id).and_then(|i| tree.get_node(i)).and_then(|n| n.vis.cold.get())
             .and_then(|vc| vc.shape_builder.as_ref()).is_some_and(|sb| sb.is_versioned())
     };
     if let Some(fast) = rt.paint.fast.get_mut() {
@@ -152,7 +152,7 @@ pub(super) fn take_plan_buffers(paint: &mut PaintState) -> PlanBufs {
 pub(super) fn plan_dirty_shape_node(
     rt: &RuntimeCore, i: usize, n: &Node, sb: &crate::el::ShapeBuilder, ctx: &PlanCtx, bufs: &mut PlanBufs,
 ) -> Option<LoopShapePatch> {
-    let (rec_id, rec_end, rec_inst, rec_inh, rec_keep) = rt.paint.keep.or_init().leaf_splice_info(i)?;
+    let (rec_id, rec_len, rec_inst, rec_inh, rec_keep) = rt.paint.keep.or_init().leaf_splice_info(i)?;
     let &slot = rt.paint.fast.get().and_then(|fast| fast.shape_slots.get(&n.id))?;
     let inh = rt.paint.inh_scratch.get(i).copied()?;
     let in_cached_subtree = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
@@ -162,15 +162,15 @@ pub(super) fn plan_dirty_shape_node(
     // replay exact post-layer clip/fade/rounded/`layer_round`, and `arm_loop_inline` /
     // `prepare_ui` re-render plain touched layer scopes (or fall back to `Damage::plan`
     // for shader/mask/motion-blur/scroll-fade-blur scopes).
-    if rec_id != n.id || rec_end as usize != i + 1 || !slot.painted || !rec_keep
+    if rec_id != n.id || rec_len != 1 || !slot.painted || !rec_keep
         || slot.epoch != n.epoch || slot.inh != rec_inh || slot.scale_bits != ctx.scale_bits
         || slot.srgb != ctx.srgb || slot.in_open_cycle
         || slot.in_retained_capture || slot.isolate_sensitive
         || slot.emit.direct_turn.is_some() || !slot.emit.cover_is_none
         || rt.paint.inh_mod_of(&inh).turn != 0 || inh.in_cache() || inh.skip_paint() || inh.anchor_hidden()
         || rt.paint.inh_cold_of(&inh).blur != 0.0 || in_cached_subtree
-        || !rt.scene.presented(n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
-        || rt.scene.get(n.id, P_TRIM) != slot.emit.trim
+        || !rt.scene_presented_at(i, n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
+        || rt.scene_get(n.id, P_TRIM) != slot.emit.trim
     {
         return None;
     }
