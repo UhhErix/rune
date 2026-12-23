@@ -96,6 +96,7 @@ fn base_vs(i: In) -> Out {
         lo = max(lo, i.rect.xy + i.uv.xy);
         hi = max(min(hi, i.rect.xy + vec2<f32>(-i.uv.z, i.uv.w)), lo);
     }
+    let box_x = vec2<f32>(lo.x, hi.x);
     // Clip axis-aligned quads against `i.clip` with a ±1 px AA apron so clipped-out regions
     // never rasterize. Non-rotated fragment paths derive coordinates from `i.pos.xy`, not `i.p`,
     // and `clip_alpha_stops` is strictly 0 beyond ±0.5 px. Skip rotated glyphs and turned layers.
@@ -136,7 +137,34 @@ fn base_vs(i: In) -> Out {
             }
         }
     }
-    let p = select(lo, hi, corner > vec2<f32>(0.5));
+    var p = select(lo, hi, corner > vec2<f32>(0.5));
+    // A slanted box (`sd_slanted`) follows its lean, so the two empty triangles beside it never
+    // rasterize. Each side moves alone and stays upright where a clip cut it. Up to 45 degrees
+    // `grow` along the slanted edge covers every pixel the box can touch.
+    var lean = 0.0;
+    if (kind < 0.5 && i.uv.z == 0.0 && i.uv.w < 0.0) {
+        lean = i.uv.x;
+    } else if (kind > 6.5 && kind < 7.5) {
+        let wrap = max(i.params.w, 0.0);
+        lean = (wrap - floor(wrap + 0.5)) * 16.0;
+    } else if (kind > 10.5 && kind < 11.5 && i.uv.z == 0.0) {
+        lean = i.uv.w;
+    }
+    let half = i.rect.zw * 0.5;
+    if (lean != 0.0 && half.y > 0.0) {
+        let max_t = half.x / half.y;
+        let t = clamp(lean, -max_t, max_t);
+        if (abs(t) <= 1.0) {
+            let axis = vec2<f32>(i.rect.x + half.x) - t * (vec2<f32>(lo.y, hi.y) - (i.rect.y + half.y));
+            let reach = max(half.x - abs(t) * half.y, 0.0) + grow * sqrt(1.0 + t * t);
+            let left = select(vec2<f32>(lo.x), axis - reach, lo.x == box_x.x);
+            let right = select(vec2<f32>(hi.x), axis + reach, hi.x == box_x.y);
+            if (all(left <= right) && hi.y > lo.y && hi.x > lo.x) {
+                let row = select(vec2<f32>(left.x, right.x), vec2<f32>(left.y, right.y), corner.y > 0.5);
+                p.x = select(row.x, row.y, corner.x > 0.5);
+            }
+        }
+    }
     var screen = p;
     // Icon loops rotate the quad, not its atlas allocation. Local p still samples the glyph.
     if (kind > 1.5 && kind < 2.5 && i.params.x != 0.0) {
