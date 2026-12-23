@@ -507,3 +507,76 @@ fn clear_spatial_without_scroll_clears_tags_and_hit_runs() {
     assert!(on.instances.iter().all(|i| usize::from(i.spatial_id()) < max_sid));
     assert_pixels_eq(&render_cpu(&on, 160, 100), &render_cpu(&off, 160, 100), 160, "remounted vp2");
 }
+
+/// A retained scroll keeps its rows' instances where layout put them and moves them while drawing.
+/// The focus ring of a row far down the list has to travel with it: same pixels as without
+/// spatial nodes, with the ring around the row on screen.
+#[test]
+fn focus_ring_of_a_scrolled_row_is_drawn_around_the_row() {
+    const RING: Color = Color { r: 1.0, g: 0.0, b: 1.0, a: 1.0 };
+    const ROWS: usize = 512;
+    fn view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.focus_ring(2.0, 0.0, RING);
+        col().size(160.0, 100.0).fill(rgb(0.05, 0.06, 0.08)).child(
+            col().key("vp").size(160.0, 100.0).gap(6.0).scroll(ScrollSpec::default()).children((0..ROWS).map(
+                |i| {
+                    el().key(format!("r{i}"))
+                        .size(140.0, 20.0)
+                        .shrink_by(0.0)
+                        .fill(palette(i))
+                        .focusable(true)
+                        .on_press(|_: &mut (), _: &mut crate::Tx| {})
+                },
+            )),
+        )
+    }
+    fn ring_rows(px: &[u8], w: u32) -> Option<(u32, u32)> {
+        let hits = || {
+            px.chunks_exact(4)
+                .enumerate()
+                .filter(|(_, p)| p[0] > 240 && p[1] < 15 && p[2] > 240)
+                .map(|(i, _)| i as u32 / w)
+        };
+        Some((hits().min()?, hits().max()?))
+    }
+    for scale in [1.0f32, 1.5] {
+        let (pw, ph) = ((160.0 * scale) as u32, (100.0 * scale) as u32);
+        let run = |spatial: bool| {
+            with_spatial_nodes_enabled(spatial, || {
+                let mut rt = Runtime::new((), view, (160.0, 100.0), Env::new(true, scale));
+                rt.core_mut().reduced_motion = true;
+                rt.frame(0.0);
+                rt.frame(1.0 / 60.0);
+                let mut shots = Vec::new();
+                for (n, row) in [ROWS - 1, 0, 300, ROWS - 1].into_iter().enumerate() {
+                    let key = format!("r{row}");
+                    rt.update(|(), tx| {
+                        tx.focus(key.clone(), true);
+                        tx.scroll_into_view(key.clone());
+                    });
+                    for f in 0..130 {
+                        rt.frame(1.0 + 3.0 * n as f64 + f64::from(f) / 60.0);
+                    }
+                    let row = rt.presented(&key).expect("row on screen").0;
+                    let px = render_cpu(&rt, pw, ph);
+                    let (top, bottom) = ring_rows(&px, pw).expect("ring on screen");
+                    let (want_top, want_bottom) = ((row[1] - 2.0) * scale, (row[1] + row[3] + 2.0) * scale);
+                    assert!(
+                        (top as f32 - want_top.max(0.0)).abs() <= 1.5
+                            && ((bottom + 1) as f32 - want_bottom.min(ph as f32)).abs() <= 1.5,
+                        "scale={scale} {key}: ring {top}..{bottom}, row {row:?}"
+                    );
+                    shots.push(px);
+                }
+                (rt, shots)
+            })
+        };
+        let (on, on_shots) = run(true);
+        let (_, off_shots) = run(false);
+        for (n, (a, b)) in on_shots.iter().zip(&off_shots).enumerate() {
+            assert_pixels_eq(a, b, pw, &format!("scale={scale} stop={n}"));
+        }
+        let far = on.core().instances.iter().filter(|q| q.rect[1] > 5000.0 * scale).count();
+        assert!(far > 0, "scale={scale}: rows were expected to keep their layout position");
+    }
+}

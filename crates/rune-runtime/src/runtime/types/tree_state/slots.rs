@@ -53,7 +53,9 @@ pub(super) fn set_parked_bit(bits: &mut Vec<u64>, slot: NodeSlot, on: bool) {
 #[inline(always)]
 pub(crate) fn mask_tail_bits(alive: &mut [u64], slot_len: usize) {
     let rem = slot_len & 63;
+    // `parked_bits` grows lazily, so its last word may lie below the tail word of `slot_len`.
     if rem != 0
+        && alive.len() == slot_len.div_ceil(64)
         && let Some(last) = alive.last_mut()
     {
         *last &= (1u64 << rem) - 1;

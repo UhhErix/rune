@@ -1271,6 +1271,43 @@ mod tests {
         assert_eq!(tree.built_id_at(1), Some(NodeId(0)));
     }
 
+    /// `parked_bits` is sized when something is parked. A tree that has since grown past that word
+    /// must not lose parked slots when an unrelated tentative commit rolls back.
+    #[test]
+    fn rollback_undo_keeps_parked_slots_when_the_tree_outgrew_parked_bits() {
+        let mut tree = TreeState::new();
+        let mut undo = crate::runtime::types::CommitUndo::default();
+        let mut delta = crate::runtime::types::CommitDelta::default();
+        let mut add = |tree: &mut TreeState, undo: &mut _, slots: std::ops::Range<usize>| {
+            for s in slots {
+                let n = named_node(tree, 1000 + s as u64, &format!("r/n{s}"));
+                tree.insert_slot(s, n, None, undo, &mut delta);
+                if s != 0 {
+                    tree.attach_child_tail(if s == 41 { 40 } else { 0 }, s, undo, &mut delta);
+                }
+            }
+        };
+        add(&mut tree, &mut undo, 0..60);
+        tree.set_root_slot(Some(0));
+        tree.mark_topo_synced();
+        undo.clear();
+        let mut parked = crate::runtime::types::CommitDelta::default();
+        tree.save_commit_scalars(&mut undo);
+        tree.stage_park_subtree(&[40], &[40, 41], &mut undo, &mut parked);
+        tree.parked_node_mut(40).set_parent(None);
+        undo.clear();
+        add(&mut tree, &mut undo, 60..70);
+        tree.mark_topo_synced();
+        undo.clear();
+
+        tree.save_commit_scalars(&mut undo);
+        add(&mut tree, &mut undo, 70..72);
+        tree.rollback_undo(&mut undo);
+
+        assert!(tree.is_parked(40) && tree.is_parked(41));
+        assert_eq!(tree.parked_count(), 2);
+    }
+
     #[test]
     fn rollback_undo_restores_parked_staged_unparked_exiting_and_overwritten() {
         let mut tree = TreeState::new();

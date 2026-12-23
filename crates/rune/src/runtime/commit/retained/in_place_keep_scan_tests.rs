@@ -280,3 +280,47 @@ fn full_buffer_retained_splice_cloned_input_span_stays_excluded_from_clean_spans
         }
     }
 }
+
+/// A virtual list mounted later but shown earlier holds a higher slot than the one after it. A
+/// frame that repaints without a commit must still stop its clean runs at both lists.
+#[test]
+fn clean_runs_stop_at_virtual_lists_whose_slots_are_out_of_tree_order() {
+    use crate::{GrowthSpec, ScrollSpec};
+    use std::borrow::Cow;
+
+    fn list(key: &'static str) -> El {
+        col().key(format!("{key}-view")).size(200.0, 100.0).scroll(ScrollSpec::default()).child(
+            col().key(key).w_full().growth(GrowthSpec::default()).virtual_rows(
+                40,
+                20.0,
+                move |_: &bool, i| Cow::Owned(format!("{key}-{i}")),
+                |_: &bool, _| el().w_full().h(20.0).fill(Color::WHITE),
+            ),
+        )
+    }
+    fn view(both: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col().key("root").size(200.0, 240.0);
+        if *both {
+            root = root.child(list("first"));
+        }
+        root.child(list("second"))
+            .child(el().key("box").size(20.0, 20.0).fill(Color::BLACK).hover(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new(false, view, (200.0, 240.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    rt.update(|both, tx| {
+        *both = true;
+        tx.instant();
+    });
+    for _ in 0..4 {
+        rt.frame(DT);
+    }
+    assert!(node_idx(&rt, "first") > node_idx(&rt, "second"), "the slots have to be out of order");
+    let (x, y) = rt.find("box").expect("box");
+    for step in 0..12 {
+        rt.pointer_move(x + if step % 4 < 2 { 0.0 } else { -200.0 }, y);
+        rt.frame(DT);
+    }
+}
