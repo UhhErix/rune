@@ -124,7 +124,8 @@ pub(crate) fn note_upload_encoder_submitted() {
     });
 }
 
-/// Process-wide count of batched off-thread upload encoders submitted by `ImageUploadWorker`.
+/// Process-wide count of off-thread upload submissions by `ImageUploadWorker`: batched encoders
+/// and the submit that follows each image too large for a batch.
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub fn upload_encoders_submitted() -> u64 {
     UPLOAD_ENCODERS_SUBMITTED.load(std::sync::atomic::Ordering::Relaxed)

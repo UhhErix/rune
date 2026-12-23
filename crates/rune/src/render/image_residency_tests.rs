@@ -491,6 +491,30 @@ fn batched_offthread_uploads_coalesce_command_encoders() {
     }
 }
 
+/// An image above the 8 MiB batch cap must not wait for a later frame to flush its staged copies.
+#[test]
+fn image_too_large_for_a_batch_is_submitted_by_the_upload_worker() {
+    let guard = GpuBudgetGuard::lock();
+    let Some(gpu) = Gpu::test_headless() else { return };
+    if rune_gpu::uses_shared_textures(&gpu.device) {
+        return;
+    }
+    let dev_key = gpu.device_key().as_u64();
+    guard.allow_gpus(&[dev_key]);
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let img = cache.rgba(2560, 1024, [40, 90, 120, 255].repeat(2560 * 1024));
+    assert_eq!(img.wait(), Ok([2560, 1024]));
+    let before = rune_render_core::upload_encoders_submitted();
+    img.warm();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            img.is_resident_on(dev_key) && rune_render_core::upload_encoders_submitted() > before
+        }),
+        "the worker must submit the image itself"
+    );
+}
+
 /// Per-slot tail reuse by GPU submission serial (#6559): freeing half the slots on a full
 /// 256×256 RGBA8 tail page while newer frames keep sampling the remaining live slots reclaims
 /// the freed slots once their captured submission completes — zero overflow tail pages allocated!

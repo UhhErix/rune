@@ -426,6 +426,11 @@ pub(super) fn upload_batch_shared_encoder(
             StagedHeadPlan::Oversized => {
                 flush_staged_batch(worker, device, queue, &mut staged_len, &mut copies, &mut publishes);
                 upload_payload(worker, device, queue, payload);
+                // `Queue::write_texture` only stages: without a submit the slabs stay mapped until
+                // some later frame happens to flush them, all at once.
+                queue.submit(std::iter::empty());
+                #[cfg(any(test, feature = "test-hooks"))]
+                super::note_upload_encoder_submitted();
                 continue;
             }
             StagedHeadPlan::Invalid => {
