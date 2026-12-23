@@ -736,6 +736,9 @@ pub(crate) unsafe extern "system" fn thread_event_target_callback(
                 userdata.userdata_removed.set(true);
                 0
             }
+            // The helper is a visible top-level window, so a closer that takes the process's main window
+            // (`Process.CloseMainWindow`) can pick it. Destroying it would leave no way to wake this thread.
+            WM_CLOSE => 0,
             WM_PAINT => {
                 // SAFETY: validates helper window paint region and forwards to `DefWindowProcW`.
                 unsafe {

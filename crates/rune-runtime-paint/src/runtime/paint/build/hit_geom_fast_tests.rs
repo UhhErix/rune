@@ -230,6 +230,8 @@ fn multi_layer_modal_scope_fused_scan_tracks_own_host_nodes_and_roots() {
     let (own_focus, outside) = (slot_of(core, "own_focus"), slot_of(core, "outside"));
 
     core.kbd.set_modal_scope(Some(ModalScope {
+        live: None,
+        outside: Vec::new(),
         layers: vec![
             ActiveModal {
                 index: modal0,

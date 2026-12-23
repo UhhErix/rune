@@ -22,7 +22,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     PM_REMOVE, PeekMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXHIDE, SIZE_MAXIMIZED,
     SIZE_MAXSHOW, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE, SW_MINIMIZE, SW_SHOWNOACTIVATE,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_CANCELMODE, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_CANCELMODE, WM_CLOSE, WM_KILLFOCUS, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_PAINT,
     WM_POINTERCAPTURECHANGED, WM_POINTERUPDATE, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
 };
@@ -696,4 +696,30 @@ fn external_hide_syncs_visibility_and_allows_set_visible_restore() {
 
     // SAFETY: hides the cloaked test window before teardown.
     super::ignore(unsafe { ShowWindow(hwnd, SW_HIDE) });
+}
+
+/// `Process.CloseMainWindow` can pick the helper window. It has to survive that, or no worker
+/// thread can wake the app again.
+#[test]
+fn wm_close_leaves_the_event_target_able_to_wake_the_loop_from_a_worker() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let lp = WndProcTestLoop::new();
+    let target = lp.active.thread_msg_target;
+    // SAFETY: sends a payload-free message to the live helper HWND on its own thread.
+    unsafe { SendMessageW(target, WM_CLOSE, 0, 0) };
+    let exec = super::event_loop::EventLoopThreadExecutor::new(
+        lp.active.thread_id,
+        target,
+        Arc::clone(&lp.active.exec_tasks),
+    );
+    let ran = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&ran);
+    let queued = std::thread::spawn(move || {
+        exec.execute_in_thread_checked(move || seen.store(true, Ordering::Release))
+    })
+    .join()
+    .expect("worker");
+    lp.pump_messages();
+    assert!(queued, "the wake was refused");
+    assert!(ran.load(Ordering::Acquire), "the wake never reached the loop");
 }
