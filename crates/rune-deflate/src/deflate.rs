@@ -1,6 +1,7 @@
 //! RFC 1951 raw DEFLATE compressor (levels `0..=9`).
 //!
-//! Level `0` emits stored (`BTYPE = 00`) blocks. Levels `1..=9` run a bounded hash-chain LZ77
+//! Level `0` emits stored (`BTYPE = 00`) blocks. Level `1` probes one earlier position
+//! per 4-byte hash and strides through data that does not repeat. Levels `2..=9` run a bounded hash-chain LZ77
 //! matcher over a 32 KiB sliding window (with lazy matching on levels `3..=9`) and emit whichever
 //! of stored (`BTYPE = 00`), fixed Huffman (`BTYPE = 01`), or dynamic Huffman (`BTYPE = 10`)
 //! produces the fewest bits for each block.
@@ -53,7 +54,8 @@ struct LevelConfig {
 }
 
 static LEVELS: [LevelConfig; 9] = [
-    LevelConfig { max_chain: 4, nice_len: 16, good_len: 4, max_lazy: 0 },
+    // `max_chain == 0` selects `run_lz77_fast`.
+    LevelConfig { max_chain: 0, nice_len: 0, good_len: 0, max_lazy: 0 },
     LevelConfig { max_chain: 8, nice_len: 24, good_len: 4, max_lazy: 0 },
     LevelConfig { max_chain: 16, nice_len: 32, good_len: 8, max_lazy: 4 },
     LevelConfig { max_chain: 32, nice_len: 48, good_len: 8, max_lazy: 8 },
@@ -107,6 +109,8 @@ struct Lz77Cursor {
     block_start: usize,
     pos: usize,
     pending: Option<(usize, usize)>,
+    /// Literals since the last match (level `1` only).
+    misses: usize,
 }
 
 /// Incremental raw RFC 1951 DEFLATE compressor sharing `run_lz77` with [`compress_raw_blocks`]
@@ -131,7 +135,7 @@ impl RawDeflater {
             initialized: false,
             has_input: false,
             window: Vec::new(),
-            cursor: Lz77Cursor { base: 0, block_start: 0, pos: 0, pending: None },
+            cursor: Lz77Cursor { base: 0, block_start: 0, pos: 0, pending: None, misses: 0 },
             bit_buf: 0,
             bit_len: 0,
         }
@@ -259,7 +263,7 @@ fn compress_raw_blocks(
     scratch.prepare_lz77();
 
     let mut bw = BitWriter::new(out);
-    let mut cursor = Lz77Cursor { base: 0, block_start: 0, pos: 0, pending: None };
+    let mut cursor = Lz77Cursor { base: 0, block_start: 0, pos: 0, pending: None, misses: 0 };
     run_lz77(src, src.len(), cfg, &mut cursor, &mut bw, scratch);
 
     flush_block(&mut bw, &src[cursor.block_start..], bfinal, scratch);
@@ -280,6 +284,10 @@ fn run_lz77(
     bw: &mut BitWriter<'_>,
     scratch: &mut DeflateScratch,
 ) {
+    if cfg.max_chain == 0 {
+        run_lz77_fast(src, limit, cursor, bw, scratch);
+        return;
+    }
     let len = src.len();
     let mut base = cursor.base;
     let mut block_start = cursor.block_start;
@@ -336,6 +344,77 @@ fn run_lz77(
     cursor.block_start = block_start;
     cursor.pos = pos;
     cursor.pending = pending;
+}
+
+#[inline(always)]
+fn load4(src: &[u8], at: usize) -> u32 {
+    match src[at..].first_chunk::<4>() {
+        Some(b) => u32::from_le_bytes(*b),
+        None => 0,
+    }
+}
+
+/// Length of the common prefix of `src[a..]` and `src[b..]` (`a < b`), at most `max`.
+#[inline(always)]
+fn common_len(src: &[u8], a: usize, b: usize, max: usize) -> usize {
+    let (x, y) = (&src[a..a + max], &src[b..b + max]);
+    let mut n = 0;
+    for (p, q) in x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0) {
+        let diff = u64::from_le_bytes(*p) ^ u64::from_le_bytes(*q);
+        if diff != 0 {
+            return n + (diff.trailing_zeros() >> 3) as usize;
+        }
+        n += 8;
+    }
+    while n < max && x[n] == y[n] {
+        n += 1;
+    }
+    n
+}
+
+/// Level `1`: one probe per position into `head` keyed by four bytes, no chains and no lazy step.
+/// Every 32 literals without a match lengthen the stride by one byte, so noise costs little.
+fn run_lz77_fast(
+    src: &[u8],
+    limit: usize,
+    cursor: &mut Lz77Cursor,
+    bw: &mut BitWriter<'_>,
+    scratch: &mut DeflateScratch,
+) {
+    const MAX_STRIDE: usize = 16;
+    let len = src.len();
+    let Lz77Cursor { mut base, mut block_start, mut pos, mut misses, .. } = *cursor;
+    while pos < limit {
+        if pos - base >= SLIDE_AT {
+            slide_window(scratch, &mut base);
+        }
+        if pos + 4 <= len {
+            let word = load4(src, pos);
+            let slot = (word.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize;
+            let seen = core::mem::replace(&mut scratch.head[slot], (pos - base) as u32);
+            if seen != NONE {
+                let cand = base + seen as usize;
+                let dist = pos - cand;
+                if dist <= WINDOW_SIZE && load4(src, cand) == word {
+                    let max = (len - pos).min(MAX_MATCH);
+                    let n = common_len(src, cand, pos, max);
+                    maybe_flush(bw, src, &mut block_start, pos, n, scratch);
+                    push_match(scratch, n, dist);
+                    pos += n;
+                    misses = 0;
+                    continue;
+                }
+            }
+        }
+        let stride = (1 + (misses >> 5)).min(MAX_STRIDE).min(len - pos);
+        maybe_flush(bw, src, &mut block_start, pos, stride, scratch);
+        for &byte in &src[pos..pos + stride] {
+            push_literal(scratch, byte);
+        }
+        pos += stride;
+        misses += stride;
+    }
+    *cursor = Lz77Cursor { base, block_start, pos, pending: None, misses };
 }
 
 #[inline]

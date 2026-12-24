@@ -151,6 +151,16 @@ mod png_encode {
     ) -> Result<Vec<u8>, ImageError> {
         Err(ImageError("PNG encoding needs rune's `png` feature".into()))
     }
+
+    #[cold]
+    #[inline(never)]
+    pub fn encode_png_rgba8_fast(
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+    ) -> Result<Vec<u8>, ImageError> {
+        Err(ImageError("PNG encoding needs rune's `png` feature".into()))
+    }
 }
 mod persistent;
 #[cfg(feature = "runtime")]
@@ -390,7 +400,7 @@ pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
 pub use persistent::*;
 pub use pixels::Pixels;
 pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
-pub use png_encode::encode_png_rgba8;
+pub use png_encode::{encode_png_rgba8, encode_png_rgba8_fast};
 pub use probe::{RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 #[doc(hidden)]
 pub use readback::CopyPixels;

@@ -228,3 +228,23 @@ fn encode_png_rgba8_returns_feature_error_when_png_disabled() {
         "expected error naming `png` feature, got: {err}"
     );
 }
+
+#[test]
+fn encode_png_rgba8_fast_keeps_every_pixel_and_check() {
+    let noise = |i: u32| (i.wrapping_mul(0x9e37_79b1) >> 24) as u8;
+    for (w, h) in [(1u32, 1u32), (3, 2), (257, 33), (640, 360)] {
+        let pictures: [Vec<u8>; 3] = [
+            vec![0; (w * h * 4) as usize],
+            (0..w * h).flat_map(|i| [i as u8, (i / 7) as u8, (i / w) as u8, (i % 256) as u8]).collect(),
+            (0..w * h * 4).map(noise).collect(),
+        ];
+        for rgba in pictures {
+            let png = super::encode_png_rgba8_fast(w, h, &rgba).unwrap();
+            let img = rune_codecs::png::decode_rgba8(&png, rune_codecs::DecodeLimits::default()).unwrap();
+            assert_eq!((img.info.width, img.info.height), (w, h));
+            assert!(img.pixels == rgba, "{w}x{h}");
+        }
+    }
+    assert!(super::encode_png_rgba8_fast(0, 1, &[]).is_err());
+    assert!(super::encode_png_rgba8_fast(1, 1, &[0; 3]).is_err());
+}
