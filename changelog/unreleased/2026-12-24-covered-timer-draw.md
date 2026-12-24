@@ -1,0 +1,1 @@
+- Windows: a window covered by another one that changes by its own timer draws the change once it goes quiet, so it is current when it's uncovered. Before, only changes from input or messages were drawn.
