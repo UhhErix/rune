@@ -1,0 +1,1 @@
+- `El::lead`: the two edges come to rest half a point from their place instead of 1/128, so a selection pill that has visibly arrived stops drawing frames.

@@ -727,7 +727,12 @@ impl RuntimeCore {
                     } else {
                         let mut la = LayoutAnim::new(anim_l);
                         if tx.motion.is_none() {
-                            if let Some((lead, trail)) = lead { la = la.lead(lead, trail); }
+                            // Half a point is where nobody sees the edges move any more; the springs' own rest
+                            // draws about twice as many frames for it.
+                            if let Some((lead, trail)) = lead {
+                                let near = |spring: Spring| Anim { rest_within: Some(0.5), ..spring.into() };
+                                la = la.lead(near(lead), near(trail));
+                            }
                             else if width_leads { la = la.width_leads(); }
                         }
                         la
