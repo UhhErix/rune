@@ -440,3 +440,101 @@ fn live_hwnd_inactive_fullscreen_enter_style_diff_and_restore_preserve_active_wi
         assert_ne!(GetActiveWindow(), target.0);
     }
 }
+
+#[test]
+fn leaving_fullscreen_for_maximized_never_shows_the_normal_rect() {
+    use std::cell::RefCell;
+    use std::ptr;
+
+    use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use rune_win32::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use rune_win32::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetWindowPlacement, GetWindowRect, IsZoomed,
+        SW_SHOWNOACTIVATE, ShowWindow, WINDOWPOS, WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW,
+    };
+
+    use super::monitor::get_monitor_info;
+
+    thread_local!(static WIDTHS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) });
+
+    unsafe extern "system" fn record(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        if msg == WM_WINDOWPOSCHANGED {
+            // SAFETY: `lparam` points at the `WINDOWPOS` of this synchronous message.
+            let pos = unsafe { &*(lparam as *const WINDOWPOS) };
+            WIDTHS.with_borrow_mut(|widths| widths.push(pos.cx));
+        }
+        // SAFETY: forwards the unchanged message down the subclass chain.
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    // SAFETY: creates, shows and later destroys a top-level test HWND owned by this thread.
+    unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class.as_ptr(),
+            ptr::null(),
+            WS_OVERLAPPEDWINDOW,
+            80,
+            80,
+            320,
+            220,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null(),
+        );
+        assert!(!hwnd.is_null(), "CreateWindowExW failed");
+        super::ignore(ShowWindow(hwnd, SW_SHOWNOACTIVATE));
+        super::show_plan::show_window_maximized_no_activate(hwnd);
+        assert_ne!(IsZoomed(hwnd), 0);
+
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let mut rect = RECT::default();
+        assert_ne!(GetWindowPlacement(hwnd, &mut placement), 0);
+        assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+        let monitor = get_monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+            .expect("the test window is on a monitor")
+            .monitorInfo
+            .rcMonitor;
+
+        let maximized = base_flags(true) | WindowFlags::MAXIMIZED;
+        let full = maximized | WindowFlags::MARKER_BORDERLESS_FULLSCREEN;
+        apply_fullscreen_diff(maximized, hwnd, full, FullscreenBounds::Rect(monitor));
+
+        assert_ne!(SetWindowSubclass(hwnd, Some(record), 1, 0), 0);
+        apply_fullscreen_diff(
+            full,
+            hwnd,
+            maximized,
+            FullscreenBounds::Restore(SavedWindow { placement, rect }),
+        );
+
+        let widths = WIDTHS.take();
+        assert!(!widths.is_empty());
+        assert!(
+            widths.iter().all(|&cx| cx == 0 || cx >= monitor.right - monitor.left),
+            "passed through a smaller window: {widths:?}"
+        );
+        assert_ne!(IsZoomed(hwnd), 0);
+        let mut after = WINDOWPLACEMENT { length: placement.length, ..Default::default() };
+        let mut landed = RECT::default();
+        assert_ne!(GetWindowPlacement(hwnd, &mut after), 0);
+        assert_ne!(GetWindowRect(hwnd, &mut landed), 0);
+        let sides = |r: RECT| (r.left, r.top, r.right, r.bottom);
+        assert_eq!(sides(landed), sides(rect));
+        assert_eq!(sides(after.rcNormalPosition), sides(placement.rcNormalPosition));
+        super::ignore(DestroyWindow(hwnd));
+    }
+}

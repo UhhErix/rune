@@ -747,6 +747,15 @@ impl Win {
         #[cfg(target_os = "windows")]
         let changing = full_screen != self.is_full_screen();
         #[cfg(target_os = "windows")]
+        if changing && !full_screen && !self.native.held.active() && !self.native.cloak.held() {
+            use winit::platform::windows::WindowExtWindows as _;
+            if self.window.leaves_fullscreen_maximized() {
+                crate::platform::win32::cloak::leave_fullscreen_in_place(&self.window);
+                self.request_redraw();
+                return;
+            }
+        }
+        #[cfg(target_os = "windows")]
         if changing && !self.native.held.active() {
             // Cloak with DWM transitions disabled until the resized frame lands so DWM never
             // composes the classic frame, a transition ghost, or a stale-size swap chain.

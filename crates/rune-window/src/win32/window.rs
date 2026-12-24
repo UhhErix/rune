@@ -86,6 +86,12 @@ pub(crate) struct Win32Window {
 }
 
 impl Win32Window {
+    pub(crate) fn leaves_fullscreen_maximized(&self) -> bool {
+        let state = self.window_state.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: reads this window's monitor.
+        state.saved_window.as_ref().is_some_and(|s| unsafe { super::fullscreen::zooms_in_place(self.hwnd(), s.placement.showCmd, &s.rect) })
+    }
+
     pub(crate) fn new(
         event_loop: &Win32ActiveLoop,
         attributes: WindowAttributes,

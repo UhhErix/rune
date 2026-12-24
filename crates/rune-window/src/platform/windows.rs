@@ -222,6 +222,8 @@ pub trait WindowExtWindows {
 
     fn win32_hwnd(&self) -> Option<HWND> { None }
     fn set_no_activate(&self, _no_activate: bool) {}
+    /// Whether this fullscreen window goes back to maximized on the same monitor, in one step.
+    fn leaves_fullscreen_maximized(&self) -> bool { false }
     fn set_tool_window(&self, _tool_window: bool) {}
     fn set_content_aspect_ratio(&self, _ratio: Option<(f32, f32)>) {}
     fn current_button_press_point(&self) -> Option<(i32, i32)> { None }
@@ -267,6 +269,8 @@ impl WindowExtWindows for Window {
     fn win32_hwnd(&self) -> Option<HWND> { self.inner.win32_hwnd() }
     #[cfg(all(target_os = "windows", feature = "windows"))]
     fn set_no_activate(&self, no_activate: bool) { self.inner.set_no_activate(no_activate); }
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    fn leaves_fullscreen_maximized(&self) -> bool { self.inner.leaves_fullscreen_maximized() }
     #[cfg(all(target_os = "windows", feature = "windows"))]
     fn set_tool_window(&self, tool_window: bool) { self.inner.set_tool_window(tool_window); }
     #[cfg(all(target_os = "windows", feature = "windows"))]

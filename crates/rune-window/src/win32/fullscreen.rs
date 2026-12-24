@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use rune_core::com::{ComInterface, ComPtr, Guid, HResult, IUnknownVtbl, co_create};
 use rune_win32::Win32::Foundation::{HWND, LPARAM, RECT};
 use rune_win32::Win32::Graphics::Gdi::{
-    CDS_FULLSCREEN, ChangeDisplaySettingsExW, InvalidateRgn, MONITOR_DEFAULTTONULL,
-    MonitorFromRect,
+    CDS_FULLSCREEN, ChangeDisplaySettingsExW, InvalidateRgn, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MonitorFromRect, MonitorFromWindow,
 };
 use rune_win32::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -20,8 +20,8 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, PM_NOREMOVE, PeekMessageW, SW_HIDE, SW_MINIMIZE,
     SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageW, SetWindowLongW, SetWindowPlacement, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WINDOWPLACEMENT, WINDOWPOS, WPF_RESTORETOMAXIMIZED, WS_MAXIMIZE,
+    SendMessageW, SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINDOWPLACEMENT, WINDOWPOS, WPF_RESTORETOMAXIMIZED, WS_MAXIMIZE,
 };
 use rune_win32::core::BOOL;
 
@@ -33,7 +33,7 @@ use super::event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID;
 use super::monitor::{
     current_monitor, find_matching_devmode, get_monitor_info, monitor_handle_from_hmonitor,
 };
-use super::show_plan::set_window_placement_no_activate;
+use super::show_plan::{set_window_placement_no_activate, show_window_maximized_no_activate};
 use super::state::{FullscreenBounds, SavedWindow, WindowFlags, WindowState, clamp_u32_to_i32};
 use super::wndproc::WindowData;
 
@@ -366,6 +366,19 @@ pub(crate) fn plan_fullscreen_restore_placement(
     }
 }
 
+/// Whether leaving fullscreen zooms `window` in one step, on the monitor it already covers.
+///
+/// # Safety
+/// `window` must be a window owned by the calling thread.
+pub(crate) unsafe fn zooms_in_place(window: HWND, show_cmd: u32, rect: &RECT) -> bool {
+    // SAFETY: read-only monitor queries.
+    show_cmd == SW_SHOWMAXIMIZED as u32
+        && unsafe {
+            let monitor = MonitorFromRect(rect, MONITOR_DEFAULTTONULL);
+            !monitor.is_null() && monitor == MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)
+        }
+}
+
 /// Whether leaving fullscreen can restore the saved outer rect in one atomic `SetWindowPos`.
 pub(crate) fn can_restore_rect_directly(show_cmd: u32, rect: RECT, monitor_exists: bool) -> bool {
     show_cmd != SW_SHOWMAXIMIZED as u32
@@ -447,6 +460,16 @@ pub(crate) fn apply_fullscreen_diff(
                 } else {
                     let (placement, guard_no_activate) =
                         plan_fullscreen_restore_placement(saved.placement, new);
+                    // `SetWindowPlacement` first moves a window that isn't zoomed to its normal rect,
+                    // which shows the desktop around it for some frames. Zooming from the monitor
+                    // rect is one step, and the placement then only stores the normal rect.
+                    if zooms_in_place(window, placement.showCmd, &saved.rect) {
+                        if guard_no_activate {
+                            show_window_maximized_no_activate(window);
+                        } else {
+                            crate::win32::ignore(ShowWindow(window, SW_SHOWMAXIMIZED));
+                        }
+                    }
                     if guard_no_activate {
                         set_window_placement_no_activate(window, &placement);
                     } else {

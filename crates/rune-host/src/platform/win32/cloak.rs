@@ -312,6 +312,17 @@ impl Cloak {
     unsafe { DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED as u32, (&raw const value).cast(), 4) };
 }
 
+/// Takes `window` out of fullscreen back to maximized without a cloak, which would show the desktop
+/// for a frame: the window keeps its place, so its last frame still fits. DWM transitions stay
+/// disabled until the change is composed.
+#[doc(hidden)] pub fn leave_fullscreen_in_place(window: &winit::window::Window) {
+    set_transitions_disabled(window, true);
+    crate::window::chrome::set_full_screen(window, false);
+    // SAFETY: `DwmFlush` takes no arguments and waits for DWM to compose the current frame.
+    unsafe { let _ = DwmFlush(); }
+    set_transitions_disabled(window, false);
+}
+
 /// Brings the window to the foreground and gives it the focus, as a show that activates would,
 /// when this process may take the foreground (a launch by the user). Otherwise it stays where a
 /// show without the foreground puts it, below the foreground window: a `SetForegroundWindow` that
