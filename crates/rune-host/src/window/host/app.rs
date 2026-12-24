@@ -298,14 +298,15 @@ impl DriverBridge for dyn WindowApp + '_ {
 /// The window host's calls into its app that an overlay host never makes (`DriverBridge` has
 /// the shared ones).
 impl dyn WindowApp + '_ {
-    #[doc(hidden)] pub fn covered_wake(&mut self) {
+    /// Whether the poll changed what the window would show.
+    #[doc(hidden)] pub fn covered_wake(&mut self) -> bool {
         self.driver(|rt, app| {
             let screen_reader = crate::a11y_host::system_screen_reader_active();
             rt.set_system_screen_reader(screen_reader);
             #[cfg(all(feature = "accessibility", target_os = "windows"))]
             rt.set_a11y_expand_static_text_runs(screen_reader);
-            rt.covered_wake(app);
-        });
+            rt.covered_wake(app)
+        })
     }
 
     #[doc(hidden)] pub fn hidden_wake(&mut self) -> bool {

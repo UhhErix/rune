@@ -438,7 +438,7 @@ impl Host {
                 {
                     self.app.set_live_visible(false);
                 }
-                self.app.covered_wake();
+                if self.app.covered_wake() { self.ask_covered_draw(); }
                 self.clipboard.flush_core(self.app.rt_mut());
                 self.shell(event_loop);
             }
