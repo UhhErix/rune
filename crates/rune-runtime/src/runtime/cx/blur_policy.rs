@@ -27,7 +27,14 @@ impl HostState {
     #[inline]
     #[doc(hidden)]
     pub fn backdrop_blur_allowed(&self) -> bool {
-        self.blur_allowed.get() && (!self.system_reduced_transparency || self.blur_policy == BlurPolicy::AlwaysOverSystem)
+        self.blur_allowed.get() && self.system_lets_blur()
+    }
+
+    /// Whether OS Reduce Transparency leaves blur alone: it is off, or the app's policy stands over it.
+    #[inline]
+    #[doc(hidden)]
+    pub fn system_lets_blur(&self) -> bool {
+        !self.system_reduced_transparency || self.blur_policy == BlurPolicy::AlwaysOverSystem
     }
 
     /// Computes whether blur passes are allowed from the current policy, backend, settled tier,

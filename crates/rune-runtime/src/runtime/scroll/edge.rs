@@ -190,7 +190,7 @@ impl RuntimeCore {
         let f = self.motion_fade(i, f, r, k);
         let n = self.tree.node(i);
         let stuck = if n.scroll_edges.fade > 0.0 && n.scroll.is_some() { self.stuck_offset(i, bottom) } else { None };
-        let allow_blur = !self.host.system_reduced_transparency;
+        let allow_blur = self.host.system_lets_blur();
         let sticky_x_mask = if allow_blur
             && n.scroll_edges.fade_style.has_blur()
             && n.scroll_edges.fade_style.below_sticky

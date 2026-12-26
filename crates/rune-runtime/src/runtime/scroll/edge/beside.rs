@@ -177,7 +177,7 @@ impl RuntimeCore {
         // `sticky_bottom` ancestors when the bottom fade is blurred so `note_nested_sticky_sfb_exempt`
         // can exempt the stuck footer instead of being blocked by a wrapper isolated on `fade[1]`.
         let (bottom_style, bottom_width) = edges.fade_style.edge(edges.fade, true);
-        let bottom_blurred = !self.host.system_reduced_transparency && bottom_style.blur > 0.0;
+        let bottom_blurred = self.host.system_lets_blur() && bottom_style.blur > 0.0;
         let want_top = has_top && fade[1] != 0.0;
         let want_bottom = has_bottom && (fade[3] != 0.0 || bottom_blurred);
         (want_top && !edges.fade_style.end_only && top_hidden > 0.0)
