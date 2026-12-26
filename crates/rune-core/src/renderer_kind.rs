@@ -180,6 +180,10 @@ pub enum BlurPolicy {
     Auto,
     /// Unconditionally disable blur passes.
     Disabled,
+    /// As [`BlurPolicy::Always`], and OS Reduce Transparency doesn't suppress `El::backdrop_blur`
+    /// and `ScrollFade::blur` either. For apps whose own surfaces stay readable whatever is behind
+    /// them, or that offer their own switch.
+    AlwaysOverSystem,
 }
 
 impl BlurPolicy {
@@ -195,7 +199,7 @@ impl BlurPolicy {
         reduced_transparency: bool,
     ) -> bool {
         match self {
-            Self::Always => true,
+            Self::Always | Self::AlwaysOverSystem => true,
             Self::Disabled => false,
             Self::Auto => {
                 let hardware_tier = match render_tier {

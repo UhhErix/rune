@@ -27,7 +27,7 @@ impl HostState {
     #[inline]
     #[doc(hidden)]
     pub fn backdrop_blur_allowed(&self) -> bool {
-        self.blur_allowed.get() && !self.system_reduced_transparency
+        self.blur_allowed.get() && (!self.system_reduced_transparency || self.blur_policy == BlurPolicy::AlwaysOverSystem)
     }
 
     /// Computes whether blur passes are allowed from the current policy, backend, settled tier,
@@ -125,8 +125,9 @@ impl RuntimeCore {
         if self.host.blur_policy == policy {
             return false;
         }
+        let backdrops = self.host.backdrop_blur_allowed();
         self.host.blur_policy = policy;
-        if self.host.sync_blur_allowed() {
+        if self.host.sync_blur_allowed() || self.host.backdrop_blur_allowed() != backdrops {
             hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
             self.paint.repaint_pending = true;
             if self.blur_allowed_read() {

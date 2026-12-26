@@ -189,6 +189,12 @@ fn scroll_fade_blur_strength_feather_with_end_reduced_transparency_and_zero_over
         rt_blur.core().instances.iter().any(|i| i.fade != [0; 4]),
         "alpha fade still applies under reduced transparency"
     );
+    rt_blur.set_blur_policy(crate::BlurPolicy::AlwaysOverSystem);
+    rt_blur.frame(3.5 / 60.0);
+    assert_eq!(rt_blur.core().layer_scroll_fade_blurs().len(), 1, "the app keeps its blur over the system switch");
+    rt_blur.set_blur_policy(crate::BlurPolicy::Always);
+    rt_blur.frame(3.75 / 60.0);
+    assert!(rt_blur.core().layer_scroll_fade_blurs().is_empty());
     rt_blur.set_system_reduced_transparency(false);
     rt_blur.frame(4.0 / 60.0);
     assert_eq!(rt_blur.core().layer_scroll_fade_blurs().len(), 1);
